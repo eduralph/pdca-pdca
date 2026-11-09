@@ -1,0 +1,2971 @@
+diff --git a/docs/07-crosscutting.md b/docs/07-crosscutting.md
+index 3c05278..481a56c 100644
+--- a/docs/07-crosscutting.md
++++ b/docs/07-crosscutting.md
+@@ -789,6 +789,57 @@ wave builds on, via `[driver].wave_mode`:
+   so does one that conflicts only with a newer base the fold merged in during
+   the wave (a PR of the wave merged and its branch was deleted meanwhile).
+ 
++  In a wave the fold runs after (not the last wave, publishing on, stack mode,
++  not a dry run), such a conflict is found at sign-off instead, before any PR
++  is opened. When you accept a bundle, the run checks it against the bundles of
++  its wave you already accepted for the same target, with the fold's own rule
++  and in the fold's order, on the commits publish would push, merged onto the
++  line as the fold will find it (the run's line for that target, or your base
++  when the run has none yet). If accepting it would make the fold hold one more
++  bundle of the wave, it is not accepted: it stays at `AWAITING_SIGNOFF` with an
++  open §6 row naming those bundles and the files, and no PR of it is opened.
++  To publish it anyway, tick that row and accept it again: it is published, and
++  the fold holds one of the two as above. Or declare `Conflicts with` in its
++  brief and iterate-plan it (`pdca signoff <id> --iterate-plan`, or in its
++  sign-off session); start that run once the other bundle's change is on your
++  base. The bundle accepted first is kept, whichever name sorts first, unless
++  an earlier override already has the fold holding a bundle of the wave: the
++  check counts the bundles the fold would hold, so once a ticked row has let
++  one through, an accept that only trades that hold for another goes through,
++  and the fold may then hold the bundle accepted first. A bundle of the wave you
++  accepted that publish cannot push is left out of the check, and stderr names
++  it: its patch no longer applies where publish would cut its branch (your base
++  moved since it was built), or publish cannot cut that branch at all (the
++  branch or commit it is cut from is gone, or a `Stacks on` prerequisite has no
++  published branch). The fold holds it as a bundle that pushed no branch, as
++  above. When the check cannot complete (a fetch fails, the commit publish
++  would push for the bundle you accept cannot be built, another step of
++  building those commits fails, or the shared integration worktree is left in
++  a state it cannot be put back to), the accept is refused too, with a row of
++  its own that names no cause (stderr does). A tick on that row only asks the
++  next accept to run the check again, never to accept without it: if the check
++  fails again, the row is opened again. A broken worktree does not stop the run
++  at sign-off, which would leave the bundles already accepted unpublished; the
++  fold after the wave stops on it, as above, if it is still broken. A refused
++  bundle is offered one more sign-off session; if that session records nothing
++  that settles it, the run offers it no more and names it at the end of the wave
++  with the conflict and the step, not with the pass budget. Each run offers it
++  one session again. An iterate-plan recorded for it while its row is open is
++  not applied in that run, where it would be rebuilt beside the same bundles:
++  the next `pdca flow` run that drives it archives and re-plans it before it
++  sets its waves, so a `Conflicts with` or `Depends on` the new brief declares
++  orders it in that run (`pdca flow <ids>` re-plans it in its Plan step with the
++  other ids; a `--from-csv` sweep, in a Plan session of its own after the
++  sweep's). If that archive fails, the bundle stays parked in that run too, and
++  the run after it tries again. An iterate-do is rebuilt in the same run, as
++  usual. The row lives only in SUMMARY §6, so a SUMMARY assembled again drops
++  it, and the next accept checks again. A conflict with work already on the line
++  — an earlier wave's, or a finished bundle the run carried onto it — is not a
++  conflict with the wave, so it is still found only at the fold, alone or
++  together with a bundle of the wave. The last wave, a run with one wave,
++  `--no-publish`, merge mode, a dry run and `pdca signoff --accept` do not
++  check.
++
+   A held bundle is still COMPLETE, so the results `pdca flow` prints list it as
+   COMPLETE. The exit code tells the two runs apart: a run in which every bundle
+   finished, but a fold held one or more of them out of the line for either
+@@ -800,7 +851,12 @@ wave builds on, via `[driver].wave_mode`:
+   hold with a dependent in the run exits 1). So 0 means every bundle finished
+   and none was held out of a fold the run performed. An accepted bundle of the
+   last wave that pushed no branch is not covered: no fold runs after it, so the
+-  run holds nothing.
++  run holds nothing. A bundle whose accept was refused at sign-off for a
++  conflict with its wave, or for a check that could not complete, is not
++  finished: it is `AWAITING_SIGNOFF`, so a run over several ids exits 1. In a
++  run over one id that adopts a split parent's children, `AWAITING_SIGNOFF`
++  counts as finished, so that run exits 0 or 3, and the §6 row and the stderr
++  line are the signal.
+ 
+   To recover a run that stopped part-way (an integrity stop, the pass budget, a
+   crash, Ctrl-C), re-issue the same `pdca flow <ids>`. The ids the earlier run
+diff --git a/template/src/pdca_harness/flow.py b/template/src/pdca_harness/flow.py
+index f0f3b4f..0e59e50 100644
+--- a/template/src/pdca_harness/flow.py
++++ b/template/src/pdca_harness/flow.py
+@@ -20,7 +20,9 @@ rebuilds; ``iterate-plan`` re-opens Plan) and bounded so a cycle can't spin fore
+ from __future__ import annotations
+ 
+ import contextlib
++import dataclasses
+ import datetime
++import json
+ import re
+ import sys
+ import threading
+@@ -131,8 +133,25 @@ def _repair_unsignable(d: Path, *, action: str, today: str, why: str) -> str | N
+     return REASSEMBLE if kept else None
+ 
+ 
++@dataclasses.dataclass(frozen=True)
++class _SameWave:
++    """What an accept is checked against in a wave the fold runs after (#782,
++    :func:`_same_wave_refused`). :func:`_drive_and_act` builds one for exactly the waves its
++    non-dry ``held_out`` fold follows — not the last wave, publishing on, stack mode, a
++    publisher that is not stubbed — and :func:`_drive_wave` hands it to both accept routes.
++    ``wave``: the bundles that ``_drive_wave`` call drives (its ``runnable``); ``k``: the
++    wave's index; ``folded_tips``: each target's tip this run last pushed (or carried), where
++    the fold after the wave starts that target's line; ``batch``: the ids that name the
++    run's line (:func:`integrate.integration_branch`)."""
++    wave: tuple[Path, ...]
++    k: int
++    folded_tips: Mapping[tuple[str, str], str | None]
++    batch: tuple[str, ...]
++
++
+ def _apply_decision(
+-    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
++    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
++    same_wave: _SameWave | None = None,
+ ) -> str | None:
+     """Record the bundle's written sign-off decision under the C6 guard.
+ 
+@@ -142,6 +161,15 @@ def _apply_decision(
+     SUMMARY was moved aside so a later beat can rebuild it, or ``"blocked"`` if an accept
+     was refused because §6 NEEDS-HUMAN is still open. Pure deterministic code — no leaf.
+ 
++    ``same_wave`` (#782): the bundle is in a wave the fold runs after. An accept C6 lets
++    through is then refused the same way — ``"blocked"``, the bundle left AWAITING_SIGNOFF
++    with an open §6 row — when its change would conflict with a bundle of its wave already
++    accepted, or when that check cannot complete (:func:`_same_wave_refused`). And an
++    ``iterate-plan`` for a bundle with such a row still open is recorded in §9 but NOT
++    applied in this run (:func:`_park_replan`): re-planned now, it would be rebuilt in this
++    wave beside the bundle it was refused for. ``None`` (the single-issue flow, the last
++    wave, a dry-run, ``--no-publish``, merge mode): C6 alone, as before.
++
+     ``apply_now`` advances the bundle immediately (single-issue ``flow``). The batch
+     sweep passes ``apply_now=False`` so an ``iterate-do`` does NOT rebuild on the spot —
+     the human reviews the whole cheap-first queue first, and the next pass's build-all
+@@ -177,6 +205,15 @@ def _apply_decision(
+     if action == "accept" and accept_blockers(d):
+         print(f"flow: {d.name} — cannot accept, §6 NEEDS-HUMAN still open (C6)", file=sys.stderr)
+         return "blocked"
++    # After C6, so the rows the human must clear are cleared first; before the record, so an
++    # accept whose change would conflict with an accepted sibling's — or one whose check did
++    # not complete — is refused, never recorded and undone (#782). The decision file stays,
++    # as for a C6 refusal.
++    if action == "accept" and same_wave is not None and _same_wave_refused(cfg, d, same_wave):
++        return "blocked"
++    # Read before anything below changes the bundle: an iterate-plan for a bundle that check
++    # refused, its row still open, is parked to the next run (#782).
++    park = (action == "iterate-plan" and same_wave is not None and _refusal_open(d))
+     # The iterate rationale ("why rejected / what to change") rides §9 → the driver
+     # folds it into the brief's carry-forward so the next iteration isn't blind.
+     # §9's "Iteration delta" is a single line, so flatten a multi-line rationale.
+@@ -203,6 +240,11 @@ def _apply_decision(
+         if full:
+             (d / state.SESSION_CARRY).write_text(full + "\n", encoding="utf-8")
+     (d / leaves.SIGNOFF_DECISION).unlink(missing_ok=True)
++    # The one exception to applying an iterate-plan at once (#782): a bundle the same-wave
++    # check refused, its row still open. §9 holds the decision; the next run applies it.
++    if park:
++        _park_replan(d, same_wave)
++        return action
+     # Apply now for single-issue flow; in the batch sweep apply an ``iterate-plan`` re-open
+     # too — it only archives → UNPLANNED (no rebuild), so it can't interrupt the cheap-first
+     # queue review, and the next pass's Plan pre-pass then re-plans it BEFORE the deferred
+@@ -238,6 +280,382 @@ def accept_blockers(d: Path) -> list[str]:
+     return signoff.open_needs_human(d / "SUMMARY.md")
+ 
+ 
++def _same_wave_refused(cfg: Config, d: Path, same_wave: _SameWave) -> bool:
++    """Whether bundle ``d``'s accept is refused because its change would conflict with a
++    bundle of its own wave already accepted, or because that check could not complete (#782)
++    — refused as C6 refuses one: an open §6 row, the bundle left AWAITING_SIGNOFF, so it is
++    not published, and nothing is accepted on a check that did not complete.
++
++    The siblings are the bundles of ``same_wave.wave`` that are COMPLETE now and have a patch
++    on ``d``'s target (:func:`_same_wave_siblings`); with none, nothing is checked and the
++    accept goes on. "Would conflict" is the fold's own rule, in the fold's order, on the
++    commits publish would push, merged onto the line the fold after the wave starts from
++    (:func:`integrate.same_wave_clash`). A sibling publish can never push (its would-be
++    commit cannot be built where publish cuts it) is no partner: that check leaves it out
++    and names it on stderr, and nothing here records it. A row already there and ticked for
++    that same conflict is the human's override, as C6 honours every tick: the accept goes on,
++    and the fold holds one of the two (#674). A check that does not complete — whatever
++    failed but a sibling's own unbuildable commit, the integration worktree left broken
++    included — refuses with a row of its own, whose tick means only "run the check again"
++    (:func:`_refuse_unchecked`). Neither row is a Check artifact: both live in SUMMARY §6
++    alone, so a SUMMARY reassembled later drops them and the next accept checks again."""
++    try:
++        siblings = _same_wave_siblings(d, same_wave)
++        if not siblings:
++            return False
++        target = publish._resolve_target(d)[:2]
++        clash = integrate.same_wave_clash(cfg, d, siblings,
++                                          tip=same_wave.folded_tips.get(target),
++                                          batch=same_wave.batch)
++    except Exception as exc:  # noqa: BLE001 — a check that did not complete never accepts
++        return _refuse_unchecked(d, exc)
++    if clash is None:
++        return False
++    return _refuse_conflict(d, same_wave, *clash)
++
++
++def _same_wave_siblings(d: Path, same_wave: _SameWave) -> list[Path]:
++    """The accepted siblings ``d``'s accept is checked against (#782): each other bundle of
++    the same :func:`_drive_wave` call's wave that is COMPLETE now and has a patch on ``d``'s
++    own ``(repo, base)`` target — what the fold carries (:func:`integrate._fold_candidates`)
++    — in name order. Nothing else: a finished id the pre-wave carry put on the line is part
++    of the line the check merges onto, never a sibling. Empty when ``d`` has no patch or no
++    target: the fold carries nothing of it."""
++    mine = integrate._fold_candidates([d])
++    if not mine:
++        return []
++    target = mine[0][1:3]
++    others = sorted((s for s in same_wave.wave
++                     if s.name != d.name and state.state(s) == state.COMPLETE),
++                    key=lambda p: p.name)
++    return [s for s, repo, base, _slug, _ref in integrate._fold_candidates(others)
++            if (repo, base) == target]
++
++
++def _same_wave_conflict_row(d: Path, partners: list[str], files: list[str]) -> str:
++    """The §6 row of a same-wave conflict (#782): keyed by its kind, the partners and the
++    files alone, so the same conflict found again is the same row."""
++    ids = ", ".join(p.removeprefix("issue_") for p in partners)
++    return (f"same-wave conflict: {d.name}'s change conflicts with "
++            f"{_conflict_partners(partners)}, accepted in its own wave, in {', '.join(files)} "
++            f"— not accepted, so it is not published. Either declare "
++            f"`Conflicts with: {ids}` in its brief and iterate-plan it (`pdca signoff "
++            f"{d.name.removeprefix('issue_')} --iterate-plan`, or in its sign-off session): "
++            f"the next `pdca flow` run re-plans it, so start that run once "
++            f"{_on_your_base(partners)}; or tick this row and accept it again to "
++            f"publish it anyway, and the fold holds one of them out of its line")
++
++
++def _same_wave_unchecked_row(d: Path) -> str:
++    """The §6 row of a same-wave check that could not complete (#782): keyed by its kind
++    alone — never by what failed, which stderr says — so every failure of it is one row."""
++    return (f"same-wave conflict check could not complete for {d.name} — not accepted, as "
++            f"nothing is accepted on a check that did not complete (stderr says what "
++            f"failed). Fix that, then tick this row and accept it again to run the check "
++            f"again: a tick here never accepts it without the check")
++
++
++def _on_your_base(partners: list[str]) -> str:
++    """``issue_10's change is on your base`` / ``the changes of issue_10, issue_12 are on your
++    base`` — when a re-planned bundle can be started (#782). Never a partner's PR: the
++    partner's publish may have failed, so it may have none (the 2026-11-04 ruling)."""
++    if len(partners) == 1:
++        return f"{partners[0]}'s change is on your base"
++    return f"the changes of {', '.join(partners)} are on your base"
++
++
++def _row_state(summary: Path, row: str) -> str:
++    """``"open"`` / ``"ticked"`` / ``""`` (absent) for ``row`` in the §6 C6 reads, matched as
++    :func:`signoff.ensure_needs_human_item` matches a row."""
++    want = " ".join(row.split()).casefold()
++
++    def has(rows: list[str]) -> bool:
++        return any(" ".join(r[len("- [ ]"):].split()).casefold() == want for r in rows)
++
++    if has(signoff.open_needs_human(summary)):
++        return "open"
++    return "ticked" if has(signoff.cleared_needs_human(summary)) else ""
++
++
++def _refuse_conflict(d: Path, same_wave: _SameWave, partners: list[str],
++                     files: list[str]) -> bool:
++    """Refuse bundle ``d``'s accept for a same-wave conflict with ``partners`` in ``files``
++    (#782): add the row saying so to §6, record the refusal for :func:`_drive_wave`, say so
++    on stderr. False — the accept goes on — only when that row is there and ticked: the
++    human's override."""
++    row = _same_wave_conflict_row(d, partners, files)
++    summary = d / "SUMMARY.md"
++    signoff.ensure_needs_human_item(summary, row)
++    why = (f"same-wave conflict: its change conflicts with {_conflict_partners(partners)}, "
++           f"accepted in wave {same_wave.k}, in {', '.join(files)}")
++    if _row_state(summary, row) == "ticked":
++        print(f"flow: {d.name} — {why}; accepted anyway, as its §6 row for that is ticked: "
++              f"the fold after wave {same_wave.k} holds one of them out of its line (#674)",
++              file=sys.stderr)
++        return False
++    ids = ", ".join(p.removeprefix("issue_") for p in partners)
++    step = (f"declare `Conflicts with: {ids}` in {d.name}'s brief and iterate-plan it (`pdca "
++            f"signoff {d.name.removeprefix('issue_')} --iterate-plan`, or in its sign-off "
++            f"session): the next `pdca flow` run re-plans it, so start that run once "
++            f"{_on_your_base(partners)}; or tick its §6 row and accept it again to "
++            f"publish it anyway")
++    _write_refusal(d, {"kind": "conflict", "row": row, "why": why, "step": step,
++                       "partners": partners, "files": files, "offered": 0})
++    print(f"flow: {d.name} — cannot accept: {why}; added that to §6 NEEDS-HUMAN, and it is "
++          f"not published. To go on: {step}.", file=sys.stderr)
++    return True
++
++
++def _refuse_unchecked(d: Path, exc: Exception) -> bool:
++    """Refuse bundle ``d``'s accept because the same-wave check could not complete (#782),
++    whatever failed — a fetch, a would-be commit, the integration worktree left broken. No
++    fallback lets it through: always True. The row is keyed by kind alone
++    (:func:`_same_wave_unchecked_row`), so a second failure with other words is the same
++    row; added if missing, and RE-OPENED if the human had ticked it
++    (:func:`signoff.reopen_needs_human_item`) — that tick asked for this retry, which failed
++    too. What failed goes to stderr only, the first failure of its chain included
++    (:func:`_failure`). A broken tree does not stop the run here, which would leave the
++    accepted siblings unpublished: the fold after the wave stops on it, as before, if it is
++    still broken then."""
++    row = _same_wave_unchecked_row(d)
++    summary = d / "SUMMARY.md"
++    if signoff.ensure_needs_human_item(summary, row):
++        how = "added that to §6 NEEDS-HUMAN"
++    elif signoff.reopen_needs_human_item(summary, row):
++        how = ("re-opened its §6 row: the tick asked for the check again, and it did not "
++               "complete again")
++    else:
++        how = "its §6 row stays open"
++    why = "the same-wave conflict check could not complete"
++    step = (f"fix what failed, then tick its §6 row and accept {d.name} again to run the "
++            f"check again")
++    _write_refusal(d, {"kind": "unchecked", "row": row, "why": why, "step": step,
++                       "partners": [], "files": [], "offered": 0})
++    broken = isinstance(exc, (integrate.IntegrationTreeError, integrate._LineBroken))
++    print(f"flow: {d.name} — cannot accept: {why} ({_failure(exc)}); nothing is accepted on "
++          f"a check that did not complete; {how}."
++          + (" The integration worktree was left in a state it could not put back: the fold "
++             "after this wave stops the run on it if it still is." if broken else "")
++          + f" To go on: {step}.", file=sys.stderr)
++    return True
++
++
++def _failure(exc: BaseException) -> str:
++    """What failed, on one line (#782): ``exc``'s words — an
++    :class:`integrate.IntegrationError`'s message, else the error's type and words — and,
++    when ``exc`` was raised while an earlier error was (a reset that failed after a failed
++    step, at any depth), the error that chain started with (``integrate._first_of``), unless
++    ``exc``'s words already end with it (``integrate._put_back_after`` adds them)."""
++    def words(e: BaseException) -> str:
++        said = " ".join((str(e) or "").split())
++        return said if isinstance(e, integrate.IntegrationError) else (
++            f"{type(e).__name__}: {said}" if said else type(e).__name__)
++
++    text = words(exc)
++    first = integrate._first_of(exc)
++    if first is not exc:
++        key = " ".join(str(getattr(first, "cause", None) or first).split())
++        if not key or key not in text:
++            text += f"; what failed first: {words(first)}"
++    return text
++
++
++def _write_refusal(d: Path, record: dict) -> None:
++    """Write bundle ``d``'s refused-accept record (#782, ``state.SAME_WAVE_REFUSAL``). One
++    that cannot be written is left out: the bundle is then offered a session every pass, as
++    after a plain C6 refusal."""
++    with contextlib.suppress(OSError):
++        (d / state.SAME_WAVE_REFUSAL).write_text(json.dumps(record, indent=2) + "\n",
++                                                 encoding="utf-8")
++
++
++def _refusal(d: Path) -> dict | None:
++    """Bundle ``d``'s refused-accept record (#782), or None: none, or one that does not
++    read as one (a hand-edited file is no record)."""
++    try:
++        rec = json.loads((d / state.SAME_WAVE_REFUSAL).read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return None
++    if not (isinstance(rec, dict)
++            and all(isinstance(rec.get(k), str) for k in ("row", "why", "step"))
++            and type(rec.get("offered")) is int):
++        return None
++    return rec
++
++
++def _refusal_open(d: Path) -> bool:
++    """Whether bundle ``d`` has an open §6 row of the same-wave check (#782): its refusal
++    record's row is there, unticked."""
++    rec = _refusal(d)
++    try:
++        return rec is not None and _row_state(d / "SUMMARY.md", rec["row"]) == "open"
++    except Exception:  # noqa: BLE001 — a bundle that cannot be read has no open row here
++        return False
++
++
++def _session_offered(d: Path) -> None:
++    """Count, in ``d``'s refused-accept record, one sign-off session it was offered that ran
++    (#782): :func:`_drive_wave` calls this only once ``run_signoff_batch`` returned, so a
++    session that raised is not counted. No record: nothing to count."""
++    rec = _refusal(d)
++    if rec is not None:
++        _write_refusal(d, {**rec, "offered": rec["offered"] + 1})
++
++
++def _parked(d: Path) -> bool:
++    """Whether the wave offers bundle ``d`` no more sign-off sessions (#782): the same-wave
++    check refused its accept, the wave has offered it a session since, and it is still
++    AWAITING_SIGNOFF with that refusal's row open — the session recorded nothing that
++    settles it. A row the human ticked, or a new refusal (its count back at none), leaves it
++    offered; a plain C6 refusal has no record and is offered every pass, as before."""
++    rec = _refusal(d)
++    if rec is None or rec["offered"] < 1:
++        return False
++    try:
++        return state.state(d) == state.AWAITING_SIGNOFF and _refusal_open(d)
++    except Exception:  # noqa: BLE001 — a bundle that cannot be read is not parked
++        return False
++
++
++def _park_replan(d: Path, same_wave: _SameWave) -> None:
++    """Park bundle ``d``'s iterate-plan to the next run (#782). §9 has recorded it, so the
++    bundle is ITERATE_PLAN; it is not archived or re-planned here: the waves are set when
++    the run starts, so it would be rebuilt in this wave, beside the bundles it was refused
++    for, and checked again. The marker (``state.SAME_WAVE_PARKED``) keeps :func:`_drive_wave`
++    from building it and from waiting on it. The next run that drives it applies the
++    iterate-plan and re-plans it before it sets anything from its brief (:func:`_unpark`),
++    so the new brief sets that run's waves. A marker that cannot be written parks nothing:
++    the bundle is then re-planned in this run, as before."""
++    try:
++        (d / state.SAME_WAVE_PARKED).write_text(f"wave {same_wave.k}\n", encoding="utf-8")
++    except OSError:
++        return
++    print(f"flow: {d.name} — iterate-plan recorded, but not applied in this run: its accept "
++          f"was refused by the same-wave check and that §6 row is still open, so re-planned "
++          f"now it would be rebuilt in wave {same_wave.k} and checked again. The next `pdca "
++          f"flow` run that drives it re-plans it first, so its new brief sets that run's "
++          f"waves.", file=sys.stderr)
++
++
++def _unpark(cfg: Config, d: Path) -> bool:
++    """Apply bundle ``d``'s iterate-plan an earlier run parked (#782, :func:`_park_replan`)
++    as a run takes it on, before that run plans anything: the attempt archived
++    (``driver.run_issue``), so ``d`` is UNPLANNED and the run's Plan step re-plans it before
++    the run reads its brief — for its wave (``waves.compute_waves``), a merged prerequisite
++    it waits for (#647, :func:`_runnable`) and a base of its own (#727,
++    :func:`_bundle_bases`). True iff ``d`` is UNPLANNED now for that reason.
++
++    The marker is removed only once ``d`` is UNPLANNED. A re-open that fails (``run_issue``
++    raised, which :func:`_isolate` reports) leaves ``d`` ITERATE_PLAN with its marker, so it
++    stays parked: this run does not re-plan, build or wait on it (:func:`_replan_parked`), as
++    in the run that parked it, and the next run that drives it tries again. Removed
++    before the re-open, a failed one left ``d`` ITERATE_PLAN with no marker, and the wave's
++    build then re-planned and rebuilt it in a wave its OLD brief had set — what the park
++    exists to prevent. A marker on a bundle that is no longer ITERATE_PLAN when the run takes
++    it on (its iterate-plan applied another way since) is just removed. The caller holds
++    ``d``'s claim (#565)."""
++    marker = d / state.SAME_WAVE_PARKED
++    if not marker.exists():
++        return False
++    if state.state(d) != state.ITERATE_PLAN:
++        with contextlib.suppress(OSError):
++            marker.unlink()
++        return False
++    print(f"flow: {d.name} — applying the iterate-plan an earlier run recorded and parked "
++          f"(its accept was refused by the same-wave check): re-opening it for Plan before "
++          f"this run sets its waves", file=sys.stderr)
++    _isolate(d, "re-opening for Plan", lambda: driver.run_issue(d, cfg))
++    left = state.state(d)
++    if left != state.UNPLANNED:
++        if left == state.ITERATE_PLAN:
++            print(f"flow: {d.name} — not re-opened for Plan, so its iterate-plan stays parked: "
++                  f"this run does not re-plan, build or publish it, and the next `pdca flow` "
++                  f"run that drives it tries again", file=sys.stderr)
++        return False
++    with contextlib.suppress(OSError):
++        marker.unlink()
++    return True
++
++
++def _replan_unparked(cfg: Config, bundles: list[Path], *, csv: str | None,
++                     claims: drive_claim.Run | None) -> list[Path]:
++    """``bundles`` with each iterate-plan an earlier run parked among them applied
++    (:func:`_unpark`) and re-planned in ONE Plan session over those (#782) — for the intake
++    paths with no Plan pre-pass of their own: :func:`flow_batch`'s sweep and a split's
++    adopted children (:func:`_adopt_split_children`). :func:`flow_ids` un-parks its ids
++    before its own pre-pass instead, which re-plans them with the rest. Called once the run
++    holds their claims (#565) and before anything is levelled from their briefs. One the
++    planner leaves UNPLANNED has no brief: named, let go and left out, as an intake path
++    leaves out any bundle with no brief. A Plan session that raises leaves them all so, and
++    never stops the run — adoption can call this after earlier waves have published. One
++    whose re-open fails stays in, parked (:func:`_unpark`): the run neither builds nor waits
++    on it."""
++    reopened = [d for d in bundles if _unpark(cfg, d)]
++    if not reopened:
++        return bundles
++    ids = [d.name.removeprefix("issue_") for d in reopened]
++    try:
++        leaves.do_plan_batch(cfg, csv, ids=ids)
++    except Exception as exc:  # noqa: BLE001 — one failed Plan session never stops the run
++        print(f"flow: the Plan session re-planning {', '.join(d.name for d in reopened)} "
++              f"failed ({type(exc).__name__}: {exc})", file=sys.stderr)
++    left = [d for d in reopened if state.state(d) == state.UNPLANNED]
++    for d in left:
++        print(f"flow: {d.name} — no brief.md after its re-plan, NOT driven (brief it at Plan, "
++              f"then `pdca flow {d.name.removeprefix('issue_')}`)", file=sys.stderr)
++        if claims is not None:
++            claims.release(d)
++    return [d for d in bundles if d not in left]
++
++
++def _replan_parked(d: Path) -> bool:
++    """Whether bundle ``d``'s iterate-plan is parked to the next run (#782,
++    :func:`_park_replan`): the marker is there and it is still ITERATE_PLAN."""
++    try:
++        return (d / state.SAME_WAVE_PARKED).exists() and state.state(d) == state.ITERATE_PLAN
++    except Exception:  # noqa: BLE001 — a bundle that cannot be read is not parked
++        return False
++
++
++def _settled(d: Path) -> bool:
++    """Whether the wave has done all it will for bundle ``d``, which is not terminal (#782):
++    parked after its one more session (:func:`_parked`), or its iterate-plan parked to the
++    next run (:func:`_replan_parked`)."""
++    return _parked(d) or _replan_parked(d)
++
++
++def _same_wave_starts(wave: list[Path]) -> None:
++    """Ready the refused bundles of a wave for this run (#782), before anything is built: a
++    refused-accept record (``state.SAME_WAVE_REFUSAL``) has its count of sessions set back
++    to none, not deleted. So each run offers a refused bundle one session, then names it
++    with its step (:func:`_parked`); deleted, a later run would offer it one every pass. A
++    parked iterate-plan is applied earlier, as the run takes the bundle on (:func:`_unpark`)."""
++    for d in wave:
++        rec = _refusal(d)
++        if rec is not None and rec["offered"]:
++            _write_refusal(d, {**rec, "offered": 0})
++
++
++def _report_same_wave(wave: list[Path]) -> None:
++    """At the end of a wave, one stderr line per bundle of it the wave has done all it will
++    for (#782, :func:`_settled`), and that it is not published — never the pass budget,
++    which is not why it stopped: one parked after its one more session, with why its accept
++    was refused and the step; one whose iterate-plan is parked, with when it is re-planned."""
++    for d in wave:
++        rec = _refusal(d)
++        if _parked(d) and rec is not None:
++            print(f"flow: {d.name} [{state.AWAITING_SIGNOFF}] — not accepted: {rec['why']}; "
++                  f"the sign-off session it was offered since recorded nothing that settled "
++                  f"it, so this run offers it no more and it is NOT published. To go on: "
++                  f"{rec['step']}.", file=sys.stderr)
++        elif _replan_parked(d):
++            why = f": {rec['why']}" if rec is not None else ""
++            print(f"flow: {d.name} [{state.ITERATE_PLAN}] — not accepted{why}; its sign-off "
++                  f"chose iterate-plan, which this run does not apply, so it is NOT "
++                  f"published. The next `pdca flow` run that drives it re-plans it first.",
++                  file=sys.stderr)
++
++
+ #: :func:`_apply_recorded_decision` outcome meaning "the bundle carries no decision, so it
+ #: still owes a sign-off session". Deliberately distinct from every other outcome, because
+ #: only this one may open a session: ``None`` means a decision WAS on disk but could not be
+@@ -248,7 +666,8 @@ UNDECIDED = "undecided"
+ 
+ 
+ def _apply_recorded_decision(
+-    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool
++    cfg: Config, d: Path, *, by: str, today: str, apply_now: bool,
++    same_wave: _SameWave | None = None,
+ ) -> str | None:
+     """Consume the decision the bundle **already carries**, before any session is offered.
+ 
+@@ -276,11 +695,15 @@ def _apply_recorded_decision(
+     or the record is dropped / the summary repaired and the bundle goes back to reassemble
+     (:func:`_repair_unsignable`). Those paths stay reported — each already prints its own
+     line naming this bundle and this action — but they must not be reported as an apply.
++
++    ``same_wave`` is handed to :func:`_apply_decision` (#782): an accept recorded before the
++    session is checked against the bundle's wave exactly as one written in it.
+     """
+     action = leaves.signoff_decision(d)
+     if not action:
+         return UNDECIDED
+-    outcome = _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now)
++    outcome = _apply_decision(cfg, d, by=by, today=today, apply_now=apply_now,
++                              same_wave=same_wave)
+     if outcome == action:
+         print(f"flow: {d.name} — applied the '{action}' sign-off decision already recorded "
+               f"in the bundle; no new session", file=sys.stderr)
+@@ -2736,6 +3159,9 @@ def _adopt_split_children(cfg: Config, candidates: list[Path], *, k: int,
+             kids = [c for c in kids if not _refused_child(claims, parent, c)]
+         # Only now, with the claim held: a child adopted into the run has a brief (#597).
+         kids = [c for c in kids if _admit(cfg, c, claims)]
++        # …and one whose iterate-plan an earlier run parked (#782) is re-planned before the
++        # reschedule below levels it, so its new brief sets its wave.
++        kids = _replan_unparked(cfg, kids, csv=None, claims=claims)
+         to_examine += onward      # a generation that already closed is walked THROUGH
+         if kids:
+             taken |= {c.name for c in kids}
+@@ -2828,7 +3254,7 @@ def _pass_pool(allowance: int, wave_list: list[list[Path]]) -> int:
+ 
+ 
+ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+-                max_passes: int | None = None) -> int:
++                max_passes: int | None = None, same_wave: _SameWave | None = None) -> int:
+     """Drive ONE wave's bundles to all-terminal (COMPLETE / DISCONTINUED) with iteration,
+     then the cheap-first sign-off restricted to the wave. Publishing and folding are the
+     caller's. The pass loop mirrors the prior single-batch driver: build-all
+@@ -2849,14 +3275,32 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+     would hand the next (possibly adopted) wave a budget the operator never allowed. Both
+     are pinned — ``test_a_wave_that_runs_its_allowance_out_still_charges_the_run_pool``,
+     ``test_a_wave_that_stalls_charges_the_run_pool_for_what_it_spent``. Defaults to
+-    ``cfg.max_passes`` (``[driver].max_passes``)."""
++    ``cfg.max_passes`` (``[driver].max_passes``).
++
++    ``same_wave`` (#782): this is a wave the fold runs after (:func:`_drive_and_act` builds
++    it). Both accept routes — the pre-apply and the post-session apply — then refuse an
++    accept whose change would conflict with an accepted bundle of the wave, or whose check
++    did not complete (:func:`_same_wave_refused`). Whether or not it is given, a bundle such
++    a refusal left with its row open is offered ONE more session; when that one records
++    nothing that settles it, the wave stops offering it (:func:`_parked`), ends once its
++    other bundles are terminal, and names it with the refusal and its step
++    (:func:`_report_same_wave`) — never with the pass budget, which it would otherwise spin
++    to. A session is counted only once ``run_signoff_batch`` returns, and the count is set
++    back to none as each run's wave starts (:func:`_same_wave_starts`), so each run offers it
++    one. A plain C6 refusal has no such record and is offered a session every pass, as
++    before. An iterate-plan its session records instead is parked to the next run
++    (:func:`_park_replan`): the wave neither builds nor waits on it, and the next run that
++    drives it re-plans it before it sets that run's waves (:func:`_unpark`)."""
+     max_passes = cfg.max_passes if max_passes is None else max_passes
+     names = {b.name for b in wave}
++    _same_wave_starts(wave)
+     used = 0
+     for _ in range(max_passes):
+         used += 1
+         before = [state.state(d) for d in wave]
+-        _build_all(cfg, wave)
++        # A bundle whose iterate-plan is parked to the next run is not planned, so not
++        # built, in this one (#782): it would be rebuilt beside the bundles it was refused for.
++        _build_all(cfg, [d for d in wave if not _replan_parked(d)])
+         # Before the human sees the queue, take the bundles whose findings are purely
+         # implementation-level off it (#264): they become ITERATE_DO, drop out of
+         # `awaiting_signoff`, and the next pass's build-all rebuilds them — exactly as a
+@@ -2868,7 +3312,10 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+                 if _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
+                         cfg, d, by=by, today=today, apply_now=False)):
+                     auto_iterated = True
+-        pending = [e.bundle for e in queue.awaiting_signoff(cfg) if e.bundle.name in names]
++        # A bundle the same-wave check refused that has had its one more session is left
++        # out (#782, `_parked`): nothing it carries can settle it this wave.
++        pending = [e.bundle for e in queue.awaiting_signoff(cfg)
++                   if e.bundle.name in names and not _parked(e.bundle)]
+         if not pending:
+             # A fired auto-iterate IS progress, even though it leaves the bundle in the state
+             # the pass began in (PR #270 review). A bundle already ITERATE_DO gets rebuilt by
+@@ -2882,8 +3329,11 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+             # AWAITING_SIGNOFF, and it reaches the human through `pending`.
+             if not auto_iterated and [state.state(d) for d in wave] == before:
+                 # Genuinely stuck (all terminal / planner declined an UNPLANNED) — but an
+-                # ITERATE_* bundle here is progress the driver can no longer make.
+-                _warn_abandoned(wave, why="a full pass made no progress")
++                # ITERATE_* bundle here is progress the driver can no longer make. One the
++                # same-wave check settled is named with its own step instead (#782).
++                _warn_abandoned([d for d in wave if not _settled(d)],
++                                why="a full pass made no progress")
++                _report_same_wave(wave)
+                 return used
+             continue    # progress (e.g. an iterate-plan re-open) — give it another pass
+         # Read before asking (issue #453). A pending bundle may already carry a decision from
+@@ -2900,7 +3350,8 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+         for d in pending:
+             applied = _isolate(d, "applying the recorded sign-off decision",
+                                lambda d=d: _apply_recorded_decision(
+-                                   cfg, d, by=by, today=today, apply_now=False))
++                                   cfg, d, by=by, today=today, apply_now=False,
++                                   same_wave=same_wave))
+             if applied in (UNDECIDED, "blocked"):
+                 needing_session.append(d)
+         for chunk in _chunks(needing_session, SIGNOFF_BATCH_SIZE):
+@@ -2910,19 +3361,29 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+                 print(f"flow: sign-off session over {[b.name for b in chunk]} failed "
+                       f"({type(exc).__name__}: {exc}); applying decisions written so far",
+                       file=sys.stderr)
++            else:
++                # A session that ran is the one more a same-wave refusal is offered (#782); a
++                # dropped one is not, and is offered again. Counted before the apply below,
++                # so a new refusal it brings gets one more session of its own.
++                for d in chunk:
++                    _session_offered(d)
+             for d in chunk:
+                 _isolate(d, "sign-off", lambda d=d: _apply_decision(
+-                    cfg, d, by=by, today=today, apply_now=False))
+-        if all(state.state(d) in _TERMINAL for d in wave):
++                    cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
++        if all(state.state(d) in _TERMINAL or _settled(d) for d in wave):
++            _report_same_wave(wave)
+             return used
+     # Budget spent with work still in flight. An `iterate-do` recorded on the last allowed
+     # pass defers its rebuild to "the next pass's build-all" — which never comes. The
+     # allowance is named as THIS WAVE's (#469): once a run adopts, a later wave gets what is
+     # left of the run's pool, and "exhausted after 1 pass(es); raise [driver].max_passes"
+     # while that setting reads 20 is a contradiction to the operator it is addressed to.
+-    _warn_abandoned(wave, why=f"pass budget exhausted after {max_passes} pass(es) — this "
+-                             f"wave's allowance out of the run's pool; raise "
+-                             f"[driver].max_passes / PDCA_MAX_PASSES / --max-passes")
++    # A bundle the same-wave check settled is not waiting on the budget (#782).
++    _warn_abandoned([d for d in wave if not _settled(d)],
++                    why=f"pass budget exhausted after {max_passes} pass(es) — this "
++                        f"wave's allowance out of the run's pool; raise "
++                        f"[driver].max_passes / PDCA_MAX_PASSES / --max-passes")
++    _report_same_wave(wave)
+     return used
+ 
+ 
+@@ -3156,7 +3617,11 @@ def _drive_and_act(
+     integration line: ``"unpushed"`` for one that pushed no branch (#593) and ``"conflict"``
+     for one whose branch conflicts with a same-wave bundle merged before it (#674), or with
+     bundles already on the line that explain the whole clash (#747). Such a bundle is
+-    COMPLETE in the returned map, which therefore cannot say it was held.
++    COMPLETE in the returned map, which therefore cannot say it was held. On a wave the
++    fold runs after, the same-wave kind is found at sign-off instead (#782,
++    :func:`_same_wave_refused`): such a bundle is not accepted, so it is AWAITING_SIGNOFF in
++    the map — unfinished, not held — and the fold holds one only when the human overrode
++    that refusal, or a branch changed after its accept.
+     ``"base"`` (#738) for one held before it was built, because its own base could not be
+     built (:func:`_bundle_bases`): not driven this run — PLANNED in the map, for one not
+     built yet — and named on stderr with the cause and the fix. ``cli._flow`` reads this to
+@@ -3410,8 +3875,20 @@ def _drive_and_act(
+         # is smaller — the second term is the admission rule again, applied to the wave that
+         # was let in (#469); with the pool covering the live schedule (#473) it can only bite
+         # if a wave came to spend more than it was handed.
++        # On a wave the fold below runs after — its own condition for a non-dry `held_out`:
++        # not the last wave, publishing on, stack mode, a publisher that is not stubbed — an
++        # accept that would add a same-wave hold to that fold, or whose check of that did not
++        # complete, is refused at sign-off (#782), so no accepted bundle of the wave goes
++        # without a PR for that reason. The check merges onto the line as that fold will
++        # find it: `folded_tips` (the carry's, or an earlier wave's fold), else the base.
++        # The fold keeps its own hold (#674) for an override, or a branch that changed after
++        # its accept.
++        same_wave = (_SameWave(wave=tuple(runnable), k=k, folded_tips=dict(folded_tips),
++                               batch=tuple(run_batch))
++                     if (k < len(wave_list) - 1 and do_publish and not merge_mode
++                         and cfg.publisher.mode != "stub") else None)
+         spent += _drive_wave(cfg, runnable, by=by, today=today,
+-                             max_passes=min(allowance, budget - spent))
++                             max_passes=min(allowance, budget - spent), same_wave=same_wave)
+         # A bundle that SPLIT during this wave hands its children back to the run that
+         # caused the split (#469), spliced into the waves AFTER this one — instead of
+         # ending with the parent terminal, the children PLANNED, and the operator
+@@ -3662,7 +4139,9 @@ def flow_batch(
+     run holds it, or its claim cannot be recorded — is named and left alone, and the rest of
+     the batch is driven. One the scheduler then holds is let go again at once, since this
+     run will not drive it. The Plan session itself runs BEFORE any of this, and is not
+-    fenced: see :mod:`drive_claim`.
++    fenced: see :mod:`drive_claim`. A swept bundle whose iterate-plan an earlier run parked
++    (#782) is re-planned once it is claimed, in a Plan session of its own, before the sweep
++    is scheduled (:func:`_replan_unparked`).
+ 
+     ``claims`` also holds :func:`drive_claim.sweep_marker` for the SPAN of this call (#566):
+     from here until every in-flight bundle has been claimed or excluded, so
+@@ -3705,6 +4184,10 @@ def flow_batch(
+                 print("flow: nothing to drive — this run could not claim any in-flight "
+                       "bundle (each is named above).", file=sys.stderr)
+                 return {}
++        # After the claim too (#565), and before anything below reads a brief: an
++        # iterate-plan an earlier run parked (#782) is applied and re-planned now, so the
++        # new brief is the one the run schedules.
++        bundles = _replan_unparked(cfg, bundles, csv=csv, claims=claims)
+         # After the claim, never in the state filter above (#565): a briefless bundle past Do
+         # is given its brief or named and left out — never written while another run holds
+         # it, and never driven without one (#597).
+@@ -3784,7 +4267,10 @@ def flow_ids(
+     (planner skipped them) and terminal ids (COMPLETE / DISCONTINUED) are left alone —
+     except that an id terminal on a ``split`` is ALSO handed to :func:`_drive_and_act` as an
+     **adoption seed** (#473), so a run named after a parent whose children an earlier run
+-    stranded drives those children instead of only re-printing the hint at them.
++    stranded drives those children instead of only re-printing the hint at them. An id
++    whose iterate-plan an earlier run parked (#782) is re-opened for Plan just before the
++    pre-pass (:func:`_unpark`), so the pre-pass re-plans it with the rest and its new brief
++    sets the run.
+ 
+     Returns ``{issue_id: state}`` for **every id it was given** (issue #468), driven or
+     skipped — a skipped id's disposition is its state on disk, the same value
+@@ -3826,6 +4312,11 @@ def flow_ids(
+             # the bundle stays RESOLVED and the drive-set filter below skips it with
+             # its own terminal note — loud, never a silent "planned" claim.
+ 
++    # An iterate-plan an earlier run parked (#782) is applied first: the bundle is then
++    # UNPLANNED, so the pre-pass below re-plans it with the rest, and its new brief is the one
++    # `_drive_and_act` sets the run's waves, merge waits (#647) and own bases (#727) from.
++    for iid in ids:
++        _unpark(cfg, cfg.bundle(iid))
+     # Optional Plan pre-pass (#65): brief the UNPLANNED ids in one shared session, before
+     # the drive set is filtered, so the un-briefed ones become drivable. A csv enables it too.
+     if plan_missing or csv:
+diff --git a/template/src/pdca_harness/integrate.py b/template/src/pdca_harness/integrate.py
+index 5cbc68b..f3b580f 100644
+--- a/template/src/pdca_harness/integrate.py
++++ b/template/src/pdca_harness/integrate.py
+@@ -66,7 +66,10 @@ is a loud :class:`IntegrationError` that stops the run before the next wave buil
+ broken base — unless its conflict is with bundles of its own wave merged before it (it
+ merges cleanly onto the line as the wave found it, but not onto that line plus them): the
+ flow's fold then holds just that bundle out of the line and names the bundles it conflicts
+-with (``held_out``, #674). Mechanics are deterministic ``git`` subprocesses (no model).
++with (``held_out``, #674). On a wave a fold runs after, the flow applies that same rule at
++sign-off, to the commits publish would push, and refuses the accept that would add such a
++hold (:func:`same_wave_clash`, #782); the fold's own hold stays as the last check.
++Mechanics are deterministic ``git`` subprocesses (no model).
+ """
+ 
+ from __future__ import annotations
+@@ -76,7 +79,7 @@ import hashlib
+ import subprocess
+ import sys
+ import time
+-from collections.abc import Collection, Iterable, Mapping, Sequence
++from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+ from pathlib import Path
+ 
+ from . import brief, merged, publish, waves
+@@ -138,6 +141,16 @@ class _Rewritten(IntegrationError):
+         self.name = name
+ 
+ 
++class _Unbuildable(IntegrationError):
++    """A bundle's would-be commit cannot be built for a reason that is the bundle's own
++    (#782, :func:`_would_be`): the ref publish cuts its branch from does not resolve to a
++    commit, or its ``patch.diff`` does not apply to that ref's tree (``git apply --check
++    --cached``). Publish runs those same steps, so it cannot push that bundle either.
++    :func:`same_wave_clash` leaves such a sibling out of its trial. For the bundle being
++    accepted it is a check that could not complete, as any other :class:`IntegrationError`
++    is. A failure of a later step is never this class: it is the tree's, not the bundle's."""
++
++
+ def integration_branch(cfg: Config, base: str, batch: Iterable[str] | None = None) -> str:
+     """The run-scoped integration branch for a target ``base`` — deterministic (a resumed run
+     rebuilds the same branch) and **injective in the base** (#187): the base is flattened to a
+@@ -750,6 +763,282 @@ def fold(cfg: Config, accepted: list[Path], *, dry_run: bool = False,
+     return result
+ 
+ 
++def same_wave_clash(cfg: Config, d: Path, siblings: Sequence[Path], *,
++                    tip: str | None, batch: Collection[str] | None
++                    ) -> tuple[list[str], list[str]] | None:
++    """Whether accepting bundle ``d`` would add a same-wave hold to the :func:`fold` that
++    runs after its wave (#782): ``(partners, paths)`` if so, else None.
++
++    ``siblings``: the bundles of ``d``'s wave already accepted, each with a patch on ``d``'s
++    own target (the caller picks them: each target folds onto a line of its own). The rule is
++    the fold's (``held_out``, #674: :func:`_held_by`), applied to what that fold will merge:
++    each bundle's would-be commit — its ``patch.diff`` committed onto the commit publish cuts
++    its branch from (:func:`publish.cut_base`), built here on no branch and never pushed
++    (:func:`_would_be`). They are merged in the fold's order — name order within a wave —
++    onto ``pre``, the line as the fold after the wave finds it: ``tip``, the tip this run
++    last pushed (or carried) for the target, else ``<base_remote>/<base>``, where the run's
++    first fold of the target starts it. ``batch`` names the line's branch, as for
++    :func:`fold`.
++
++    A sibling publish will never push is no partner (the 2026-11-04 ruling): the fold never
++    merges it, so it is left out of the trial, named on stderr with why (:func:`_left_out`;
++    that line is the only record of it), and ``d`` is checked against the rest. Exactly
++    three tests decide that, each a read of the sibling's own inputs and none of the tree's
++    health: :func:`publish.cut_base` gives it no cut (no usable target, a ``Stacks on``
++    prerequisite with no published branch); after the fetch, its cut ref does not resolve to
++    a commit; or ``git apply --check --cached`` rejects its ``patch.diff`` on that ref's tree
++    — the two :class:`_Unbuildable` steps of :func:`_would_be`, which read the ref and the
++    patch alone. Any other step of a sibling's build that fails is the tree's or the
++    check's, and raises as below: a lock left behind, a tree half reset, or an ignored file
++    the reset keeps where a patch adds one must never read as "this sibling cannot be
++    built", which would drop every sibling and accept ``d`` unchecked. With no partner left
++    there is no trial, and None is returned once ``d``'s own commit is built.
++
++    "Adds a hold" (the #395 ruling of 2026-10-23): the partners and ``d`` merged so have the
++    fold hold more bundles than the partners alone (:func:`_wave_holds`). Only a
++    :func:`_held_by` hold counts — a commit that does not merge onto ``pre`` alone conflicts
++    with the line, which the fold judges after publish (#747, :func:`_held_by_line`), so here
++    it is neither held nor merged. Whichever bundle was accepted first is kept, unless an
++    earlier override already has the fold holding a bundle of the wave: ``d`` is refused also
++    when it sorts first and the bundle its merge makes the fold hold is a sibling. The rule
++    counts holds, though. Once a ticked row has let through a bundle the fold holds, an
++    accept that only trades that hold for a hold of a bundle accepted earlier goes through
++    (the loophole the 2026-10-23 ruling accepts). ``partners``: for a newly held ``d``, the
++    siblings it conflicts with; for a newly held sibling, that sibling. ``paths``: the files
++    they conflict in. Both sorted, so one conflict always reads the same.
++
++    Runs in the target's shared integration worktree under its :func:`integ_lock`, entered
++    on an ``ExitStack`` as the flow's fold enters it (``flow._fold_lines``), after the fetch
++    a fold makes (:func:`_prepare_worktree`), each fetch tried twice (:func:`_fetch`): one
++    that fails once refuses no accept. Every exit, a raising one included, leaves the
++    tree on the line's branch at ``pre``, clean (:func:`_back_on`); nothing is pushed.
++    Raises :class:`IntegrationError` when the check cannot complete: the lock, a fetch,
++    starting the line's branch, reading ``pre``, ``d``'s own would-be commit failing any of
++    its steps (its cut included, :class:`_Unbuildable`), a step of a sibling's build other
++    than the three tests above, a merge that fails with no conflicting path. Raises
++    :class:`IntegrationTreeError` / :class:`_LineBroken`, as the fold does (#631, #623), when
++    the tree cannot be put back — chained (``raise … from``) to the error already being
++    raised, if there was one, and saying in its own words what failed first
++    (:func:`_put_back_after`), however deep that was: a trial merge's own reset
++    (:func:`_trial`) chains it the same way."""
++    order = sorted([*siblings, d], key=lambda p: p.name)
++    repo_spec, base, _slug = publish._resolve_target(d)
++    cuts: dict[str, tuple[str, str]] = {}
++    for x in order:
++        cut = publish.cut_base(cfg, x)
++        if cut is not None:
++            cuts[x.name] = cut
++            continue
++        cause = (f"publish would cut no branch for {x.name} (no usable target, or a "
++                 f"`Stacks on` prerequisite with no published branch)")
++        if x.name == d.name:
++            raise IntegrationError(f"{cause}, so the commit it would push cannot be built",
++                                   cause=cause)
++        _left_out(d, x.name, cause)
++    order = [x for x in order if x.name in cuts]
++    repo = publish._checkout_path(cfg, repo_spec)
++    branch = integration_branch(cfg, base, batch)
++    start = tip or f"{cfg.base_remote}/{base}"
++    with contextlib.ExitStack() as locks:
++        wt = _integ_worktree(repo, base)
++        if not locks.enter_context(integ_lock(wt)):
++            cause = f"could not take the integration lock next to {wt.name}"
++            raise IntegrationError(f"{cause} — fix the checkout's parent directory, then "
++                                   f"re-run", cause=cause)
++        wt = _prepare_worktree(repo, cfg.base_remote, base,
++                               remotes=[r for r, _ref in cuts.values()], attempts=2)
++        _reset_tree(wt, "HEAD")
++        if _git(wt, "checkout", "-q", "-B", branch, start) != 0:
++            cause = f"could not start {branch} off {start} in {wt}"
++            raise IntegrationError(f"{cause} — check that checkout, then re-run", cause=cause)
++        pre = _rev(wt, "HEAD")
++        if pre is None:
++            cause = f"could not read the tip of {branch} in {wt}"
++            raise IntegrationTreeError(f"{cause} — check that checkout, then re-run",
++                                       cause=cause)
++        alone: dict[str, tuple[list[str], list[str]]] = {}
++        held: dict[str, tuple[list[str], list[str]]] = {}
++        try:
++            built: list[tuple[str, str]] = []
++            for x in order:
++                try:
++                    built.append((x.name, _would_be(wt, x, cuts[x.name][1])))
++                except _Unbuildable as exc:
++                    if x.name == d.name:
++                        raise
++                    _left_out(d, x.name, exc.cause)
++            partners = [b for b in built if b[0] != d.name]
++            if partners:
++                _back_on(wt, branch, pre)
++                alone = _wave_holds(wt, branch, pre, partners)
++                _back_on(wt, branch, pre)
++                held = _wave_holds(wt, branch, pre, built)
++        except BaseException as exc:
++            _put_back_after(exc, lambda: _back_on(wt, branch, pre))
++            raise
++        _back_on(wt, branch, pre)
++    if len(held) <= len(alone):
++        return None
++    partner_names: set[str] = set()
++    paths: set[str] = set()
++    for name, (its, files) in held.items():
++        if name not in alone:
++            partner_names.update(its if name == d.name else [name])
++            paths.update(files)
++    return sorted(partner_names), sorted(paths)
++
++
++def _left_out(d: Path, name: str, cause: str) -> None:
++    """Say on stderr that sibling ``name`` is left out of bundle ``d``'s same-wave check, and
++    why (#782, :func:`same_wave_clash`): publish cannot push it, so the fold has nothing of
++    it to merge. The only record of it: no §6 row, no refusal."""
++    print(f"integrate: {name} is left out of {d.name}'s same-wave check — {cause}; so publish "
++          f"cannot push it as it stands, and the fold has nothing of it to merge. {d.name} is "
++          f"checked against the rest of its wave.", file=sys.stderr)
++
++
++def _would_be(wt: Path, d: Path, ref: str) -> str:
++    """The commit publish would push for bundle ``d`` (#782), made in ``wt`` on a detached
++    HEAD and never pushed: publish's own steps less the fetch and the push — resolve ``ref``
++    (:func:`publish.cut_base`), check it out, check that ``d``'s ``patch.diff`` applies to
++    its tree (``git apply --check --cached``, as publish's ``Onto branch`` path checks, but
++    against the index the checkout set), apply it, stage everything, commit. So it has the
++    parent and the tree of the branch publish pushes (the message differs, and no commit
++    hook runs).
++
++    Two failures are ``d``'s own, and raise :class:`_Unbuildable`: ``ref`` does not resolve
++    to a commit (``git rev-parse --verify <ref>^{commit}``), or ``git apply --check --cached``
++    rejects the patch on ``ref``'s tree. Publish fails on that patch at that ref too. Both
++    read only ``ref`` and the patch, never what the tree holds: ``wt`` keeps ignored files
++    (:func:`_reset_tree`), and one at a path the patch adds must not make ``d`` look
++    unbuildable. Every other failure — the tree that will not reset, the checkout of a ref
++    that resolves, the apply after a passing check (a file left in the tree where the patch
++    adds one, say), ``add``, ``commit``, reading HEAD — is the tree's, and raises a plain
++    :class:`IntegrationError` (:class:`IntegrationTreeError` for the reset). Each names the
++    step. The caller puts the tree back."""
++    def failed(what: str, kind: type[IntegrationError] = IntegrationError
++               ) -> IntegrationError:
++        cause = f"{d.name}'s would-be commit could not be built: {what}"
++        return kind(f"{cause} (in {wt}) — check that checkout and the bundle's patch, then "
++                    f"re-run", cause=cause)
++
++    patch = str((d / "patch.diff").resolve())
++    if _rev(wt, ref) is None:
++        raise failed(f"{ref}, where publish cuts its branch, does not resolve to a commit",
++                     _Unbuildable)
++    _reset_tree(wt, "HEAD")
++    if _git(wt, "checkout", "-q", "--detach", ref) != 0:
++        raise failed(f"could not check out {ref}")
++    # `--cached`: against the index the checkout just set to the ref's tree, so only the ref
++    # and the patch decide it. Against the tree, an ignored file the reset keeps, at a path
++    # the patch adds, would make it fail and leave the bundle out of the check.
++    if _git(wt, "apply", "--check", "--cached", patch) != 0:
++        raise failed(f"its patch.diff does not apply onto {ref}, where publish cuts its "
++                     f"branch", _Unbuildable)
++    steps = ((("apply", patch), f"`git apply` failed onto {ref}, though `git apply --check` "
++                                f"passed"),
++             (("add", "--all"), "`git add --all` failed"),
++             (("commit", "-q", "--no-verify", "-m",
++               f"pdca-integrate: would-be commit of {d.name}"), "`git commit` failed"))
++    for args, what in steps:
++        if _git(wt, *args) != 0:
++            raise failed(what)
++    head = _rev(wt, "HEAD")
++    if head is None:
++        cause = f"{d.name}'s would-be commit could not be read in {wt}"
++        raise IntegrationError(cause, cause=cause)
++    return head
++
++
++def _wave_holds(wt: Path, branch: str, pre: str, built: Sequence[tuple[str, str]]
++                ) -> dict[str, tuple[list[str], list[str]]]:
++    """What the fold's same-wave rule (#674) holds of ``built`` — ``(name, commit)`` in fold
++    order — merged one after another onto ``branch`` in ``wt``, checked out at ``pre``, as
++    :func:`fold` merges a wave (#782): a commit whose merge conflicts once others of
++    ``built`` are merged is held, never merged, exactly when :func:`_held_by` says so. One
++    that conflicts with ``pre`` itself is neither held nor merged (#747 is the fold's, after
++    publish). A merge that fails with no conflicting path is a failed git step and raises.
++    Leaves ``branch`` where the merges took it: the caller puts it back."""
++    held: dict[str, tuple[list[str], list[str]]] = {}
++    kept: list[tuple[str, str]] = []
++    for name, head in built:
++        rc, paths = _merge(wt, head, f"pdca-integrate: trial merge of {name}")
++        if rc == 0:
++            kept.append((name, head))
++        elif not paths:
++            cause = (f"could not try merging {name}'s would-be commit in {wt} — `git merge` "
++                     f"exited {rc} with no conflicting path")
++            raise IntegrationError(f"{cause}, so a git step failed: check that checkout, then "
++                                   f"re-run", cause=cause)
++        elif kept:
++            clash = _held_by(wt, branch, head, pre, kept)
++            if clash:
++                held[name] = clash
++    return held
++
++
++def _back_on(wt: Path, branch: str, at: str) -> None:
++    """Put ``wt`` back on ``branch`` at ``at``, clean (#782): after the same-wave check, or a
++    step of it, the line is where the check found it, whatever the step left — a merge, a
++    detached HEAD, untracked files. A tree that cannot be reset raises
++    :class:`IntegrationTreeError` (:func:`_reset_tree`); one that will not go back on
++    ``branch`` at ``at``, :class:`_LineBroken`. After a step that raised, the caller runs this
++    through :func:`_put_back_after`, so that error is not lost if this one fails too."""
++    _reset_tree(wt, "HEAD")
++    if (_git(wt, "checkout", "-q", branch) != 0 or _git(wt, "reset", "-q", "--hard", at) != 0
++            or _rev(wt, "HEAD") != at):
++        cause = f"could not put {branch} back at {at} in {wt} after the same-wave check"
++        raise _LineBroken(f"{cause} — check that checkout, then re-run", cause=cause)
++
++
++def _put_back_after(first: BaseException | None, put_back: Callable[[], None]) -> None:
++    """Run ``put_back`` — a step that puts the shared integration worktree back, raising an
++    :class:`IntegrationError` when it cannot (:class:`IntegrationTreeError`,
++    :class:`_LineBroken`: #631, #623) — after a step that raised ``first``, or that raised
++    nothing (``None``: its error is raised as it is). An error it raises while ``first`` was
++    being raised replaces ``first``, as a broken tree must reach the caller; so it is chained
++    to it (``raise … from``, #782) and its words end with what failed first
++    (:func:`_earlier`): the first failure is still reported, however many cleanups failed
++    after it. A ``first`` that is no ``Exception`` (a ``^C``) is never replaced: the tree is
++    put back if it goes, its error dropped if it does not, and the caller raises ``first`` on.
++    """
++    try:
++        put_back()
++    except IntegrationError as exc:
++        if first is None:
++            raise
++        if not isinstance(first, Exception):
++            return
++        then = _earlier(first)
++        kind = (_LineBroken if isinstance(exc, _LineBroken)
++                else IntegrationTreeError if isinstance(exc, IntegrationTreeError)
++                else IntegrationError)
++        raise kind(f"{exc}{then}", cause=f"{exc.cause}{then}") from first
++
++
++def _first_of(exc: BaseException) -> BaseException:
++    """The error the chain ``exc`` ends started with (#782): followed back through each
++    error's ``__cause__``, else its ``__context__`` (an error raised while handling it), to
++    one raised while no other was. ``exc`` itself when it was."""
++    seen = {id(exc)}
++    while True:
++        prev = exc.__cause__ or (None if exc.__suppress_context__ else exc.__context__)
++        if prev is None or id(prev) in seen:
++            return exc
++        seen.add(id(prev))
++        exc = prev
++
++
++def _earlier(first: BaseException) -> str:
++    """`` (after an earlier failure: <words>)``, which an error raised while ``first`` was
++    adds to its own words (#782, :func:`_put_back_after`): the words of the error that chain
++    started with (:func:`_first_of`) — an :class:`IntegrationError`'s ``cause``, else its
++    message, else its type — on one line."""
++    root = _first_of(first)
++    said = getattr(root, "cause", None) or str(root) or type(root).__name__
++    return f" (after an earlier failure: {' '.join(str(said).split())})"
++
++
+ def _bundle_name(name: str) -> str:
+     """``name`` as a bundle's name, given as one or as its id: ``500`` and ``issue_500`` are
+     one bundle, as :func:`batch_key` counts them."""
+@@ -2174,11 +2463,15 @@ def _trial(wt: Path, branch: str, onto: str, revs: Sequence[str], *,
+     holds the worktree's lock (:func:`fold`). ``wins`` (#694): the index of the rev merged
+     with its side winning every clash with what came before it (:func:`_merge_over`), so it
+     never stops the trial. ``made`` (#747): when all merge cleanly, gets the commit the
+-    trial ended on — on no branch, for a later trial to merge."""
++    trial ended on — on no branch, for a later trial to merge. A step that raises is still
++    followed by that reset; if the reset fails too, its error is chained to the step's
++    (``raise … from``) and names it (:func:`_put_back_after`, #782), so what failed first is
++    not lost behind the broken tree."""
+     tip = _rev(wt, "HEAD")
+     if tip is None:
+         raise IntegrationTreeError(f"could not read the tip of {branch} in {wt} — check that "
+                                    f"checkout, then re-run")
++    first: BaseException | None = None
+     try:
+         if _git(wt, "checkout", "-q", "--detach", onto) != 0:
+             raise IntegrationTreeError(f"could not check out {onto} in {wt} to try a merge "
+@@ -2199,11 +2492,22 @@ def _trial(wt: Path, branch: str, onto: str, revs: Sequence[str], *,
+             made.append(_out(wt, "rev-parse", "--verify", "HEAD",
+                              what="the commit a trial merge made").strip())
+         return None, []
++    except BaseException as exc:
++        first = exc
++        raise
+     finally:
+-        _reset_tree(wt, "HEAD")
+-        if _git(wt, "checkout", "-q", branch) != 0 or _rev(wt, "HEAD") != tip:
+-            raise _LineBroken(f"could not put {branch} back at {tip} in {wt} after a trial "
+-                              f"merge — check that checkout, then re-run")
++        _put_back_after(first, lambda: _off_trial(wt, branch, tip))
++
++
++def _off_trial(wt: Path, branch: str, tip: str) -> None:
++    """Put ``wt`` back on ``branch`` at ``tip``, clean, after a trial merge (:func:`_trial`):
++    reset the tree (:func:`_reset_tree`, :class:`IntegrationTreeError` when it fails), then
++    check ``branch`` out — which the trial never moved — and raise :class:`_LineBroken` when
++    that fails or does not land on ``tip``."""
++    _reset_tree(wt, "HEAD")
++    if _git(wt, "checkout", "-q", branch) != 0 or _rev(wt, "HEAD") != tip:
++        raise _LineBroken(f"could not put {branch} back at {tip} in {wt} after a trial "
++                          f"merge — check that checkout, then re-run")
+ 
+ 
+ def _work(wt: Path, heads: Iterable[str | None], ends: Sequence[str], *,
+@@ -2316,7 +2620,9 @@ def _fetch(repo: Path, base_remote: str, remotes: Iterable[str] = (), *,
+     between, before it counts as failed — 2 for the carried-branch checks, which fetch
+     while no integration lock is held (:func:`_carried_tips` before a fold takes any,
+     :func:`rewritten_carried` at the end of the run), where a concurrent git process
+-    holding a ref lock in the same checkout can fail it once; 1 (no retry) everywhere
++    holding a ref lock in the same checkout can fail it once, and for the accept-time
++    same-wave check (:func:`same_wave_clash`, #782), which fetches on every accept that has
++    an accepted sibling, and whose failed fetch refuses that accept; 1 (no retry) everywhere
+     else."""
+     if not (repo / ".git").exists():
+         raise IntegrationError(f"checkout not found at {repo}")
+@@ -2335,11 +2641,12 @@ def _fetch(repo: Path, base_remote: str, remotes: Iterable[str] = (), *,
+ 
+ 
+ def _prepare_worktree(repo: Path, base_remote: str, base: str,
+-                      remotes: Iterable[str] = ()) -> Path:
+-    """Create (or reuse) the integration worktree off the freshly-fetched base (:func:`_fetch`);
+-    raise :class:`IntegrationError` if it can't be made (worktree isolation is required here
+-    — unlike Do/Check, there is no in-place fallback that would still produce the branch)."""
+-    _fetch(repo, base_remote, remotes)
++                      remotes: Iterable[str] = (), *, attempts: int = 1) -> Path:
++    """Create (or reuse) the integration worktree off the freshly-fetched base (:func:`_fetch`,
++    each fetch tried ``attempts`` times); raise :class:`IntegrationError` if it can't be made
++    (worktree isolation is required here — unlike Do/Check, there is no in-place fallback that
++    would still produce the branch)."""
++    _fetch(repo, base_remote, remotes, attempts=attempts)
+     wt = _integ_worktree(repo, base)
+     if not (wt / ".git").exists() and _git(repo, "worktree", "add", "--force",
+                                            str(wt), f"{base_remote}/{base}") != 0:
+diff --git a/template/src/pdca_harness/publish.py b/template/src/pdca_harness/publish.py
+index 403ee12..e2148a9 100644
+--- a/template/src/pdca_harness/publish.py
++++ b/template/src/pdca_harness/publish.py
+@@ -257,12 +257,10 @@ def publish(
+     # `checkout_base`, so the host-CI gate below fetches, pins and certifies the same commit
+     # (its `host_ci_base` is the recorded tip), and `_line_tip_refusal` first checks the line
+     # still holds it. pr_base is what `gh --base` gets — and it MUST be a branch in the
+-    # upstream (`--repo`) repo.
+-    cut_from_tip = wave_stacked and bool(wave_tip)
+-    if cut_from_tip:
+-        checkout_base = wave_tip
+-    else:
+-        checkout_base = f"origin/{stack_branch}" if stack_branch else f"{base_remote}/{base}"
++    # upstream (`--repo`) repo. The rule is `_checkout_base`, which the flow's accept-time
++    # same-wave check builds a bundle's would-be commit on too (#782, `cut_base`).
++    checkout_base, cut_from_tip = _checkout_base(cfg, base, wave_base=wave_base,
++                                                 wave_tip=wave_tip, stack_branch=stack_branch)
+     # A wave>0 bundle (a recorded `stack-base`) opens its PR against its REAL target base, on
+     # the own-repo and fork paths alike (#593): the integration branch is a run-scoped
+     # staging line, and a PR merged into it never reaches the target. The PR carries every
+@@ -764,6 +762,40 @@ def _stack_base_branch(cfg: Config, d: Path) -> str | None:
+     return _read_stack_base(d) or _stacks_on_branch(cfg, d)
+ 
+ 
++def _checkout_base(cfg: Config, base: str, *, wave_base: str, wave_tip: str,
++                   stack_branch: str | None) -> tuple[str, bool]:
++    """``(checkout_base, cut_from_tip)``: what :func:`publish` cuts a new PR's branch from,
++    and whether that is a recorded line commit. In stack mode a bundle with a recorded stack
++    base and line tip is cut from that tip (#593); else from the stack branch on origin,
++    else from the target base on the base remote. The one rule :func:`publish` and
++    :func:`cut_base` share (#782)."""
++    if cfg.wave_mode != "merge" and wave_base and wave_tip:
++        return wave_tip, True
++    return (f"origin/{stack_branch}" if stack_branch else f"{cfg.base_remote}/{base}"), False
++
++
++def cut_base(cfg: Config, d: Path) -> tuple[str, str] | None:
++    """``(remote, ref)`` for bundle ``d``: the remote :func:`publish` fetches, and the ref or
++    commit it puts ``d``'s ``patch.diff`` on — so the flow can build the commit publish would
++    push without pushing it (#782, ``integrate.same_wave_clash``). An ``Onto branch`` (#54)
++    gets that PR branch, as :func:`_publish_stacked` does; any other bundle
++    :func:`_checkout_base`. None where publish cuts nothing: no usable target, or a ``Stacks
++    on`` prerequisite with no published branch yet (publish refuses both)."""
++    repo_spec, base, _slug = _resolve_target(d)
++    if not repo_spec or not base:
++        return None
++    onto = brief.onto_branch(d / "brief.md")
++    if onto is not None:
++        return onto[0], f"{onto[0]}/{onto[1]}"
++    wave_base = _read_stack_base(d)
++    stack_branch = wave_base or _stacks_on_branch(cfg, d)
++    if brief.stacks_on(d / "brief.md") and not stack_branch:
++        return None
++    ref, _tip = _checkout_base(cfg, base, wave_base=wave_base,
++                               wave_tip=read_stack_base_tip(d), stack_branch=stack_branch)
++    return ("origin" if stack_branch else cfg.base_remote), ref
++
++
+ def _stacks_on_branch(cfg: Config, d: Path) -> str | None:
+     """A legacy ``Stacks on:`` (#123) parent's published branch, or None."""
+     parents = brief.stacks_on(d / "brief.md")
+diff --git a/template/src/pdca_harness/signoff.py b/template/src/pdca_harness/signoff.py
+index 624f41a..20caf94 100644
+--- a/template/src/pdca_harness/signoff.py
++++ b/template/src/pdca_harness/signoff.py
+@@ -215,6 +215,42 @@ def ensure_needs_human_item(summary_path: Path, item: str) -> bool:
+     return True
+ 
+ 
++def reopen_needs_human_item(summary_path: Path, item: str) -> bool:
++    """Turn the ticked ``- [x] <item>`` row of §6 back into ``- [ ] <item>``; True iff it did.
++
++    The ONE deliberate exception to "a tick is the human's final clearance", which C6 and
++    :func:`ensure_needs_human_item` honour for every other row. It exists for a single row:
++    the flow's "same-wave conflict check could not complete" row (#782,
++    ``flow._same_wave_refused``). A tick there asks the next accept to run that check again;
++    it never means "accept without the check". So when the retried check fails again, the
++    flow re-opens the row, and the accept stays refused until a check completes. Nothing
++    else calls this, and no other row is ever re-opened.
++
++    Reads and writes the §6 C6 reads (:func:`_needs_human_section`: the last §6 block) and
++    changes only that row's box, found by line position as :func:`ensure_needs_human_item`
++    finds a row, matched on the same whitespace- and case-insensitive text. A summary with
++    no §6, or no such ticked row (absent, or open already), is not touched: False.
++    """
++    if not summary_path.exists():
++        return False
++    lines = summary_path.read_text(encoding="utf-8").splitlines(keepends=True)
++    span = _section_span(lines, NEEDS_HUMAN_HEADING, last=True)
++    if span is None:
++        return False
++    start, end = span
++    want = " ".join(item.split()).casefold()
++    for i in range(start + 1, end):
++        line = lines[i]
++        body = line.lstrip()
++        for box in ("- [x]", "- [X]"):
++            if (body.startswith(box)
++                    and " ".join(body[len(box):].split()).casefold() == want):
++                lines[i] = line[:len(line) - len(body)] + "- [ ]" + body[len(box):]
++                summary_path.write_text("".join(lines), encoding="utf-8")
++                return True
++    return False
++
++
+ def unrecordable(summary_path: Path) -> str:
+     """Why a sign-off cannot be written into this summary, or ``""`` when it can.
+ 
+diff --git a/template/src/pdca_harness/state.py b/template/src/pdca_harness/state.py
+index 61f26ed..9944a29 100644
+--- a/template/src/pdca_harness/state.py
++++ b/template/src/pdca_harness/state.py
+@@ -64,6 +64,25 @@ MERGE_REMARKS = "merge-remarks.json"
+ # attempt via DOWNSTREAM_OF_BRIEF below.
+ SESSION_CARRY = "session-carry-forward"
+ 
++# An accept the flow refused at sign-off (#782, ``flow._same_wave_refused``): in a wave the
++# fold runs after, the bundle's change would conflict with a bundle of its own wave already
++# accepted, or the check of that could not complete. Records the §6 row the refusal put in,
++# why and the step, and how many sign-off sessions the wave has offered the bundle since —
++# so the wave offers it ONE more session, not one every pass (``flow._parked``). Set back to
++# none, not deleted, as each run's wave starts. About THIS attempt's patch, so it is archived
++# with it via DOWNSTREAM_OF_BRIEF below: a rebuilt attempt starts with no record.
++SAME_WAVE_REFUSAL = "same-wave-refusal.json"
++
++# A bundle whose sign-off chose iterate-plan while a refusal of the same-wave check (#782)
++# still had its §6 row open: §9 records the iterate-plan, but the flow does not archive or
++# re-plan it in that run, where it would be rebuilt beside the bundles it was refused for
++# (``flow._apply_decision``). The next run that drives it archives the attempt (UNPLANNED),
++# only then removes this marker, and re-plans it before it reads its brief for anything
++# (``flow._unpark``); an archive that fails leaves the marker, so that run keeps it parked
++# too. Deliberately NOT in DOWNSTREAM_OF_BRIEF: it must outlive the run that wrote it, and
++# the archive must not take it.
++SAME_WAVE_PARKED = "same-wave-replan-parked"
++
+ # The reviewer leaf's captured-error tail (#138): each failed attempt's record is written
+ # as that attempt happens (#540) and the record is SETTLED once the attempts are spent —
+ # which makes it, SETTLED, the discriminator (#369) between a reviewer that ran-and-failed
+@@ -154,6 +173,9 @@ DOWNSTREAM_OF_BRIEF = [
+     # by Do or Check, but it describes THIS attempt's PR: archived with that attempt, so a
+     # rebuild never sits beside remarks its new patch may already answer.
+     MERGE_REMARKS,
++    # A refused accept's record (#782): about THIS attempt's patch, so it goes with it, and
++    # the count of sessions offered since starts over for the rebuilt attempt.
++    SAME_WAVE_REFUSAL,
+ ]
+ 
+ # Cycle artifacts matched by pattern rather than name. ONE definition, read by both
+diff --git a/template/tests/test_flow_same_wave_accept_trial.py b/template/tests/test_flow_same_wave_accept_trial.py
+new file mode 100644
+index 0000000..3c157db
+--- /dev/null
++++ b/template/tests/test_flow_same_wave_accept_trial.py
+@@ -0,0 +1,1615 @@
++"""An accept that would add a same-wave conflict is refused at sign-off (#782, part of #395).
++
++In stack mode two bundles of one wave can both pass Check while their changes conflict
++textually. Before #782 nothing looked until the fold after the wave: both bundles were
++accepted, both PRs were opened, and only then did the fold hold one of them out of the line
++(#674) — an accepted bundle whose PR conflicts with its sibling's. Now, in a wave the fold
++runs after, an accept is checked first, by the fold's own rule (``integrate._held_by``) on
++the commits publish would push, merged onto the line the fold will find. One that would add
++a hold is refused the way C6 refuses one: an open §6 row, the bundle left AWAITING_SIGNOFF,
++no PR. So is one whose check could not complete; a tick on that row only retries the check.
++A sibling publish can never push — its patch no longer applies where publish cuts its
++branch, that ref is gone, or publish cuts it no branch at all — is no partner (the
++2026-11-04 ruling): it is left out of the check, named on stderr, and the fold holds it as
++unpushed, as before. Only that sibling's own failures leave it out, read off its ref and its
++patch, never off a file the shared worktree keeps; a failed step of building it otherwise
++is the tree's, and refuses. The bundle being accepted is never left out of its own check.
++
++Every run here goes through ``flow.flow_ids`` (as ``cli._flow`` drives it), or, in two cases,
++``flow.flow_batch`` (the ``--from-csv`` sweep), and every accept through the real
++``flow._drive_wave`` → ``flow._apply_decision``: the sign-off session
++(``leaves.run_signoff_batch``) only writes ``leaves.SIGNOFF_DECISION`` and ticks §6 rows, and
++nothing here calls ``signoff.record(... "accept")``. Do is stubbed: ``flow._build_all``
++writes each ``patch.diff`` from ``changes[iid]``, the content the reused ``_publish_bundle``
++stub pushes, as a diff against the commit that stub cuts the bundle's branch from — what a
++build on that commit changes. Check is the real stub path (``driver.run_issue``: gates, the
++stub reviewer, the real SUMMARY assembly). The run's Plan step (``leaves.do_plan_batch``)
++writes the brief a re-plan gives a bundle. Two cases make the real ``driver.run_issue`` fail
++once, in its archive step (``driver._archive_iteration``). Git is real: the ``StackFoldGit``
++fixture of tests/test_integrate_stack_bases.py (a bare ``origin`` and a primary checkout),
++with ``gh`` answered by a stub in front of ``subprocess.run``. The publisher is NOT a stub (a
++stub turns every fold into a dry-run). The ``_edit`` helper, the ``gh`` stub, the base / plan
++helpers and the ``_publish_bundle`` stub are tests/test_flow_same_wave_conflict.py's, loaded
++by path and reused — except for a bundle of ``real_publish``, which the real
++``flow._publish_bundle`` publishes: ``publish.publish``'s own fetch, ``checkout -B`` and
++``git apply`` on the primary checkout, so a publish that fails there fails for real.
++
++Only modules are imported (never a symbol the fix adds), so with the production change
++reverted these cases still load and run — and fail on their assertions.
++    cd template && PYTHONPATH=src python3 -m unittest tests.test_flow_same_wave_accept_trial
++"""
++
++from __future__ import annotations
++
++import argparse
++import contextlib
++import dataclasses
++import difflib
++import importlib.util
++import io
++import json
++import os
++import shlex
++import subprocess
++import sys
++import unittest
++from collections.abc import Callable
++from contextlib import ExitStack, redirect_stderr, redirect_stdout
++from pathlib import Path
++from unittest import mock
++
++from pdca_harness import (assemble, cli, driver, flow, integrate, leaves, publish, signoff,
++                          state)
++
++_SPEC = importlib.util.spec_from_file_location(
++    "same_wave_conflict_cases", Path(__file__).with_name("test_flow_same_wave_conflict.py"))
++_swc = importlib.util.module_from_spec(_SPEC)
++_SPEC.loader.exec_module(_swc)
++sb = _swc.sb                          # the StackFoldGit fixture module, as that file loads it
++_edit = _swc._edit
++
++TODAY = "2026-11-04"
++NINE = _swc.NINE                      # a nine-line file on the base
++SAME_WAVE = "same-wave"               # every §6 row of this feature starts with it
++BUDGET = "raise [driver].max_passes"  # what a bundle walked away from on the budget is told
++MOVED = _edit(NINE, l2="moved")       # shared.txt once origin's main moved under a bundle
++
++
++# -- what a sign-off session does to one bundle --------------------------------------------
++
++def _tick(d: Path, *, ours: bool) -> None:
++    """Tick §6's open rows — this feature's too only with ``ours``."""
++    s = d / "SUMMARY.md"
++    out = []
++    for line in s.read_text(encoding="utf-8").splitlines(keepends=True):
++        if line.lstrip().startswith("- [ ]") and (ours or SAME_WAVE not in line):
++            line = line.replace("- [ ]", "- [x]", 1)
++        out.append(line)
++    s.write_text("".join(out), encoding="utf-8")
++
++
++def _decide(d: Path, text: str) -> None:
++    (d / leaves.SIGNOFF_DECISION).write_text(text, encoding="utf-8")
++
++
++def ACCEPT(t: "_Trial", d: Path) -> None:
++    """The human clears what Check asked of them and accepts; a row of this feature stays."""
++    _tick(d, ours=False)
++    _decide(d, "accept\n")
++
++
++def OVERRIDE(t: "_Trial", d: Path) -> None:
++    """The human ticks every row, this feature's too, and accepts."""
++    _tick(d, ours=True)
++    _decide(d, "accept\n")
++
++
++def NOTHING(t: "_Trial", d: Path) -> None:
++    """The session records nothing for this bundle."""
++
++
++def RAISE(t: "_Trial", d: Path) -> None:
++    raise RuntimeError("the sign-off session was dropped")
++
++
++def ITERATE_PLAN(t: "_Trial", d: Path) -> None:
++    _decide(d, "iterate-plan\nre-plan it: declare Conflicts with 10\n")
++
++
++def ITERATE_DO(t: "_Trial", d: Path) -> None:
++    _decide(d, "iterate-do\nrebuild it\n")
++
++
++def DISCONTINUE(t: "_Trial", d: Path) -> None:
++    _decide(d, "discontinue\n")
++
++
++class _Trial(unittest.TestCase):
++    """The fixture: real git, ``flow.flow_ids``, the real ``_drive_wave``."""
++
++    # Borrowed from tests/test_flow_same_wave_conflict.py: the base and plan helpers, the
++    # `gh` stub and the publish stub. Not inherited, and its class is bound to no name here,
++    # so its cases do not run a second time from this module.
++    _on_base = _swc.SameWaveConflict._on_base
++    _plan = _swc.SameWaveConflict._plan
++    _gh_stub = _swc.SameWaveConflict._gh_stub
++    _push_and_record = _swc.SameWaveConflict._publish_bundle
++
++    def setUp(self) -> None:
++        self.fx = sb.StackFoldGit()
++        self.fx.setUp()
++        self.addCleanup(self.fx.tearDown)
++        self.cfg = self.fx.cfg
++        self.cfg.publisher = dataclasses.replace(self.cfg.publisher, mode="command")
++        self.base: dict[str, str] = {}
++        self.changes: dict[str, dict[str, str]] = {}
++        self.cut_from: dict[str, str] = {}
++        self.briefs: dict[str, str] = {}
++        self.replans: dict[str, str] = {}             # id → the brief its next re-plan writes
++        self.after_publish: dict[str, Callable[[], None]] = {}
++        self.merged_prs: dict[str, str] = {}
++        self.gh_calls: list[list[str]] = []
++        self._real_run = subprocess.run
++        # bundle → (stack base, recorded tip, origin's line tip) when it was last built
++        self.seen: dict[str, tuple[str, str, str | None]] = {}
++        self.script: dict[str, list[Callable[[_Trial, Path], None]]] = {}
++        self.offered: dict[str, int] = {}             # id → sessions it was offered, all runs
++        self.sessions: list[tuple[int, list[str]]] = []   # (run, bundles) per session call
++        self.at_session: dict[str, list[tuple[str, list[str], list[str]]]] = {}
++        self.builds: list[tuple[int, list[str]]] = []      # (run, bundles) per _build_all call
++        self.events: list[tuple[int, str, list[str]]] = []  # (run, "plan" / "build", names)
++        self.replanned: list[tuple[int, str]] = []          # by the run's Plan step
++        self.replanned_in_wave: list[tuple[int, str]] = []  # by a wave's build (_build_all)
++        self.after_build: dict[str, Callable[[Path], None]] = {}
++        self.publish_fails: set[str] = set()
++        self.real_publish: set[str] = set()            # ids the real _publish_bundle publishes
++        self.open_prs: dict[str, str] = {}             # PR head branch → its owner's login
++        self._real_publish_bundle = flow._publish_bundle
++        # id → (its stdout, its stderr, what git wrote) while the real publish ran for it
++        self.publish_seen: dict[str, tuple[str, str, str]] = {}
++        self.extra: list = []                          # per-case patches for a run
++        self.trials: list[tuple[str, str]] = []        # (phase, onto) per integrate._trial
++        self.in_trial = 0                              # integrate._trial calls under way
++        self.would_be: list[tuple[str, str, str]] = []  # (bundle, commit, cut) the check built
++        self.building = ""                             # whose would-be commit is being built
++        self.merged_in_trial: list[list[str]] = []     # the names each check's trial merged
++        self.before_move = ""                          # origin's main before a case moved it
++        self.checked = 0                               # scratch worktrees of _apply_check
++        self.phase = ""
++        self.run_no = 0
++        self.errs: list[str] = []
++
++    # -- stubs -----------------------------------------------------------------------------
++
++    def _gh(self, args, *a, **kw):
++        """The reused ``gh`` stub, except that ``gh pr list --head <branch>`` lists the open
++        PR of ``open_prs`` with that head (what an `Onto branch` publish looks up first)."""
++        if (isinstance(args, list) and args[:3] == ["gh", "pr", "list"] and "--head" in args
++                and args[args.index("--head") + 1] in self.open_prs):
++            self.gh_calls.append(list(args))
++            head = args[args.index("--head") + 1]
++            return subprocess.CompletedProcess(args, 0, json.dumps([{
++                "url": f"https://example.test/pr/{head}", "number": 7, "headRefName": head,
++                "headRepositoryOwner": {"login": self.open_prs[head]}}]), "")
++        return self._gh_stub(args, *a, **kw)
++
++    def _cut(self, d: Path) -> str:
++        """Where the reused publish stub cuts ``d``'s branch from, by that stub's own rule
++        (tests/test_flow_same_wave_conflict.py, ``_publish_bundle``): the recorded line tip,
++        else the stack branch, else the base — as origin names it."""
++        iid = d.name.removeprefix("issue_")
++        tip, line = publish.read_stack_base_tip(d), publish.read_stack_base(d)
++        cut = self.cut_from.get(iid) or tip or (f"origin/{line}" if line else "origin/main")
++        return f"refs/heads/{cut.removeprefix('origin/')}" if cut.startswith("origin/") else cut
++
++    def _patch_on(self, rev: str, files: dict[str, str]) -> str:
++        """A unified diff of ``files`` against what origin has at ``rev`` (new files
++        included): the change a build on ``rev`` makes."""
++        out = []
++        for name, text in files.items():
++            r = sb._run(self.fx.origin, "show", f"{rev}:{name}")
++            old = r.stdout if r.returncode == 0 else None
++            out.append(f"diff --git a/{name} b/{name}\n"
++                       + ("new file mode 100644\n" if old is None else "")
++                       + "".join(difflib.unified_diff(
++                           (old or "").splitlines(keepends=True),
++                           text.splitlines(keepends=True),
++                           "/dev/null" if old is None else f"a/{name}", f"b/{name}")))
++        return "".join(out)
++
++    def _build_all(self, cfg, bundles: list[Path]) -> None:
++        """Do stubbed, Check real: archive an iterated attempt (the real ``driver.advance``),
++        re-plan one a wave re-opened for Plan from its brief, write each PLANNED bundle's
++        ``patch.diff`` from ``changes`` against where it is cut (:meth:`_cut`) and run the
++        real stub Check to AWAITING_SIGNOFF."""
++        self.phase = "drive"
++        self.builds.append((self.run_no, [d.name for d in bundles]))
++        self.events.append((self.run_no, "build", [d.name for d in bundles]))
++        for d in bundles:
++            iid = d.name.removeprefix("issue_")
++            if state.state(d) in (state.ITERATE_DO, state.ITERATE_PLAN):
++                driver.advance(d, cfg)
++            if state.state(d) == state.UNPLANNED:
++                (d / "brief.md").write_text(self.replans.pop(iid, self.briefs[iid]),
++                                            encoding="utf-8")
++                self.replanned_in_wave.append((self.run_no, iid))
++            if state.state(d) != state.PLANNED:
++                continue
++            line = self.fx._tip(self.line) if self.fx._has(self.line) else None
++            self.seen[d.name] = (publish.read_stack_base(d), publish.read_stack_base_tip(d),
++                                 line)
++            (d / "patch.diff").write_text(self._patch_on(self._cut(d), self.changes[iid]),
++                                          encoding="utf-8")
++            driver.run_issue(d, cfg)
++            hook = self.after_build.pop(iid, None)
++            if hook:
++                hook(d)
++
++    def _plan_batch(self, cfg, csv=None, ids=None) -> None:
++        """The run's Plan step (``leaves.do_plan_batch``): each listed id is briefed — with
++        its ``replans`` brief, else the brief it was first planned with. The CSV session of a
++        sweep (no ids) briefs nothing new."""
++        self.events.append((self.run_no, "plan", [str(i) for i in ids or []]))
++        for iid in ids or []:
++            d = cfg.bundle(iid)
++            d.mkdir(parents=True, exist_ok=True)
++            (d / "brief.md").write_text(self.replans.pop(iid, self.briefs[iid]),
++                                        encoding="utf-8")
++            self.replanned.append((self.run_no, iid))
++
++    def _signoff_batch(self, cfg, chunk: list[Path]) -> None:
++        """One sign-off session over ``chunk``: each bundle gets the next step of its script
++        (accept, once, by default), after its §6 is noted."""
++        self.sessions.append((self.run_no, [d.name for d in chunk]))
++        for d in chunk:
++            iid = d.name.removeprefix("issue_")
++            s = d / "SUMMARY.md"
++            self.at_session.setdefault(iid, []).append(
++                (state.state(d), signoff.open_needs_human(s), signoff.cleared_needs_human(s)))
++            n = self.offered.get(iid, 0)
++            self.offered[iid] = n + 1
++            steps = self.script.get(iid, [ACCEPT])
++            (steps[n] if n < len(steps) else NOTHING)(self, d)
++
++    def _publish_bundle(self, cfg, d: Path, **kw) -> bool:
++        """The reused publish stub (cut from the recorded tip, push, record), then the draft
++        PR it opens — or, for an id of ``publish_fails``, nothing pushed at all; or, for an id
++        of ``real_publish``, the real ``flow._publish_bundle`` (:meth:`_publish_for_real`)."""
++        self.phase = "publish"
++        iid = d.name.removeprefix("issue_")
++        if iid in self.publish_fails:
++            return False
++        if iid in self.real_publish:
++            return self._publish_for_real(cfg, d, **kw)
++        ok = self._push_and_record(cfg, d, **kw)
++        subprocess.run(["gh", "pr", "create", "--draft", "--repo", "org/repo", "--base",
++                        "main", "--head", f"org:fix/{iid}", "--title", f"fix {iid}"],
++                       capture_output=True, text=True)
++        return ok
++
++    def _publish_for_real(self, cfg, d: Path, **kw) -> bool:
++        """``flow._publish_bundle`` as production has it: ``publish.publish`` runs its own
++        steps on the primary checkout (fetch, ``checkout -B`` off its cut, ``git apply``, …),
++        with ``gh`` stubbed. What it prints is kept in ``publish_seen`` and passed on to the
++        run's streams; what git itself writes (publish runs its steps on the process's own
++        descriptors) is kept there too, instead of on the test's console."""
++        iid = d.name.removeprefix("issue_")
++        out, err = io.StringIO(), io.StringIO()
++        git = self.fx.tmp / f"publish-{iid}.out"
++        with redirect_stdout(out), redirect_stderr(err), self._descriptors_to(git):
++            ok = self._real_publish_bundle(cfg, d, **kw)
++        sys.stdout.write(out.getvalue())
++        sys.stderr.write(err.getvalue())
++        self.publish_seen[iid] = (out.getvalue(), err.getvalue(),
++                                  git.read_text(encoding="utf-8", errors="replace"))
++        return ok
++
++    @contextlib.contextmanager
++    def _descriptors_to(self, path: Path):
++        """Point file descriptors 1 and 2 at ``path`` for the block, then back."""
++        for stream in (sys.__stdout__, sys.__stderr__):
++            if stream is not None:
++                stream.flush()
++        saved = [os.dup(1), os.dup(2)]
++        try:
++            with open(path, "wb") as sink:
++                os.dup2(sink.fileno(), 1)
++                os.dup2(sink.fileno(), 2)
++                yield
++        finally:
++            for fd, keep in zip((1, 2), saved):
++                os.dup2(keep, fd)
++                os.close(keep)
++
++    def _trial_spy(self):
++        real = integrate._trial
++
++        def spy(wt, branch, onto, revs, **kw):
++            self.trials.append((self.phase, onto))
++            self.in_trial += 1
++            try:
++                return real(wt, branch, onto, revs, **kw)
++            finally:
++                self.in_trial -= 1
++        return mock.patch.object(integrate, "_trial", spy)
++
++    def _would_be_spy(self):
++        """Note each would-be commit the accept-time check builds, and whose is being built
++        while it is (absent before #782, so patched with ``create=True``: nothing calls it
++        there)."""
++        real = getattr(integrate, "_would_be", None)
++
++        def spy(wt, d, ref):
++            self.building = d.name
++            try:
++                head = real(wt, d, ref)
++            finally:
++                self.building = ""
++            self.would_be.append((d.name, head, ref))
++            return head
++        return mock.patch.object(integrate, "_would_be", spy, create=True)
++
++    def _wave_holds_spy(self):
++        """Note the bundles each trial of the accept-time check merges, by name (absent before
++        #782, so patched with ``create=True``)."""
++        real = getattr(integrate, "_wave_holds", None)
++
++        def spy(wt, branch, pre, built):
++            self.merged_in_trial.append([name for name, _head in built])
++            return real(wt, branch, pre, built)
++        return mock.patch.object(integrate, "_wave_holds", spy, create=True)
++
++    def _run(self, ids: list[str], *, max_passes: int | None = None,
++             sweep: bool = False) -> None:
++        """One `pdca flow <ids>` run, as ``cli._flow`` drives it — or, with ``sweep``, one
++        `pdca flow --from-csv` run (``flow.flow_batch``), whose sweep is ``ids``."""
++        self.run_no += 1
++        self.ids = list(ids)
++        self.line = integrate.integration_branch(self.cfg, "main", ids)
++        self._err = io.StringIO()
++        self.holds: dict[str, str] = {}
++        with ExitStack() as stack:
++            stack.enter_context(mock.patch.object(subprocess, "run", self._gh))
++            stack.enter_context(mock.patch.object(flow, "_build_all", self._build_all))
++            stack.enter_context(mock.patch.object(flow, "_publish_bundle",
++                                                  self._publish_bundle))
++            stack.enter_context(mock.patch.object(publish, "draft_texts",
++                                                  lambda *a, **k: True))
++            stack.enter_context(mock.patch.object(leaves, "run_signoff_batch",
++                                                  self._signoff_batch))
++            stack.enter_context(mock.patch.object(leaves, "do_plan_batch", self._plan_batch))
++            stack.enter_context(self._trial_spy())
++            stack.enter_context(self._would_be_spy())
++            stack.enter_context(self._wave_holds_spy())
++            for p in self.extra:
++                stack.enter_context(p)
++            stack.enter_context(redirect_stdout(io.StringIO()))
++            stack.enter_context(redirect_stderr(self._err))
++            if sweep:
++                self.results = flow.flow_batch(self.cfg, csv=None, do_publish=True,
++                                               do_act=False, by="T", today=TODAY,
++                                               max_passes=max_passes, holds=self.holds)
++            else:
++                self.results = flow.flow_ids(self.cfg, list(ids), plan_missing=True,
++                                             do_publish=True, do_act=False, by="T",
++                                             today=TODAY, max_passes=max_passes,
++                                             holds=self.holds)
++        self.err = self._err.getvalue()
++        self.errs.append(self.err)
++        self.rc = cli._results_rc(self.results, holds=self.holds)
++        self.assertNotIn("Traceback", self.err)
++
++    # -- helpers ---------------------------------------------------------------------------
++
++    def _pair(self, a_files: dict[str, str], b_files: dict[str, str]) -> list[str]:
++        """Wave 0: ``10`` and ``11`` (the pair, no `Conflicts with`) and ``12`` (a file of
++        its own); wave 1: ``20``, which depends on ``12`` only. Returns the ids."""
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", a_files)
++        self._plan("11", b_files)
++        self._plan("12", {"twelve.txt": "twelve\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "12")
++        return ["10", "11", "12", "20"]
++
++    def _conflicting_pair(self) -> list[str]:
++        return self._pair({"shared.txt": _edit(NINE, l2="ten")},
++                          {"shared.txt": _edit(NINE, l2="eleven")})
++
++    def _d(self, iid: str) -> Path:
++        return self.cfg.bundle(iid)
++
++    def _ours(self, iid: str) -> tuple[list[str], list[str]]:
++        """This feature's §6 rows of ``iid``: (open, ticked)."""
++        s = self._d(iid) / "SUMMARY.md"
++        return ([r for r in signoff.open_needs_human(s) if SAME_WAVE in r],
++                [r for r in signoff.cleared_needs_human(s) if SAME_WAVE in r])
++
++    def _named(self, iid: str, run: int | None = None) -> int:
++        """How many sign-off sessions named ``issue_<iid>`` (in run ``run``, or any)."""
++        return sum(1 for r, names in self.sessions
++                   if f"issue_{iid}" in names and (run is None or r == run))
++
++    def _pr_created(self, iid: str) -> bool:
++        return any(c[:3] == ["gh", "pr", "create"] and f"org:fix/{iid}" in c
++                   for c in self.gh_calls)
++
++    def _published(self, iid: str) -> None:
++        self.assertEqual(self.results[iid], state.COMPLETE, self.err)
++        self.assertTrue(self.fx._has(f"fix/{iid}"), (iid, self.err))
++        self.assertTrue(self._pr_created(iid), (iid, self.gh_calls))
++
++    def _not_published(self, iid: str) -> None:
++        self.assertFalse(self.fx._has(f"fix/{iid}"), (iid, self.err))
++        self.assertFalse(self._pr_created(iid), (iid, self.gh_calls))
++
++    def _lines(self, iid: str) -> list[str]:
++        return [x for x in self.err.splitlines() if f"issue_{iid}" in x]
++
++    def _refused(self, iid: str, partner: str, path: str) -> str:
++        """``iid`` is AWAITING_SIGNOFF, its §6 has ONE open row of this feature naming
++        ``partner`` and ``path`` (read through ``signoff.open_needs_human``, as C6 reads it),
++        and nothing of it was published. Returns the row."""
++        self.assertEqual(state.state(self._d(iid)), state.AWAITING_SIGNOFF, self.err)
++        opened, ticked = self._ours(iid)
++        self.assertEqual(len(opened), 1, (opened, self.err))
++        self.assertEqual(ticked, [], self.err)
++        self.assertIn(f"issue_{partner}", opened[0])
++        self.assertIn(path, opened[0])
++        self._not_published(iid)
++        self.assertNotIn(iid, self.holds, self.err)
++        return opened[0]
++
++    def _parked_line(self, iid: str) -> str:
++        """The one stderr line that names ``iid`` parked with its refusal and the step."""
++        lines = [x for x in self._lines(iid) if "not accepted" in x and "To go on" in x]
++        self.assertEqual(len(lines), 1, self.err)
++        return lines[0]
++
++    def _no_pr_of_a_partner(self, partner: str, *texts: str) -> None:
++        """This feature's row, step and lines send the human to the partner's CHANGE on the
++        base, never to a PR of it, which may not exist — its publish may have failed (the
++        2026-11-04 ruling). No word of them is "PR"."""
++        for text in texts:
++            self.assertIn(f"once issue_{partner}'s change is on your base", text)
++            self.assertNotIn("PR", text)
++
++    def _left_out(self, sibling: str, iid: str, why: str = "") -> str:
++        """The one stderr line saying ``sibling`` was left out of ``iid``'s check, and why:
++        ``why``, else that its would-be commit could not be built. Returns it."""
++        lines = [x for x in self.err.splitlines()
++                 if f"issue_{sibling} is left out of issue_{iid}'s same-wave check" in x]
++        self.assertEqual(len(lines), 1, self.err)
++        self.assertIn(why or f"issue_{sibling}'s would-be commit could not be built", lines[0])
++        return lines[0]
++
++    def _cut_base(self, d: Path) -> tuple[str, str] | None:
++        """``publish.cut_base`` of ``d``: where the check builds its would-be commit (added by
++        #782, so asserted there before it is called)."""
++        cut_base = getattr(publish, "cut_base", None)
++        self.assertTrue(callable(cut_base), "publish.cut_base is what the check cuts from")
++        return cut_base(self.cfg, d)
++
++    def _stacks_on_unpublished(self, iid: str, files: dict[str, str]) -> Path:
++        """Plan ``iid`` to `Stacks on` 05: a bundle accepted in an earlier run whose publish
++        never ran, so it has no published branch, and publish cuts no branch for ``iid``
++        (it refuses it)."""
++        if not self._d("05").exists():
++            self.fx._bundle("05", {"five.txt": "five\n"})   # COMPLETE, nothing published
++        d = self._plan(iid, files)
++        self.briefs[iid] += "- **Stacks on:** 05\n"
++        (d / "brief.md").write_text(self.briefs[iid], encoding="utf-8")
++        return d
++
++    def _texts_then(self, step: Callable[["_Trial", Path], None]
++                    ) -> Callable[["_Trial", Path], None]:
++        """A session step that first writes the bundle's commit message and PR body — what
++        the real publish of a bundle of ``real_publish`` reads — then does ``step``."""
++        def session(t: "_Trial", d: Path) -> None:
++            iid = d.name.removeprefix("issue_")
++            (d / publish.COMMIT_MSG).write_text(f"fix {iid}\n\nThe fix.\n", encoding="utf-8")
++            (d / publish.PR_BODY).write_text("The fix.\n", encoding="utf-8")
++            step(t, d)
++        return session
++
++    def _left_out_of_both(self, why: str) -> None:
++        """10 was left out of 11's and of 12's check, each line saying ``why``; 11 and 12 were
++        accepted and published with no row of this feature, and 12 was still checked — by a
++        trial merging 11 and 12, never 10. 20, on 12, built and was published."""
++        for iid in ("11", "12"):
++            self._published(iid)
++            self.assertEqual(self._ours(iid), ([], []), (iid, self.err))
++            self.assertFalse([x for x in self._lines(iid) if "cannot accept" in x], self.err)
++            self._left_out("10", iid, why)
++        self.assertIn(["issue_11", "issue_12"], self.merged_in_trial, self.merged_in_trial)
++        self.assertFalse([names for names in self.merged_in_trial if "issue_10" in names])
++        self._published("20")
++
++    def _apply_check(self, rev: str, patch: str) -> int:
++        """``git apply --check`` of ``patch`` on a clean checkout of ``rev`` — a worktree of
++        its own off the primary checkout, so nothing the run uses moves. Its exit code."""
++        self.checked += 1
++        wt = self.fx.tmp / f"apply-check-{self.checked}"
++        sb._git(self.fx.primary, "worktree", "add", "-q", "--detach", str(wt), rev)
++        return sb._run(wt, "apply", "--check", patch).returncode
++
++    def _run_events(self, run: int) -> list[tuple[str, list[str]]]:
++        return [(kind, names) for r, kind, names in self.events if r == run]
++
++    def _never_built_together(self, run: int, *names: str) -> None:
++        """No wave of run ``run`` built all of ``names`` together."""
++        together = [n for kind, n in self._run_events(run)
++                    if kind == "build" and set(names) <= set(n)]
++        self.assertEqual(together, [], self.events)
++
++    # -- (a) refused, named, never published; the later wave builds ------------------------
++
++    def test_a_conflicting_sibling_is_refused_and_the_later_wave_builds(self):
++        ids = self._conflicting_pair()
++        self._run(ids)
++
++        self._published("10")
++        self._published("12")
++        self._refused("11", "10", "shared.txt")
++        self.assertEqual(self.holds, {}, self.err)
++        self.assertEqual(self.rc, 1, self.err)
++        self._published("20")                                # depends on neither of the pair
++        # Named with the conflict, the partner and the step, never with the pass budget.
++        line = self._parked_line("11")
++        self.assertIn("issue_10", line)
++        self.assertIn("shared.txt", line)
++        self.assertIn("pdca signoff 11 --iterate-plan", line)
++        self.assertFalse([x for x in self._lines("11") if BUDGET in x], self.err)
++
++    # -- (a2) a middle wave: the check merges onto the line's tip --------------------------
++
++    def test_in_a_middle_wave_the_check_merges_onto_the_line_tip(self):
++        self._on_base({"shared.txt": NINE})
++        self._plan("05", {"five.txt": "five\n"})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten")}, "05")
++        self._plan("11", {"shared.txt": _edit(NINE, l2="eleven")}, "05")
++        self._plan("30", {"thirty.txt": "thirty\n"}, "10")
++        self._run(["05", "10", "11", "30"])
++
++        line_tip = self.seen["issue_10"][2]                # the line when wave 1 was built
++        self.assertIsNotNone(line_tip, self.err)
++        self.assertTrue(self.fx._ancestor(self.fx._tip("fix/05"), line_tip))   # it holds 05
++        self.assertNotEqual(line_tip, self.fx._tip("main"))
++        # The accept-time trial ran onto that tip — not onto origin/main.
++        onto = [o for phase, o in self.trials if phase == "drive"]
++        self.assertTrue(onto, self.err)
++        self.assertEqual(set(onto), {line_tip}, self.err)
++        self._refused("11", "10", "shared.txt")
++        self._published("10")
++        self.assertTrue(self.fx._ancestor(self.fx._tip("fix/10"), self.fx._tip(self.line)))
++        self.assertTrue(self.fx._ancestor(self.fx._tip("fix/05"), self.fx._tip(self.line)))
++        self._published("30")
++        self.assertEqual(self.holds, {}, self.err)
++
++    # -- (a3) a conflict with the line alone is the fold's, not this feature's -------------
++
++    def test_a_conflict_with_the_line_alone_is_not_refused(self):
++        self._on_base({"shared.txt": NINE})
++        self._plan("05", {"shared.txt": _edit(NINE, l2="five")})
++        self._plan("06", {"six.txt": "six\n"})
++        self._plan("15", {"fifteen.txt": "fifteen\n"}, "06")
++        self._plan("16", {"shared.txt": _edit(NINE, l2="sixteen")}, "06")
++        self._plan("25", {"twenty-five.txt": "twenty-five\n"}, "15")
++        self._run(["05", "06", "15", "16", "25"])
++
++        # The check ran for 16 (beside 15, accepted before it) and saw the clash with the
++        # line — then did not count it: 16 merges onto the line alone not at all.
++        self.assertTrue([o for phase, o in self.trials if phase == "drive"], self.err)
++        self.assertEqual(self._ours("16"), ([], []), self.err)
++        self.assertFalse([x for x in self._lines("16") if "cannot accept" in x], self.err)
++        self._published("16")
++        self._published("15")
++        # …and the fold handles it as before: held for the line work that explains it (#747).
++        self.assertEqual(self.holds, {"16": "conflict"}, self.err)
++        self.assertIn("issue_05", " ".join(x for x in self._lines("16") if "held" in x))
++        self._published("25")
++
++    # -- (a4) each would-be commit is the one publish pushes ------------------------------
++
++    def test_the_check_builds_each_commit_where_publish_cuts_its_branch(self):
++        # Wave 0: 05 changes line 2 of shared.txt, 07 line 5. Wave 1: 15 and 16 depend on 05,
++        # so each is built on a base of its own holding 05 and not 07 (#727), and 15 changes
++        # 05's line again: its patch applies only there — not on main (no 05) and not on the
++        # line (07's line 5 is in its context). Wave 2: 25 (depends on 15) makes wave 1 one a
++        # fold runs after. 16's accept is checked beside 15's: the check must build each
++        # would-be commit where publish cuts that bundle's branch, and then they merge
++        # cleanly, so both are accepted and published. Built anywhere else, 15's would not
++        # build at all, and 16 would be refused for a check that could not complete.
++        self._on_base({"shared.txt": NINE})
++        five = _edit(NINE, l2="five")
++        self._plan("05", {"shared.txt": five})
++        self._plan("07", {"shared.txt": _edit(NINE, l5="seven")})
++        self._plan("15", {"shared.txt": _edit(five, l2="fifteen")}, "05")
++        self._plan("16", {"shared.txt": _edit(five, l8="sixteen")}, "05")
++        self._plan("25", {"twenty-five.txt": "twenty-five\n"}, "15")
++        ids = ["05", "07", "15", "16", "25"]
++        self._run(ids)
++
++        for iid in ids:
++            self._published(iid)
++            self.assertEqual(self._ours(iid), ([], []), (iid, self.err))
++        self.assertEqual(self.holds, {}, self.err)
++        self.assertEqual(self.rc, 0, self.err)
++        _base, own, line_tip = self.seen["issue_15"]
++        self.assertIsNotNone(own, self.err)
++        self.assertNotIn(own, (line_tip, self.fx._tip("main")))    # a base of its own
++        # The check built 15's and 16's would-be commits (beside 07's and 05's in wave 0),
++        # 15's on its own base, and each is the commit publish then pushed: the same tree,
++        # cut from the same commit.
++        names = {name for name, _commit, _cut in self.would_be}
++        self.assertTrue({"issue_15", "issue_16"} <= names, self.would_be)
++        self.assertIn(("issue_15", own), [(n, cut) for n, _c, cut in self.would_be])
++        for name, commit, _cut in self.would_be:
++            pushed = f"refs/heads/fix/{name.removeprefix('issue_')}"
++            for rev in ("^{tree}", "^"):
++                self.assertEqual(sb._git(self.fx.primary, "rev-parse", commit + rev),
++                                 sb._git(self.fx.origin, "rev-parse", pushed + rev),
++                                 (name, rev))
++
++    def test_cut_base_is_what_publish_cuts_from(self):
++        # The check builds a bundle's would-be commit on `publish.cut_base`; the real
++        # `publish.publish` (its dry-run prints the steps it would run) fetches and cuts from
++        # the same ref, for each shape of bundle: one cut from the base (40); a wave>0 one,
++        # from the line commit recorded for it (#593, 41); a legacy `Stacks on` one, from its
++        # prerequisite's published branch (#123, 43 on 42); an `Onto branch` one, onto that
++        # PR's branch on its own remote (#54, 44).
++        cut_base = getattr(publish, "cut_base", None)
++        self.assertTrue(callable(cut_base), "publish.cut_base is what the check cuts from")
++        self._on_base({"shared.txt": NINE})
++        self.fx._publish("42", {"forty-two.txt": "forty-two\n"})
++        shapes = {"40": "", "41": "", "43": "- **Stacks on:** 42\n",
++                  "44": "- **Onto branch:** fork/feature-x\n"}
++        for iid, extra in shapes.items():
++            d = self._d(iid)
++            sb._brief(d, extra=extra)
++            (d / "patch.diff").write_text(sb._new_file_patch(f"{iid}.txt", iid),
++                                          encoding="utf-8")
++            (d / publish.COMMIT_MSG).write_text(f"fix {iid}\n\nThe fix.\n", encoding="utf-8")
++            (d / publish.PR_BODY).write_text("The fix.\n", encoding="utf-8")
++            sb._accept(d)
++        publish.write_stack_base(self._d("41"), "pdca-integration/main-rx",
++                                 self.fx._tip("main"))
++        expected = {"40": ("origin", "origin/main"), "41": ("origin", self.fx._tip("main")),
++                    "43": ("origin", "origin/fix/42"), "44": ("fork", "fork/feature-x")}
++        for iid in shapes:
++            out = io.StringIO()
++            with redirect_stdout(out), redirect_stderr(io.StringIO()):
++                rc = publish.publish(self.cfg, iid, dry_run=True, texts_prevalidated=True)
++            self.assertEqual(rc, 0, (iid, out.getvalue()))
++            steps = [shlex.split(x) for x in out.getvalue().splitlines()
++                     if x.startswith("  git ")]
++            fetched = [s[-1] for s in steps if s[3] == "fetch"]
++            cut = [s[-1] for s in steps if s[3:5] == ["checkout", "-B"]]
++            self.assertEqual(len(fetched), 1, (iid, steps))
++            self.assertEqual(len(cut), 1, (iid, steps))
++            self.assertEqual((fetched[0], cut[0]), expected[iid], (iid, steps))
++            self.assertEqual(cut_base(self.cfg, self._d(iid)), expected[iid], iid)
++
++    # -- (b) the same file, other lines: both accepted -------------------------------------
++
++    def test_a_shared_file_that_merges_cleanly_is_accepted(self):
++        ids = self._pair({"shared.txt": _edit(NINE, l2="ten")},
++                         {"shared.txt": _edit(NINE, l8="eleven")})
++        self._run(ids)
++
++        for iid in ids:
++            self._published(iid)
++            self.assertEqual(self._ours(iid), ([], []), iid)
++        self.assertEqual(self.holds, {}, self.err)
++        self.assertEqual(self.rc, 0, self.err)
++
++    # -- (c) whichever is accepted first is kept -------------------------------------------
++
++    def test_whichever_is_accepted_first_is_kept(self):
++        ids = self._conflicting_pair()
++        # 11 carries a decision an earlier, interrupted session left: the pre-apply records
++        # it before 10's session, so 11 is accepted first and 10 — first by name — refused.
++        self.after_build["11"] = lambda d: ACCEPT(self, d)
++        self.script["11"] = []
++        self._run(ids)
++
++        self.assertEqual(self._named("11"), 0, self.sessions)
++        self._published("11")
++        self._refused("10", "11", "shared.txt")
++        self.assertEqual([self.results[i] for i in ("10", "11")].count(state.COMPLETE), 1)
++        self.assertEqual(self.holds, {}, self.err)
++        self._published("20")
++
++    # -- (d) the human overrides in the same run -------------------------------------------
++
++    def test_a_ticked_conflict_row_overrides_in_the_same_run(self):
++        ids = self._conflicting_pair()
++        self.script["11"] = [ACCEPT, OVERRIDE]
++        self._run(ids)
++
++        self.assertEqual(self._named("11"), 2, self.sessions)
++        self._published("11")
++        opened, ticked = self._ours("11")
++        self.assertEqual((len(opened), len(ticked)), (0, 1), self.err)   # never added twice
++        self.assertIn("issue_10", ticked[0])
++        # The fold then holds it, as before (#674).
++        self.assertEqual(self.holds, {"11": "conflict"}, self.err)
++        self.assertEqual(self.rc, 3, self.err)
++        self._published("20")
++
++    # -- (D) …unless an earlier override already has the fold holding one ------------------
++
++    def test_after_an_override_a_later_accept_can_trade_its_hold_for_the_first_accepted(self):
++        # The accepted loophole the docs name: the check counts the bundles the fold would
++        # hold. 10 (lines 2 and 8) is accepted first; 12 (line 8) is refused for it, then
++        # overridden, so the fold would hold 12. 09 (line 2) is then accepted plainly: with
++        # it, the fold holds 10 instead of 12 — one hold either way — so the bundle accepted
++        # first is the one held.
++        self._on_base({"shared.txt": NINE})
++        self._plan("09", {"shared.txt": _edit(NINE, l2="nine")})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten", l8="ten")})
++        self._plan("12", {"shared.txt": _edit(NINE, l8="twelve")})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "12")
++        self.after_build["10"] = lambda d: ACCEPT(self, d)   # applied before any session
++        self.script["10"] = []
++        self.script["12"] = [ACCEPT, OVERRIDE]
++        self.script["09"] = [NOTHING, NOTHING, ACCEPT]       # once 12's override is in
++        self._run(["09", "10", "12", "20"])
++
++        self.assertEqual(self._named("10"), 0, self.sessions)
++        self.assertEqual(self._named("12"), 2, self.sessions)         # refused, then overridden
++        _st, opened, _ticked = self.at_session["12"][1]
++        self.assertTrue([r for r in opened if SAME_WAVE in r and "issue_10" in r], opened)
++        self.assertEqual(len(self._ours("12")[1]), 1, self.err)          # the override
++        self.assertEqual(self._ours("09"), ([], []), self.err)          # a plain accept
++        for iid in ("09", "10", "12", "20"):
++            self._published(iid)
++        self.assertEqual(self.holds, {"10": "conflict"}, self.err)
++        self.assertEqual(self.rc, 3, self.err)
++
++    # -- (e) (e2) (e4) a check that cannot complete refuses; a tick only retries ------------
++
++    def test_a_check_that_cannot_complete_refuses_and_a_tick_only_retries(self):
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten")})
++        self._plan("11", {"eleven.txt": "eleven\n"})          # shares NO file with 10
++        self._plan("20", {"twenty.txt": "twenty\n"}, "10")
++        # 12 has an empty patch.diff: the fold never merges it, so it owes no check. The real
++        # publish takes it (nothing to contribute).
++        self._plan("12", {})
++        self.real_publish = {"12"}
++        # First 11's OWN would-be commit cannot be built — its patch is rejected, 10's still
++        # applies, so the fault is keyed on 11's patch, not on every `git apply` — then a fetch
++        # fails: both are the candidate's or the check's, never a reason to leave 10 out.
++        patch11 = str((self._d("11") / "patch.diff").resolve())
++        fault = {"step": "apply"}
++        seen: dict[str, list[str]] = {}
++        checked: list[str] = []
++
++        real_git = integrate._git
++        real_clash = getattr(integrate, "same_wave_clash", None)
++
++        def git(repo, *args):
++            if (self.phase == "drive" and args[:1] == (fault["step"],)
++                    and (fault["step"] != "apply" or patch11 in args)):
++                return 1
++            return real_git(repo, *args)
++
++        def clash(cfg, d, *a, **k):
++            checked.append(d.name)
++            return real_clash(cfg, d, *a, **k)
++
++        def retry_while_broken(t, d):        # (e2): tick it, accept; the fetch fails now
++            seen["built"] = [name for name, _commit, _cut in t.would_be]
++            fault["step"] = "fetch"
++            OVERRIDE(t, d)
++
++        def retry_once_fixed(t, d):          # the fault cleared: tick it, accept
++            fault["step"] = None
++            OVERRIDE(t, d)
++
++        self.script["11"] = [ACCEPT, retry_while_broken, retry_once_fixed]
++        self.extra = [mock.patch.object(integrate, "_git", git),
++                      mock.patch.object(integrate, "same_wave_clash", clash, create=True)]
++        self._run(["10", "11", "12", "20"])
++
++        # 10's accept needed no check (nothing of its wave accepted yet): published as ever.
++        self._published("10")
++        # 12 — nothing to publish — was accepted after 10 with no check and no row.
++        self.assertEqual(self.results["12"], state.COMPLETE, self.err)
++        self.assertNotIn("issue_12", checked, self.err)
++        self.assertEqual(self._ours("12"), ([], []), self.err)
++        self.assertNotIn("12", self.holds, self.err)
++        self.assertIn("nothing to contribute", self.publish_seen["12"][1])
++        # The first check built 10's would-be commit and failed on 11's own: 10 was a
++        # partner, and nothing was left out of the check.
++        self.assertEqual(seen.get("built"), ["issue_10"], self.would_be)
++        self.assertNotIn("left out", self.err)
++        # 11 was never accepted while the check could not complete — through two failures
++        # with different causes and one tick — and once it completed it was.
++        self.assertEqual(self._named("11"), 3, self.sessions)
++        second, third = self.at_session["11"][1], self.at_session["11"][2]
++        for st, opened, _ticked in (second, third):
++            self.assertEqual(st, state.AWAITING_SIGNOFF, self.err)
++            ours = [r for r in opened if SAME_WAVE in r]
++            self.assertEqual(len(ours), 1, opened)               # ONE row, open again (e2)
++            self.assertIn("could not complete", ours[0])
++            # The row names no cause: what failed is on stderr only (e4).
++            for cause in ("apply", "fetch", "would-be commit"):
++                self.assertNotIn(cause, ours[0])
++        self.assertFalse([r for r in third[2] if SAME_WAVE in r], third)   # no ticked twin
++        refusals = [x for x in self._lines("11") if "cannot accept: the same-wave" in x]
++        self.assertEqual(len(refusals), 2, self.err)
++        self.assertIn("would-be commit could not be built", refusals[0])
++        self.assertIn("could not fetch", refusals[1])
++        self.assertIn("re-opened", refusals[1])
++        self._published("11")
++        opened, ticked = self._ours("11")
++        self.assertEqual((opened, len(ticked)), ([], 1), self.err)
++        self._published("20")
++
++    # -- (e3) a broken tree refuses the same way; the fold keeps its stop -----------------
++
++    def test_a_broken_tree_refuses_under_the_same_retry_and_the_fold_still_stops(self):
++        # 10 and 11 change the same line, so 11's check reaches the trial merge that judges
++        # the hold (`_held_by` → `_trial`). That merge fails first; then the tree will not
++        # reset — neither in the trial's own clean-up nor in the check's. 20 (on 10) is the
++        # wave the fold after this one would build.
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten")})
++        self._plan("11", {"shared.txt": _edit(NINE, l2="eleven")})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "10")
++        broke: list[bool] = []
++        real_merge, real_reset = integrate._merge, integrate._reset_tree
++
++        def merge(wt, rev, message):
++            if self.phase == "drive" and self.in_trial and not broke:   # the first failure
++                broke.append(True)
++                raise integrate.IntegrationError("injected: the trial merge failed")
++            return real_merge(wt, rev, message)
++
++        def reset_tree(wt, rev):              # …after which the tree will not reset
++            if broke:
++                raise integrate.IntegrationTreeError("injected: the tree will not reset")
++            return real_reset(wt, rev)
++
++        raised: list[BaseException] = []
++        real_clash = getattr(integrate, "same_wave_clash", None)
++
++        def clash(*a, **k):
++            try:
++                return real_clash(*a, **k)
++            except BaseException as exc:
++                raised.append(exc)
++                raise
++
++        self.script["11"] = [ACCEPT, OVERRIDE]
++        self.extra = [mock.patch.object(integrate, "_merge", merge),
++                      mock.patch.object(integrate, "_reset_tree", reset_tree),
++                      mock.patch.object(integrate, "same_wave_clash", clash, create=True)]
++        self._run(["10", "11", "20"])
++
++        # The check got as far as the trial merge, and failed there first.
++        self.assertTrue(broke, self.err)
++        self.assertTrue(raised, self.err)
++        self.assertIsInstance(raised[0], integrate.IntegrationTreeError)
++        # Chained with `raise … from` through both resets that failed after it — the trial's
++        # own and the check's — back to that first failure.
++        chain = [raised[0]]
++        while chain[-1].__cause__ is not None:
++            chain.append(chain[-1].__cause__)
++        self.assertEqual(len(chain), 3, chain)
++        self.assertIsInstance(chain[1], integrate.IntegrationTreeError)
++        self.assertNotIsInstance(chain[2], integrate.IntegrationTreeError)
++        self.assertIn("the trial merge failed", str(chain[2]))
++        # Both are reported: what failed first and the tree that will not reset.
++        first = [x for x in self._lines("11") if "cannot accept: the same-wave" in x][0]
++        self.assertIn("the trial merge failed", first)
++        self.assertIn("the tree will not reset", first)
++        # Refused, retried on a tick while the tree is still broken, refused again: never
++        # accepted, and the run did not stop at accept time — 10 is published.
++        self.assertEqual(self._named("11"), 3, self.sessions)
++        self.assertEqual(signoff.outcome_token(self._d("11") / "SUMMARY.md"), "")
++        opened, ticked = self._ours("11")
++        self.assertEqual((len(opened), ticked), (1, []), self.err)
++        self.assertIn("could not complete", opened[0])
++        self._not_published("11")
++        self._published("10")
++        # The fold after the wave keeps its own stop on a broken tree.
++        self.assertIn("wave 0 did not integrate", self.err)
++        self.assertIn("STOPPING", self.err)
++        self.assertEqual(self.results["20"], state.PLANNED, self.err)
++        self.assertEqual(self.rc, 1, self.err)
++
++    # -- (e5) (e5b) (a4-neg) a sibling publish can never push is no partner ----------------
++
++    def _base_moves_under_10(self, ten: dict[str, str], eleven: dict[str, str], *,
++                             eleven_moved: dict[str, str] | None = None) -> None:
++        """Wave 0: 10, 11 and 12 (a file of its own); wave 1: 20, on 12. After the builds and
++        before any accept, origin's main gets a commit that changes line 2 of shared.txt,
++        which 10's patch changes too, so 10's patch.diff no longer applies where publish cuts
++        its branch. 10's session makes that commit, then accepts: 10 is accepted first, by
++        name. 10 is published by the real ``flow._publish_bundle``, so its publish fails at
++        publish's own ``git apply`` — never by the ``publish_fails`` hook. Once the base
++        moved, the stub publishes ``eleven_moved`` for 11 when given: what a build of 11's
++        patch on the moved base holds, so the fold merges what the check built."""
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", ten)
++        self._plan("11", eleven)
++        self._plan("12", {"twelve.txt": "twelve\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "12")
++
++        def move_then_accept(t, d):
++            t.before_move = t.fx._tip("main")
++            t.fx._push_from_human({"shared.txt": MOVED}, to="main")
++            if eleven_moved is not None:
++                t.changes["11"] = eleven_moved
++            (d / publish.COMMIT_MSG).write_text("fix 10\n\nThe fix.\n", encoding="utf-8")
++            (d / publish.PR_BODY).write_text("The fix.\n", encoding="utf-8")
++            ACCEPT(t, d)
++
++        self.script["10"] = [move_then_accept]
++        self.real_publish = {"10"}
++        self._run(["10", "11", "12", "20"])
++
++    def _held_as_unpushed(self, iid: str) -> None:
++        """``iid`` is accepted, its publish pushed nothing, and the fold held it as a bundle
++        that pushed no branch — as on main, with no dependent in the run (exit 3)."""
++        self.assertEqual(self.results[iid], state.COMPLETE, self.err)
++        self.assertFalse(self._pr_created(iid), self.gh_calls)
++        self.assertEqual(sb._git(self.fx.origin, "for-each-ref", f"refs/heads/fix/{iid}*"),
++                         "", self.err)
++        self.assertEqual(self.holds, {iid: "unpushed"}, self.err)
++        self.assertIn(f"issue_{iid} pushed no branch this run", self.err)
++        self.assertEqual(self.rc, 3, self.err)
++
++    def test_a_sibling_whose_patch_no_longer_applies_is_left_out_of_the_check(self):
++        self._base_moves_under_10({"shared.txt": _edit(NINE, l2="ten")},
++                                  {"eleven.txt": "eleven\n"})
++
++        self._held_as_unpushed("10")
++        # 11 and 12 are accepted and published: 10 is no partner. Each check named 10 as
++        # left out, and why; neither has a row of this feature, of either kind.
++        for iid in ("11", "12"):
++            self._published(iid)
++            self.assertEqual(self._ours(iid), ([], []), (iid, self.err))
++            self.assertFalse([x for x in self._lines(iid) if "cannot accept" in x], self.err)
++            self.assertIn("does not apply onto origin/main", self._left_out("10", iid))
++        # 12 was still checked, against the partner left: 11.
++        self.assertIn(["issue_11", "issue_12"], self.merged_in_trial, self.merged_in_trial)
++        self.assertFalse([names for names in self.merged_in_trial if "issue_10" in names])
++        # 20 builds and completes on the line that holds 11 and 12.
++        self._published("20")
++        line_tip = self.seen["issue_20"][2]
++        self.assertIsNotNone(line_tip, self.err)
++        for iid in ("11", "12"):
++            self.assertTrue(self.fx._ancestor(self.fx._tip(f"fix/{iid}"), line_tip), iid)
++
++        # (a4-neg) "Left out of the check" and "publish could not push it" are one fact: on
++        # the ref `publish.cut_base` gives 10, its patch no longer applies (it did on the
++        # base it was built on), and publish's own steps cut 10's branch from that ref and
++        # failed at exactly that `git apply`.
++        d = self._d("10")
++        patch = str((d / "patch.diff").resolve())
++        remote, ref = publish.cut_base(self.cfg, d)
++        self.assertEqual((remote, ref), ("origin", "origin/main"))
++        self.assertNotEqual(self._apply_check(ref, patch), 0)
++        self.assertEqual(self._apply_check(self.before_move, patch), 0)
++        out, err, git = self.publish_seen["10"]
++        steps = [x.removeprefix("→ ").split() for x in out.splitlines() if x.startswith("→ ")]
++        self.assertEqual([s[0] for s in steps], ["fetch", "checkout", "apply"], out)
++        self.assertEqual(steps[1][:2], ["checkout", "-B"], out)
++        self.assertEqual(steps[1][-1], ref, out)                 # cut from that ref …
++        self.assertEqual(steps[2], ["apply", patch], out)        # … and failed applying
++        self.assertIn("publish: step failed: git -C", err)
++        self.assertIn(f" apply {patch}", err)
++        self.assertIn("patch does not apply", git)
++        self.assertIn("NOT published", self.err)
++
++    def test_a_sibling_left_out_is_no_partner_even_where_it_would_conflict(self):
++        # (e5b) 11 changes line 8 of shared.txt, which 10's patch changes too: were 10 a
++        # partner, 11 would be refused for that conflict, as in (a). 10's patch no longer
++        # applies, so 10 is none, and nothing of this feature holds or refuses 11.
++        self._base_moves_under_10({"shared.txt": _edit(NINE, l2="ten", l8="ten")},
++                                  {"shared.txt": _edit(NINE, l8="eleven")},
++                                  eleven_moved={"shared.txt": _edit(MOVED, l8="eleven")})
++
++        self._published("11")
++        self.assertEqual(self._ours("11"), ([], []), self.err)
++        self.assertFalse([x for x in self._lines("11") if "cannot accept" in x], self.err)
++        self._left_out("10", "11")
++        self._published("12")
++        self._published("20")
++        self._held_as_unpushed("10")
++
++    # -- (e6) a tree fault while a sibling is built refuses; it never leaves it out --------
++
++    def _tree_fault_while_10_is_built(self, step: str, what: str) -> None:
++        """10 is accepted (no check). Then, for 11's check, one step of building 10's
++        would-be commit fails although 10's cut ref resolves and `git apply --check` of its
++        patch passes there: the tree's fault, not 10's. 11 (sharing no file with 10) is
++        refused with the "could not complete" row, stderr names 10's step, and no line says
++        10 was left out. Cleared, ticked, accepted: the check runs with 10 as a partner,
++        and 11 is accepted."""
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten")})
++        self._plan("11", {"eleven.txt": "eleven\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "10")
++        patch10 = str((self._d("10") / "patch.diff").resolve())
++        fails = {"checkout": lambda args: args[:3] == ("checkout", "-q", "--detach"),
++                 "apply": lambda args: args == ("apply", patch10),     # not its `--check`
++                 "commit": lambda args: args[:1] == ("commit",)}[step]
++        fault = {"on": True}
++        real_git = integrate._git
++
++        def git(repo, *args):
++            if fault["on"] and self.building == "issue_10" and fails(args):
++                return 1
++            return real_git(repo, *args)
++
++        def retry_once_cleared(t, d):
++            fault["on"] = False
++            OVERRIDE(t, d)
++
++        self.script["11"] = [ACCEPT, retry_once_cleared]
++        self.extra = [mock.patch.object(integrate, "_git", git)]
++        self._run(["10", "11", "20"])
++
++        self._published("10")
++        self.assertEqual(self._named("11"), 2, self.sessions)
++        st, opened, _ticked = self.at_session["11"][1]           # the fault still on
++        self.assertEqual(st, state.AWAITING_SIGNOFF, self.err)
++        ours = [r for r in opened if SAME_WAVE in r]
++        self.assertEqual(len(ours), 1, opened)
++        self.assertIn("could not complete", ours[0])
++        refusals = [x for x in self._lines("11") if "cannot accept: the same-wave" in x]
++        self.assertEqual(len(refusals), 1, self.err)
++        self.assertIn(f"issue_10's would-be commit could not be built: {what}", refusals[0])
++        self.assertNotIn("left out", self.err)
++        # Once cleared: the check merged 10 and 11 — 10 a partner — and 11 is published.
++        self.assertIn(["issue_10", "issue_11"], self.merged_in_trial, self.merged_in_trial)
++        self._published("11")
++        self._published("20")
++
++    def test_a_failed_checkout_of_a_siblings_cut_refuses(self):
++        self._tree_fault_while_10_is_built("checkout", "could not check out origin/main")
++
++    def test_a_failed_apply_after_a_siblings_check_passed_refuses(self):
++        self._tree_fault_while_10_is_built(
++            "apply", "`git apply` failed onto origin/main, though `git apply --check` passed")
++
++    def test_a_failed_commit_of_a_siblings_would_be_commit_refuses(self):
++        self._tree_fault_while_10_is_built("commit", "`git commit` failed")
++
++    # -- an ignored file the shared tree keeps never leaves a sibling out -------------------
++
++    def test_an_ignored_leftover_where_a_siblings_patch_adds_a_file_keeps_it_a_partner(self):
++        # The base ignores *.log; 10's patch changes line 2 of shared.txt and adds ten.log. An
++        # ignored ten.log is left in the shared integration worktree (as a re-gate's build
++        # output is: the tree's reset keeps ignored files). 10's patch still applies to the
++        # ref publish cuts it from, so 10 stays a partner, and 11 — which changes 10's line —
++        # is never accepted unchecked. The leftover is in the way of building 10's commit,
++        # so the first check cannot complete and refuses; once the file is gone, the check
++        # runs with 10 and refuses 11 for its conflict with 10.
++        self._on_base({"shared.txt": NINE, ".gitignore": "*.log\n"})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten"), "ten.log": "ten\n"})
++        self._plan("11", {"shared.txt": _edit(NINE, l2="eleven")})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "10")
++        wt = integrate._integ_worktree(self.fx.primary, "main")
++        leftover = wt / "ten.log"
++        seen: dict[str, object] = {}
++
++        def leave_then_accept(t, d):
++            if not (wt / ".git").exists():                 # made as a fold makes it
++                sb._git(t.fx.primary, "worktree", "add", "-q", "--force", str(wt),
++                        "origin/main")
++            leftover.write_text("left behind\n", encoding="utf-8")
++            seen["ignored"] = sb._run(wt, "check-ignore", "-q", "ten.log").returncode
++            seen["adds"] = "+++ b/ten.log" in (t._d("10") / "patch.diff").read_text(
++                encoding="utf-8")
++            ACCEPT(t, d)
++
++        def remove_then_retry(t, d):
++            seen["still_there"] = leftover.exists()
++            leftover.unlink()
++            OVERRIDE(t, d)
++
++        self.script["10"] = [leave_then_accept]
++        self.script["11"] = [ACCEPT, remove_then_retry]
++        self._run(["10", "11", "20"])
++
++        # The fault was there: an ignored file at a path 10's patch adds.
++        self.assertEqual((seen.get("ignored"), seen.get("adds")), (0, True), seen)
++        self._published("10")
++        # First check: 10 was a partner, never left out, and building its commit failed on
++        # the leftover — a step after its patch was found to apply — so it refused.
++        self.assertNotIn("left out", self.err)
++        self.assertEqual(self._named("11"), 3, self.sessions)   # refused twice, then parked
++        self.assertTrue(seen.get("still_there"), seen)          # the check's reset kept it
++        st, opened, _ticked = self.at_session["11"][1]
++        self.assertEqual(st, state.AWAITING_SIGNOFF, self.err)
++        ours = [r for r in opened if SAME_WAVE in r]
++        self.assertEqual(len(ours), 1, opened)
++        self.assertIn("could not complete", ours[0])
++        refusals = [x for x in self._lines("11") if "cannot accept: the same-wave" in x]
++        self.assertEqual(len(refusals), 1, self.err)
++        self.assertIn("issue_10's would-be commit could not be built: `git apply` failed onto "
++                      "origin/main, though `git apply --check` passed", refusals[0])
++        # Retried with the file gone: the check merged 10 and then 11, and refused 11 for its
++        # conflict with 10 — the could-not-complete row ticked, the conflict row open.
++        self.assertIn(["issue_10", "issue_11"], self.merged_in_trial, self.merged_in_trial)
++        opened, ticked = self._ours("11")
++        self.assertEqual((len(opened), len(ticked)), (1, 1), self.err)
++        self.assertIn("same-wave conflict: issue_11's change conflicts with issue_10",
++                      opened[0])
++        self.assertIn("shared.txt", opened[0])
++        self.assertIn("could not complete", ticked[0])
++        self.assertEqual(state.state(self._d("11")), state.AWAITING_SIGNOFF)
++        self._not_published("11")
++        self.assertEqual(self.holds, {}, self.err)
++        self._published("20")
++        self.assertEqual(self.rc, 1, self.err)
++
++    # -- a sibling whose cut is gone, or that publish cuts no branch for, is left out -------
++
++    def test_a_sibling_whose_onto_branch_is_deleted_is_left_out_of_the_check(self):
++        # 10 commits onto someone's open PR branch (`Onto branch: upstream/feat`), which this
++        # checkout has fetched. In 10's session that branch is deleted on its remote: after
++        # the check's pruning fetch, 10's cut ref no longer resolves, so 10 is no partner.
++        # 11 and 12 are accepted, 12 checked against 11; 10's real publish then fails where
++        # it cuts, and the fold holds it as a bundle that pushed no branch.
++        self._on_base({"shared.txt": NINE})
++        upstream = self.fx.tmp / "upstream.git"
++        subprocess.run(["git", "init", "--bare", "-q", str(upstream)], check=True)
++        sb._git(self.fx.primary, "remote", "add", "upstream", str(upstream))
++        self.fx._push_from_human({"feat.txt": "feat\n"}, to="feat", url=str(upstream))
++        sb._git(self.fx.primary, "fetch", "-q", "upstream")
++        d10 = self._plan("10", {"ten.txt": "ten\n"})
++        self.briefs["10"] += "- **Onto branch:** upstream/feat\n"
++        (d10 / "brief.md").write_text(self.briefs["10"], encoding="utf-8")
++        self._plan("11", {"eleven.txt": "eleven\n"})
++        self._plan("12", {"twelve.txt": "twelve\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "12")
++        resolves = lambda: sb._run(self.fx.primary, "rev-parse", "--verify", "--quiet",
++                                   "upstream/feat^{commit}").returncode == 0
++        seen: dict[str, bool] = {}
++
++        def delete_then_accept(t, d):
++            seen["before"] = resolves()                 # the stale ref, fetched earlier
++            sb._git(upstream, "branch", "-D", "feat")   # the PR merged elsewhere, say
++            ACCEPT(t, d)
++
++        self.script["10"] = [self._texts_then(delete_then_accept)]
++        self.real_publish = {"10"}
++        self.open_prs = {"feat": publish._fork_owner(self.fx.primary, "upstream")}
++        self._run(["10", "11", "12", "20"])
++
++        self.assertEqual((seen.get("before"), resolves()), (True, False), seen)
++        self._left_out_of_both("issue_10's would-be commit could not be built: upstream/feat, "
++                               "where publish cuts its branch, does not resolve to a commit")
++        # Publish cut 10 from that same ref, and failed there.
++        out, err, _git_said = self.publish_seen["10"]
++        self.assertIn("→ checkout -B feat upstream/feat", out)
++        self.assertIn("publish: step failed:", err)
++        self.assertIn("checkout -B feat upstream/feat", err)
++        self._held_as_unpushed("10")
++        self.assertEqual(self._cut_base(d10), ("upstream", "upstream/feat"))
++
++    def test_a_sibling_publish_cuts_no_branch_for_is_left_out_of_the_check(self):
++        # 10 `Stacks on` 05, which has no published branch: publish cuts no branch for 10 and
++        # refuses it. 10 is no partner; 11 and 12 are accepted, 12 checked against 11.
++        self._on_base({"shared.txt": NINE})
++        d10 = self._stacks_on_unpublished("10", {"ten.txt": "ten\n"})
++        self._plan("11", {"eleven.txt": "eleven\n"})
++        self._plan("12", {"twelve.txt": "twelve\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "12")
++        self.script["10"] = [self._texts_then(ACCEPT)]
++        self.real_publish = {"10"}
++        self._run(["10", "11", "12", "20"])
++
++        self._left_out_of_both("publish would cut no branch for issue_10")
++        # Publish refused 10 for that same reason.
++        self.assertIn("`Stacks on` a prereq with no published branch yet",
++                      self.publish_seen["10"][1])
++        self._held_as_unpushed("10")
++        self.assertIsNone(self._cut_base(d10))
++
++    # -- the bundle being accepted is never left out of its own check -----------------------
++
++    def test_a_candidate_publish_cuts_no_branch_for_is_refused_as_unchecked(self):
++        # 11 `Stacks on` 05, which has no published branch, so publish would cut no branch
++        # for 11. Accepted after 10, it owes a check, and the commit it would push cannot be
++        # built: refused, "could not complete" — it is not left out of its own check.
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", {"ten.txt": "ten\n"})
++        d11 = self._stacks_on_unpublished("11", {"eleven.txt": "eleven\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "10")
++        self._run(["10", "11", "20"])
++
++        self._published("10")
++        self.assertNotIn("left out", self.err)
++        opened, ticked = self._ours("11")
++        self.assertEqual((len(opened), ticked), (1, []), self.err)
++        self.assertIn("could not complete", opened[0])
++        refusals = [x for x in self._lines("11") if "cannot accept: the same-wave" in x]
++        self.assertEqual(len(refusals), 1, self.err)
++        self.assertIn("publish would cut no branch for issue_11", refusals[0])
++        self.assertEqual(self.results["11"], state.AWAITING_SIGNOFF, self.err)
++        self._not_published("11")
++        self.assertNotIn("11", self.holds, self.err)
++        self._published("20")
++        self.assertEqual(self.rc, 1, self.err)
++        self.assertIsNone(self._cut_base(d11))
++
++    # -- a fetch that fails once is tried again ---------------------------------------------
++
++    def test_a_check_whose_fetch_fails_once_tries_again_and_refuses_nothing(self):
++        # 11's check fetches on its accept, after 10's. Its first fetch fails once (another git
++        # process holding a ref lock, say): the check tries that fetch again and completes,
++        # so 11 is accepted, with no row — one failed fetch refuses nothing.
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten")})
++        self._plan("11", {"eleven.txt": "eleven\n"})
++        self._plan("20", {"twenty.txt": "twenty\n"}, "10")
++        fetches: list[tuple[tuple[str, ...], int]] = []   # (args, rc) while a check runs
++        checking: list[str] = []
++        real_git = integrate._git
++        real_clash = getattr(integrate, "same_wave_clash", None)
++
++        def clash(cfg, d, *a, **k):
++            checking.append(d.name)
++            try:
++                return real_clash(cfg, d, *a, **k)
++            finally:
++                checking.pop()
++
++        def git(repo, *args):
++            if checking and args[:1] == ("fetch",):
++                rc = 1 if not fetches else real_git(repo, *args)   # the first one fails
++                fetches.append((args, rc))
++                return rc
++            return real_git(repo, *args)
++
++        self.extra = [mock.patch.object(integrate, "_git", git),
++                      mock.patch.object(integrate, "_FETCH_RETRY_PAUSE", 0),
++                      mock.patch.object(integrate, "same_wave_clash", clash, create=True)]
++        self._run(["10", "11", "20"])
++
++        self.assertGreaterEqual(len(fetches), 2, fetches)
++        self.assertEqual(fetches[0][1], 1, fetches)                # failed once …
++        self.assertEqual(fetches[1], (fetches[0][0], 0), fetches)  # … the same fetch again
++        for iid in ("10", "11", "20"):
++            self._published(iid)
++        self.assertEqual(self._ours("11"), ([], []), self.err)
++        self.assertFalse([x for x in self._lines("11") if "cannot accept" in x], self.err)
++        self.assertEqual(self.rc, 0, self.err)
++
++    # -- (f) the row is SUMMARY-only: reassembled away, it comes back ----------------------
++
++    def test_a_reassembled_summary_drops_the_row_and_the_next_accept_restores_it(self):
++        ids = self._conflicting_pair()
++        seen: dict[str, object] = {}
++
++        def reassemble_and_accept(t, d):
++            seen["before"] = t._ours("11")
++            seen["items"] = [i.text for i in assemble.collect_needs_human(d, t.cfg)]
++            (d / "SUMMARY.md").unlink()                   # back to CHECKED …
++            driver.advance(d, t.cfg)                      # … the driver's own assembly
++            seen["after"] = t._ours("11")
++            seen["state"] = state.state(d)
++            ACCEPT(t, d)
++
++        self.script["11"] = [ACCEPT, reassemble_and_accept]
++        self._run(ids)
++
++        self.assertEqual(self._named("11"), 3, self.sessions)
++        self.assertIn("before", seen, self.err)               # the reassembly session ran
++        self.assertEqual(len(seen["before"][0]), 1, seen)
++        self.assertFalse([i for i in seen["items"] if SAME_WAVE in i], seen)   # no artifact
++        self.assertEqual(seen["after"], ([], []), seen)
++        self.assertEqual(seen["state"], state.AWAITING_SIGNOFF)
++        self._refused("11", "10", "shared.txt")               # refused again, row back open
++        self._published("10")
++
++    # -- (g) the last wave is not checked --------------------------------------------------
++
++    def test_the_last_wave_is_not_checked(self):
++        self._on_base({"shared.txt": NINE})
++        self._plan("10", {"shared.txt": _edit(NINE, l2="ten")})
++        self._plan("11", {"shared.txt": _edit(NINE, l2="eleven")})
++        self._run(["10", "11"])
++
++        for iid in ("10", "11"):
++            self._published(iid)
++            self.assertEqual(self._ours(iid), ([], []), iid)
++        self.assertEqual(self.holds, {}, self.err)
++        self.assertEqual(self.rc, 0, self.err)
++
++    # -- (h) one more session after a refusal, then parked — not the pass budget -----------
++
++    def test_a_refused_bundle_is_offered_one_more_session_then_parked(self):
++        ids = self._conflicting_pair()
++        # 12's session accepts without clearing §6: a plain C6 refusal, every pass.
++        self.script["12"] = [lambda t, d: _decide(d, "accept\n")]
++        self._run(ids, max_passes=20)
++
++        self.assertEqual(self._named("11"), 2, self.sessions)
++        row = self._refused("11", "10", "shared.txt")
++        line = self._parked_line("11")
++        self.assertIn("conflict", line)
++        self.assertIn("issue_10", line)
++        self.assertIn("iterate-plan", line)
++        self.assertFalse([x for x in self._lines("11") if BUDGET in x], self.err)
++        # The row, the refusal and the parked line send the human to 10's change on the
++        # base, never to a PR of 10.
++        refusal = [x for x in self._lines("11") if "cannot accept: same-wave conflict" in x]
++        self.assertEqual(len(refusal), 1, self.err)
++        self._no_pr_of_a_partner("10", row, line, refusal[0])
++        # A plain C6 refusal keeps today's behaviour: a session every pass, to the budget.
++        self.assertEqual(self._named("12"), 20, self.sessions)
++        self.assertTrue([x for x in self._lines("12") if "resume with" in x], self.err)
++        self.assertIn(BUDGET, self.err)
++
++    def test_a_session_that_raises_is_not_the_one_more_session(self):
++        ids = self._conflicting_pair()
++        self.script["11"] = [ACCEPT, RAISE, NOTHING]
++        self._run(ids)
++
++        self.assertEqual(self._named("11"), 3, self.sessions)
++        self._refused("11", "10", "shared.txt")
++        self._parked_line("11")
++
++    def test_a_rerun_offers_one_session_again_then_parks(self):
++        ids = self._conflicting_pair()
++        self._run(ids)
++        self.assertEqual(self._named("11", run=1), 2, self.sessions)
++        record = self._d("11") / state.SAME_WAVE_REFUSAL
++        self.assertTrue(record.is_file())
++
++        self._plan("21", {"twenty-one.txt": "twenty-one\n"}, "11")   # a later wave again
++        self._run(["11", "21"])
++        self.assertEqual(self._named("11", run=2), 1, self.sessions)
++        self.assertTrue(record.is_file())                     # set back, not deleted
++        self._refused("11", "10", "shared.txt")
++        self._parked_line("11")
++        self.assertFalse([x for x in self._lines("11") if BUDGET in x], self.err)
++
++    # -- (i) an iterate-plan on a refused bundle waits for the next run ---------------------
++
++    def _parked_by_its_iterate_plan(self) -> Path:
++        """Run 1: 11 is refused for its conflict with 10, and its session then writes
++        iterate-plan: recorded, not applied, and 11 is neither re-planned nor rebuilt in this
++        run; 12's session runs one more pass after that, which does not spin on 11. Then
++        13 (a file of its own) and 21 (on 11) are planned for a second run, and 11's re-plan
++        will declare `Conflicts with: 13`. Returns 11's bundle."""
++        ids = self._conflicting_pair()
++        self.script["11"] = [ACCEPT, ITERATE_PLAN, ACCEPT]
++        self.script["12"] = [NOTHING, NOTHING, ACCEPT]     # the wave runs a pass after 11's
++        self._run(ids)
++
++        d = self._d("11")
++        self.assertEqual(signoff.outcome_token(d / "SUMMARY.md"), "iterated-to-Plan")
++        self.assertEqual(self.results["11"], state.ITERATE_PLAN, self.err)
++        self.assertFalse((d / "iteration-v1").exists())    # not archived …
++        self.assertTrue((d / "brief.md").is_file())
++        self.assertEqual((self.replanned, self.replanned_in_wave), ([], []))   # … or re-planned
++        last = [names for run, names in self.builds if run == 1][-1]
++        self.assertNotIn("issue_11", last)                 # … nor rebuilt
++        self.assertEqual(self._named("11"), 2, self.sessions)
++        self.assertFalse([x for x in self._lines("11") if BUDGET in x], self.err)
++        said = [x for x in self._lines("11") if "re-plans it" in x]
++        self.assertTrue(said, self.err)
++        self.assertTrue(any("next `pdca flow` run" in x for x in said), said)
++        self._not_published("11")
++        self._published("10")
++        self._published("12")
++
++        self._plan("13", {"thirteen.txt": "thirteen\n"})
++        self._plan("21", {"twenty-one.txt": "twenty-one\n"}, "11")
++        self.replans["11"] = self.briefs["11"] + "- **Conflicts with:** 13\n"
++        return d
++
++    def _replanned_before_its_waves(self, d: Path, run: int = 2) -> None:
++        """Run ``run`` archived 11 and re-planned it in the run's Plan step, before it built
++        anything — never in a wave's build — so the new brief set the run's waves: 11 and
++        13, which it now names in `Conflicts with`, never share one. Then 11 was built and
++        offered a fresh session, which published it."""
++        self.assertTrue((d / "iteration-v1" / "brief.md").is_file(), self.err)  # archived
++        self.assertEqual(self.replanned, [(run, "11")], self.events)
++        self.assertEqual(self.replanned_in_wave, [], self.events)
++        events = self._run_events(run)
++        builds = [i for i, (kind, _names) in enumerate(events) if kind == "build"]
++        self.assertTrue(builds, events)
++        self.assertIn(("plan", ["11"]), events[:builds[0]], events)
++        self._never_built_together(run, "issue_11", "issue_13")
++        self.assertEqual(self._named("11", run=run), 1, self.sessions)
++        self.assertEqual(self.at_session["11"][2][0], state.AWAITING_SIGNOFF)   # a fresh one
++        self._published("11")
++        self._published("13")
++
++    def test_an_iterate_plan_on_a_refused_bundle_is_applied_by_the_next_run(self):
++        d = self._parked_by_its_iterate_plan()
++        self._run(["11", "13", "21"])
++        self._replanned_before_its_waves(d)
++
++    def test_a_sweep_re_plans_a_parked_bundle_before_it_sets_its_waves(self):
++        # The same, when the next run is a `--from-csv` sweep (`flow.flow_batch`), which
++        # picks every in-flight bundle up: 11, 13 and 21 here.
++        d = self._parked_by_its_iterate_plan()
++        self._run(["11", "13", "21"], sweep=True)
++        self.assertEqual(sorted(self.results), ["11", "13", "21"], self.err)   # the sweep
++        self._replanned_before_its_waves(d)
++
++    # -- (i) …and one whose re-open fails stays parked for that run ------------------------
++
++    def _re_open_fails_once(self) -> list[str]:
++        """Make the next re-open of 11 fail: the real ``driver.run_issue`` raises from its
++        archive step before that moves anything — once; a later archive works. Returns the
++        list each injected failure is noted in."""
++        failed: list[str] = []
++        real_archive = driver._archive_iteration
++
++        def archive(d, n, *, include_brief):
++            if d.name == "issue_11" and include_brief and not failed:
++                failed.append(d.name)
++                raise PermissionError("injected: the attempt could not be archived")
++            return real_archive(d, n, include_brief=include_brief)
++
++        self.extra = [mock.patch.object(driver, "_archive_iteration", archive)]
++        return failed
++
++    def _still_parked(self, d: Path, run: int, failed: list[str]) -> None:
++        """Run ``run`` tried to re-open 11 and could not, so 11 stayed parked: ITERATE_PLAN with
++        its marker, its attempt not archived. The run did not re-plan it, build it in a wave
++        its old brief set, offer it a session or publish it, and it said so. The rest of the
++        run went on: 13 was published; 21, on 11, waits."""
++        self.assertEqual(failed, ["issue_11"], self.err)            # tried once, and failed
++        self.assertEqual(state.state(d), state.ITERATE_PLAN, self.err)
++        self.assertEqual(self.results["11"], state.ITERATE_PLAN, self.err)
++        self.assertTrue((d / state.SAME_WAVE_PARKED).is_file(), self.err)
++        self.assertFalse((d / "iteration-v1").exists(), self.err)
++        self.assertEqual((self.replanned, self.replanned_in_wave), ([], []), self.events)
++        self.assertFalse([n for r, n in self.builds if r == run and "issue_11" in n],
++                         self.builds)
++        self.assertEqual(self._named("11", run=run), 0, self.sessions)
++        self._not_published("11")
++        self._published("13")
++        self.assertEqual(self.results["21"], state.PLANNED, self.err)
++        self.assertEqual(self.rc, 1, self.err)
++        said = "\n".join(self._lines("11"))
++        self.assertIn("injected: the attempt could not be archived", said)   # what failed
++        self.assertIn("stays parked", said)
++        self.assertIn("re-plans it first", said)                     # the wave-end report
++        self.assertNotIn(BUDGET, said)
++
++    def test_a_parked_bundle_whose_re_open_fails_stays_parked_for_that_run(self):
++        d = self._parked_by_its_iterate_plan()
++        failed = self._re_open_fails_once()
++        self._run(["11", "13", "21"])
++        self._still_parked(d, 2, failed)
++
++        # The next run, the fault gone, re-opens it and re-plans it before it sets its waves.
++        self.extra = []
++        self._run(["11", "13", "21"])
++        self.assertFalse((d / state.SAME_WAVE_PARKED).exists(), self.err)
++        self._replanned_before_its_waves(d, run=3)
++        self._published("21")
++
++    def test_a_sweep_keeps_a_parked_bundle_whose_re_open_fails_parked(self):
++        d = self._parked_by_its_iterate_plan()
++        failed = self._re_open_fails_once()
++        self._run(["11", "13", "21"], sweep=True)
++        self.assertEqual(sorted(self.results), ["11", "13", "21"], self.err)   # the sweep
++        self._still_parked(d, 2, failed)
++
++    # -- (i2) an iterate-do is rebuilt this run; discontinue as today -----------------------
++
++    def test_an_iterate_do_on_a_refused_bundle_is_rebuilt_and_offered_again(self):
++        ids = self._conflicting_pair()
++        self.script["11"] = [ACCEPT, ITERATE_DO, ACCEPT, NOTHING]
++        self._run(ids)
++
++        # Rebuilt this run: its own session, refused again (still the same conflict), one
++        # more session, then parked.
++        self.assertEqual(self._named("11"), 4, self.sessions)
++        self.assertEqual(self.at_session["11"][2][0], state.AWAITING_SIGNOFF)
++        self.assertFalse([r for r in self.at_session["11"][2][1] if SAME_WAVE in r])
++        self._refused("11", "10", "shared.txt")
++        self._parked_line("11")
++        # The refused attempt went to the archive with its record and its row: the rebuilt
++        # one started with neither, so its count of sessions started over.
++        archived = self._d("11") / "iteration-v1"
++        self.assertIn(SAME_WAVE, (archived / "SUMMARY.md").read_text(encoding="utf-8"))
++        self.assertTrue((archived / state.SAME_WAVE_REFUSAL).is_file(), self.err)
++
++    def test_a_discontinue_on_a_refused_bundle_behaves_as_today(self):
++        ids = self._conflicting_pair()
++        self.script["11"] = [ACCEPT, DISCONTINUE]
++        self._run(ids)
++
++        d = self._d("11")
++        self.assertEqual(self.results["11"], state.DISCONTINUED, self.err)
++        self.assertFalse((d / state.SAME_WAVE_PARKED).exists())
++        self.assertEqual(self._named("11"), 2, self.sessions)
++        self.assertEqual(len(self._ours("11")[0]), 1, self.err)   # no row added for it
++        self._not_published("11")
++
++    # -- (j) a standalone iterate-plan, then a re-run: a fresh session ----------------------
++
++    def test_a_standalone_iterate_plan_then_a_rerun_gets_a_fresh_session(self):
++        ids = self._conflicting_pair()
++        self._run(ids)
++        self._refused("11", "10", "shared.txt")
++
++        args = argparse.Namespace(issue_id="11", accept=False, iterate_do=False,
++                                  iterate_plan=True, by="T", delta="declare it",
++                                  no_publish=True)
++        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
++            self.assertEqual(cli._signoff(self.cfg, args), 0)
++        d = self._d("11")
++        self.assertEqual(state.state(d), state.UNPLANNED)
++        self.assertFalse((d / leaves.SIGNOFF_DECISION).exists())   # 780, on the base
++        (d / "brief.md").write_text(self.briefs["11"], encoding="utf-8")   # re-planned
++
++        # The re-planned attempt is not accepted by a decision left from the refused one: it
++        # is offered a session of its own, and it is that session's accept that publishes it.
++        self._plan("21", {"twenty-one.txt": "twenty-one\n"}, "11")
++        self.script["11"] = [ACCEPT, NOTHING, ACCEPT]
++        self._run(["11", "21"])
++        self.assertEqual(self._named("11", run=2), 1, self.sessions)
++        self.assertEqual(self.at_session["11"][2][0], state.AWAITING_SIGNOFF)
++        self.assertEqual(self._ours("11"), ([], []), self.err)      # a fresh SUMMARY
++        self._published("11")
++
++    # -- (k) the partner's publish fails ---------------------------------------------------
++
++    def test_a_partner_whose_publish_fails_leaves_the_refused_bundle_to_a_rerun(self):
++        ids = self._conflicting_pair()
++        self.publish_fails = {"10"}         # here the partner's publish fails for any reason
++        self.script["11"] = [ACCEPT, NOTHING, ACCEPT, OVERRIDE]
++        self._run(ids)
++
++        row = self._refused("11", "10", "shared.txt")
++        self.assertEqual(self.results["10"], state.COMPLETE)
++        self._not_published("10")
++        self.assertEqual(self.holds, {"10": "unpushed"}, self.err)
++        self.assertIn("issue_10 pushed no branch this run", self.err)
++        self.assertEqual(self.rc, 1, self.err)
++
++        # Run 2 names both, and 11's session accepts it plainly, its row still open. 10 is
++        # skipped as finished and not carried (no branch on record), so 11 has no accepted
++        # sibling and no check runs; C6 refuses the accept on run 1's row — that row is the
++        # human's (the stale row is the 0.62 follow-up, #712). One session, then parked, and
++        # nothing of it names a PR of 10, which has none.
++        self._plan("21", {"twenty-one.txt": "twenty-one\n"}, "11")
++        self.publish_fails = set()
++        calls: list[str] = []
++        real_clash = getattr(integrate, "same_wave_clash", None)
++
++        def clash(cfg, d, *a, **k):
++            calls.append(d.name)
++            return real_clash(cfg, d, *a, **k)
++
++        self.extra = [mock.patch.object(integrate, "same_wave_clash", clash, create=True)]
++        self._run(["10", "11", "21"])
++        self.assertIn("issue_10 — already terminal", self.err)
++        self.assertEqual(calls, [], self.err)
++        self.assertEqual(self._named("11", run=2), 1, self.sessions)
++        self.assertTrue([x for x in self._lines("11") if "(C6)" in x], self.err)
++        self.assertEqual(self._refused("11", "10", "shared.txt"), row)
++        line = self._parked_line("11")
++        self.assertIn("pdca signoff 11 --iterate-plan", line)
++        self._no_pr_of_a_partner("10", row, line)
++        self.assertEqual(self.results["21"], state.PLANNED, self.err)
++        self.assertEqual(self.rc, 1, self.err)
++
++        # Run 3: the row ticked, and accepted. Still no accepted sibling, so no check: 11 is
++        # published, and its dependent builds.
++        self._run(["10", "11", "21"])
++        self.assertEqual(calls, [], self.err)
++        self._published("11")
++        self._published("21")
++        self._not_published("10")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/template/tests/test_flow_slice.py b/template/tests/test_flow_slice.py
+index eb66c13..d66e036 100644
+--- a/template/tests/test_flow_slice.py
++++ b/template/tests/test_flow_slice.py
+@@ -1335,8 +1335,9 @@ class StackModeFlow(unittest.TestCase):
+         """Patches for a NON-dry run: a non-stub publisher, the text pre-pass spied (no
+         leaf; ``fail_texts`` bundle names fail it, as a failed draft/T4 does), publish spied
+         (``fail_publish`` ids fail: rc 1, nothing recorded — the real path's failure
+-        shape), and optionally the fold — and with it the other git step that merges pushed
+-        branches, a bundle's own base (#727), answered with a branch named for it."""
++        shape), and optionally the fold — and with it the other git steps that merge pushed
++        branches: a bundle's own base (#727), answered with a branch named for it, and the
++        accept-time same-wave check (#782), answered with no conflict."""
+         self.cfg.publisher = LeafConfig(mode="command", family="claude", interactive=True)
+         real_publish = flow.publish.publish
+ 
+@@ -1362,6 +1363,9 @@ class StackModeFlow(unittest.TestCase):
+             stack.enter_context(mock.patch.object(
+                 flow.integrate, "build_bundle_base",
+                 lambda cfg, d, members, **kw: (f"pdca-integration/main-b{d.name}", "0" * 40)))
++            stack.enter_context(mock.patch.object(
++                flow.integrate, "same_wave_clash", lambda cfg, d, siblings, **kw: None,
++                create=True))
+         return stack
+ 
+     def test_each_later_fold_continues_the_tip_the_runs_last_fold_pushed(self) -> None:
