@@ -1,0 +1,25 @@
+Review the fix that makes `pdca flow` hold accepted work with no matching PR, including final waves, named-ID reruns, split children, and `Onto branch` records.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The exit-3 contract, legacy-record exception, exclusions, and stack/merge cases are explicit and testable; the target documents the same operator contract (brief.md:5; target/docs/07-crosscutting.md:860). |
+| C2 Reproduction (red pre-fix) | PASS | Independently stashing only the production fix left the regression tests runnable and reproduced eight assertion failures, including false exit 0 after a real Git push and failed PR creation (review-red.log:124; target/template/tests/test_flow_no_pr_hold.py:229). |
+| C3 Change | PASS | The patch stays within publication-record checks, hold propagation, stacked digests, documentation, and affected fixtures; named reruns now return the hold to the exit-code collector (target/template/src/pdca_harness/flow.py:4631). |
+| C4 Verification (red→green) | PASS | Restoring the production fix made all 181 affected-suite tests pass after the eight pre-fix failures; this independently corroborates the frozen gate's red→green result (review-green.log:138; review-red.log:243; gate-logs/C4-verify.log:10). |
+| C5 Causal adequacy | PASS | Both missing publication in this run and stale patch/target records are checked at the relevant decision points; nine independent record cases confirmed failure holds and a matching-record success without host calls (target/template/src/pdca_harness/flow.py:2735; target/template/src/pdca_harness/flow.py:2745; review-records.log:1). |
+| T1 Structure | PASS | Target selection shares the publisher's base rule and existing merge-record shape test; hold collection uses the established exit-status path without changing merge scheduling (target/template/src/pdca_harness/publish.py:816; target/template/src/pdca_harness/publish.py:850; target/template/src/pdca_harness/cli.py:752). |
+| T2 Shape | PASS | Independent docs lint, 70-page render/link audit, six checker tests, relative-link and ADR checks, and diff whitespace checks all passed (review-shape.log:1; review-shape.log:18). |
+| T3 Runtime | PASS | Independent driver discovery passed 3,043 tests with two skips; the Copier-backed root runner passed 47 tests with the release-update class skipped for unavailable tags; frozen evidence additionally records all 52 root tests passing (review-suite.log:2105; review-root-copier.log:5; gate-logs/T3-suite.log:83). |
+| T4 Contribution | N/A | Contribution artifacts are drafted after Check; the frozen gate deferred their substantive audit to the mandatory publish rerun (gate-logs/T4-contribution.log:10). |
+| T5 Judgment | NEEDS-HUMAN | Confirm merged history and closed/rejected work by affected file path against the live repository — the supplied target has one synthetic commit and no remote, so the brief's prior-art assertions cannot be independently confirmed here (review-prior-art.log:1; brief.md:26). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Maintainer must accept the recovery guidance and legacy no-digest trust exception for production workflows — offline regression evidence establishes behavior but cannot decide operational fitness (target/docs/07-crosscutting.md:875). |
+
+No implementation defect was established. Source citations above were checked against the supplied target; the production patch was restored after the red leg.
+
+Independent verification used `TMPDIR` inside this review sandbox and retained the new tests while stashing `cli.py`, `flow.py`, and `publish.py`. The red command was `cd target/template && PYTHONPATH=src python3 -m unittest tests.test_flow_no_pr_hold`; after stash restoration, the green command also included `tests.test_flow_dependency_scoped_bases` and `tests.test_merge_resume_stranded_prereq`. The broader driver command was `PYTHONPATH=src python3 -m unittest discover -s tests` from `target/template`.
+
+The record investigation exercised missing, invalid JSON, null, array, empty-object, empty-URL, wrong-repo, and wrong-digest records: each returned exit 3 with exactly the `no-pr` hold. A matching record returned exit 0. All nine checks made zero host calls (review-records.log:1). The regression fixture's stubbed `gh` is the brief's specified failure injection; Git pushes execute against a real bare origin (target/template/tests/test_flow_no_pr_hold.py:235).
+
+The first root-suite attempt exited 77 because system Python could not import Copier (review-root.log:6). Repeating with the installed Copier environment's Python succeeded (review-root-copier.log:8). The target's synthetic history has no release tags, so its release-update class cannot run locally (target/tests/test_update_compat.py:245); the frozen gate log records that broader root run as 52 tests, OK (gate-logs/T3-suite.log:83). This is a local evidence limitation, not a patch defect. Instance-scoped gate wrappers were assessed from their supplied logs, and available underlying checks were rerun directly.
+
+<!-- pdca:leaf-complete -->
