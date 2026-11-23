@@ -1,0 +1,17 @@
+Review of #922, which opens merge-mode remark rounds only for configured review bots and publishes an accepted round as one commit on the existing PR branch from a detached worktree.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines observable outcomes for the bot-only trigger, human holds, the pinned commit and checkout preservation, with thread resolution and merge handled by #923 (`brief.md:61`, `brief.md:66`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production change stashed, the folded base rejected the two configured bot threads as non-collaborators and created no round archive (`template/tests/test_merge_remark_round_open.py:514`, `.review-red.log:1017`). |
+| C3 Change | PASS | The patch connects accepted rounds to publish through the in-wave flow and standalone sign-off while keeping the live-round merge refusal in place (`template/src/pdca_harness/flow.py:3601`, `template/src/pdca_harness/cli.py:1587`, `template/src/pdca_harness/merge.py:879`). |
+| C4 Verification (red→green) | PASS | Restoring the patch made all 78 focused tests pass, including one plain push with the pinned parent and expected tree and preservation of the dirty operator checkout (`template/tests/test_merge_remark_round_publish.py:502`, `.review-green.log:572`, `gate-logs/C4-verify.log:3279`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Treat blank or unrecognized standing-review states as unreadable — both opened a round in the local flow fixture with `reviewDecision` null, so an indeterminate human change request can slip past the hold (`template/src/pdca_harness/merge.py:691`, `template/src/pdca_harness/merge.py:734`, `.review-opinionated-probe.log:2`). |
+| T1 Structure | PASS | The new end-to-end test is discoverable in the shipped driver suite and imports production modules, and the new driver setting appears in the rendered template and configuration reference (`template/tests/test_merge_remark_round_publish.py:47`, `template/pdca.toml.jinja:231`, `docs/09-configuration-reference.md:60`). |
+| T2 Shape | PASS | Whitespace checks, docs lint, the 70-page site render and link audit, and the link and ADR checkers passed locally, consistent with the patched-tree host CI log (`.github/workflows/docs-check.yml:35`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | The local driver run was green with 3,079 tests reported and two skips, and the Copier root run was green with 47 reported and one skip for missing release tags. The frozen root run passed all 52 tests, including update compatibility (`.review-driver.log:2466`, `.review-root-copier.log:57`, `gate-logs/T3-suite.log:83`). |
+| T4 Contribution | N/A | Contribution texts are drafted after Check by design, and publish reruns the required T4 audit (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the merged history and closed or rejected PRs by changed file path — the brief records merged-history checks for three paths and keyword PR searches, and the local path sweep could see only the synthetic base (`brief.md:74`, `template/docs/fork-discipline.md.jinja:133`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether local Git and the stubbed GitHub results suffice for this rollout — round initiation relies on live conversation resolution and standing-review behavior, and #923 owns the remaining review lifecycle (`brief.md:71`, `docs/07-crosscutting.md:1134`, `docs/07-crosscutting.md:1212`). |
+
+<!-- pdca:leaf-complete -->
