@@ -166,9 +166,9 @@ cover both round-5 items, including the indirect case through C at
 
 ## 9. Check sign-off                     ← human completes Check here
 - Disposition confirmed / overridden:
-- Outcome: merged-wider
-- Iteration delta (if iterating):
-- By / date: Eduard Ralph / 2026-11-09
+- Outcome: iterated-to-Do
+- Iteration delta (if iterating): Rebuild on a base that holds 912: both change template/src/pdca_harness/flow.py, and 926's branch did not merge onto the line after 912 (wave 3 fold stopped). Conflicts with: 912 is now declared.
+- By / date: Eduard Ralph / 2026-11-12
 
 ## 10. Act candidates (hints for the next Act review)
 - Plan advisory: 8 finding(s); brief revised: yes (plan-advisory-*.md)

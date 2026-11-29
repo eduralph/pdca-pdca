@@ -30,6 +30,7 @@
 - **Disposition hint:** likely-fix
 - **Ordering note:** Builds on #865 (the new-PR digest, PR #925) and #782 (the same-wave accept check, PR #915; its publish-block edits in `flow.py` overlap this hold's). Hence `Depends on: 865, 782`. Outside this split, overlaps #864 / PR #910 (no bundle here), and 839 / 840 (`publish.py`).
 - **Depends on:** 865, 782
+- **Conflicts with:** 912
 
 Plan-review response (round 1): checked against harness origin/main 43b112c.
 (1) Tracker record: the rulings R1-R4 are in `results/issue_843/split-proposal.md` (Rulings,
@@ -68,4 +69,9 @@ says the terminal filter must write into `holds`.
   3. Narrow the sentence at `docs/07-crosscutting.md:891-892` to "a bundle whose record names no PR" (an earlier attempt's URL lets merge mode go on; that is #864's).
   Out of scope this round: the `base_remote` false hold (fails safe; follow-up), and adopting an open PR (#928).
 - Full previous attempt preserved in `iteration-v4/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
+- Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
+
+## Iteration 5 — carry-forward (from the previous attempt)
+- Sign-off rationale: Rebuild on a base that holds 912: both change template/src/pdca_harness/flow.py, and 926's branch did not merge onto the line after 912 (wave 3 fold stopped). Conflicts with: 912 is now declared.
+- Full previous attempt preserved in `iteration-v5/` (patch.diff, build-notes.md, SUMMARY.md, check-*).
 - Address the above; do NOT re-attempt the rejected approach unchanged. Satisfy the brief's Success criterion (the end result).
