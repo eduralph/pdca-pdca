@@ -2341,6 +2341,127 @@ Open Act items (owner: the human; revisit at the next review):
   deltas of the form "a case the brief did not cover".
 - #940–#945: closed by a PR, or re-milestoned with a reason.
 
+# Act review — 2026-11-09 — cycles considered: issue_806, issue_853, issue_854, issue_855, issue_864, issue_897, issue_908, issue_916, issue_919, issue_931, issue_934, issue_935, issue_936, issue_976
+
+Twentieth Act review in this checkout (the 0.59.1 maintenance instance). Fourteen bundles,
+all `merged-wider`, all Milestone 0.59.1 work. Seven were published as draft PRs on
+eduralph/pdca-harness, all targeting `main`: 806 → #906, 864 → #910, 931 → #995,
+934 → #978, 935 → #979, 936 → #996, 976 → #997. Seven closed with no patch as `split`:
+853 (→ 897, 898), 854 (→ 908, 909), 855 (→ 916, 917), 897 (→ 931, 932), 908 (→ 919, 920),
+916 (→ 934, 935, 936), 919 (→ 976, 977). The index lists 150 bundles. Seven more are dated
+after the last review (464, 626, 780, 781, 838, 839, 842); they are main-line work, already
+reviewed in `../pdca-pdca/process/act-log.md` entry 2026-10-30, and left out here: this
+review routes follow-ups only from 0.59-line work (the human's call). **No new instance
+delta**, agreed with the human. Twelve follow-ups filed upstream, three evidence comments.
+
+## What the cycles' records exposed
+
+- **Build rounds are high, and splits come late.** `loop-telemetry.json`
+  `iterations_to_pass`, patch bundles: 864: 1, 806: 2, 934: 3, 976: 4, 931: 6, 935: 6,
+  936: 11. Median 4; 2 of 7 met "2 or fewer". The seven split closes spent 30 rounds with
+  no patch (853: 2, 854: 1, 855: 2, 897: 6, 908: 3, 916: 6, 919: 10). The #855 family has
+  used 28 rounds so far (855, 916, 934, 935, 936), with #917 still to build.
+- **The sizer verdict is still not answered at Plan.** 12 of 14 briefs were `oversized`
+  in `sizing.json` (all but 806 and 864); none of the 12 answers the band in its
+  `Ordering note`. Same failure as the main instance's 2026-11-09 entry: the rule lives
+  in `docs/INTEGRATION.md` §6, and `.claude/agents/planner.md:151-153` still calls
+  `oversized` "a prompt to look". Tracked as pdca-pdca#123 (open, not applied).
+- **Splits did not make small children.** All seven split children were `oversized` again
+  (908, 916, 919, 934, 935, 936, 976), and three were split a second time. 919 was split
+  at lineage depth 2, where `split --accept` refuses without `--force`
+  (`src/pdca_harness/split.py:298`, `:311`): the human overrode the depth rule on
+  purpose. Nothing in the bundle records the override; noted here instead.
+- **`plan-cases` ran on 0 of 14 briefs.** Its `[[leaves.plan_advisory]]` row in
+  `pdca.toml` has `when = { field = "kind", substring = "enhancement" }`, but
+  `templates/brief.md.tpl` has no `Kind` field: 12 of the 14 briefs have no `Kind` line,
+  the other two (897, 931) say `bug`. The filter only matches when a planner adds the line
+  by chance (in-progress 957 did). This is the fix pdca-pdca#124 already proposes (drop
+  the `when`); the cause was added there as evidence.
+- **Parent scope dropped in a split (2 cases).** 854's issue "Fix item 2" (gates run in a
+  fresh checkout of base + patch) is in neither #908 nor #909. 916's §6 docs point (the
+  deny covers only the reviewer, not the C4/T3 gates) is in none of 934/935/936. Two cases
+  are not enough for a planner rule; watch it (see below).
+- **Uncommitted Act state.** This checkout carries the main instance's 2026-10-30 deltas
+  uncommitted (`templates/brief.md.tpl` `Cases` / `Supersedes`, `pdca.toml` `plan-cases`
+  row, `docs/INTEGRATION.md` §6, `.claude/agents/plan-cases.md`), plus this instance's own
+  `[publisher.checkouts]` / doctor rows for `../pdca-harness-0.59` and the `bashwalker`
+  doctor row. Their reasons are in `../pdca-pdca/process/act-log.md` entry 2026-10-30, not
+  in this log; this entry is the pointer. `Cases` and `Supersedes` are used: 12 of 14 and
+  11 of 14 briefs carry them.
+- **Expected repeats, no action:** the T5 prior-art row in every patch bundle (pending
+  #575 / #586); fitness-to-purpose rows (human-only by design); split close confirmations
+  (by design); `size backstop` firings and the index's "ineffective" flags for 931, 935,
+  936, 976 (true positives); plan-advisory finding counts 5–10, every brief revised
+  (telemetry).
+
+## Process deltas
+
+- **No new instance delta** (agreed with the human). The two recurring Plan-side gaps
+  above are already tracked as pdca-pdca#123 (sizer rule into `planner.md`) and #124
+  (`plan-cases` on every brief); both stay scheduled for later. Evidence from this wave
+  added: https://github.com/eduralph/pdca-pdca/issues/123#issuecomment-7256854062 and
+  https://github.com/eduralph/pdca-pdca/issues/124#issuecomment-7256853836
+- Considered and not taken: a split rule in `.claude/agents/planner.md` (split section,
+  ~:145-230) requiring every parent issue item and open §6/§10 item to go to a child or a
+  "dropped / filed as #N" line in `split-proposal.md`. Two cases; kept as a watch item.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Only from 0.59-line bundles. Prior-art check by issue search first (stack hold line, fork
+release note, `$HOME` deny, C4/T3 deny scope, ANSI / `_sandbox_refusal`, `failIfUnavailable`
+wording, `_linked_out`, `allowRead` vs Read denies, lane lock hold, rollback backup,
+`PDCA_DO_OUTPUT` comment, custom family): one partial match (#982). All on
+eduralph/pdca-harness, labelled `needs-triage`, no milestone (the human places them):
+
+1. 806: the "is held" line should name `wave_mode = "stack"` (`merge.py:885-890`)
+   → https://github.com/eduralph/pdca-harness/issues/998
+2. 806: the fork-PR note in the release notes, and the own-repo refusal in the marker
+   comment's stop list (`merge.py:849-850`) → https://github.com/eduralph/pdca-harness/issues/999
+3. 855: deny reads on all of `$HOME` with `allowRead` carve-outs, after #916
+   → https://github.com/eduralph/pdca-harness/issues/1000
+4. 916: docs 05 should say the deny covers only the reviewer, not the C4/T3 gates (#711)
+   → https://github.com/eduralph/pdca-harness/issues/1001
+5. 934: a refusal check that matches nothing must surface the raw vendor output
+   → https://github.com/eduralph/pdca-harness/issues/1002
+6. 934: `_sandbox_refusal` misses ANSI-coloured stderr-only refusals (`leaves.py:4177-4181`)
+   → https://github.com/eduralph/pdca-harness/issues/1003
+7. 934: Check-site sandbox-empty text claims a `failIfUnavailable` seed
+   (`leaves.py:3492-3494`, `assemble.py:191-192`) → https://github.com/eduralph/pdca-harness/issues/1004
+8. 935: `_linked_out` denies broad symlink targets whole (`leaves.py:3307`)
+   → https://github.com/eduralph/pdca-harness/issues/1005
+9. 936: `allowRead` carry-over ignores Read-tool denies (`leaves.py:3739`)
+   → https://github.com/eduralph/pdca-harness/issues/1006
+10. 936: custom / other / generic family handling for Check leaves — added to the existing
+    issue as evidence → https://github.com/eduralph/pdca-harness/issues/982#issuecomment-7256853545
+11. 976: recheck the later-beat hold after the lane lock (`leaves.py:2404`, `:2428`, `:3076`)
+    → https://github.com/eduralph/pdca-harness/issues/1007
+12. 976: name the backup when copy-in rollback fails (`leaves.py:2800`, `:2881`, `:3192`)
+    → https://github.com/eduralph/pdca-harness/issues/1008
+13. 976: stale codex-builder comment at `template/pdca.toml.jinja:507-511`
+    → https://github.com/eduralph/pdca-harness/issues/1009
+
+Not filed: 855's two #917 items (posture label "named-minimum deny", per-leaf
+`posture_reason`) are already in #917's brief (`results/issue_917/brief.md`).
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **854 Fix item 2** (gates run in a fresh checkout of base + patch): not in #908 or #909;
+  scheduled for later by the human. #854 is still open upstream and is its record.
+- **#806 backport** to `release/0.59` as a separate publish (806's brief ordering note).
+- **Split scope loss:** watch for a third case of a parent item reaching no child, then
+  propose the planner rule above.
+- **Forced depth-2 splits:** count them; 919 is the first.
+- **Uncommitted Act state:** commit the files listed above with this entry.
+- Carried, open upstream, no new filing: #575, #586, #641, #656, #706, #719, #761, #945.
+
+## How effectiveness will be judged
+
+- #123 / #124 (when applied): every `oversized` brief, child or original, answers the
+  band before Do; `plan-cases` leaves an artifact on every brief; median rounds to pass
+  for the wave (this wave: 4; target 2 or fewer); rounds spent in split closes (this
+  wave: 30).
+- #998–#1009 and the #982 evidence: closed by a PR, or placed on a milestone with a reason.
+
 # Act review — 2026-11-12 — cycles considered: issue_893, issue_894, issue_921, issue_922, issue_923
 
 Twenty-first Act review. Five bundles, all `merged-wider`, signed off 2026-11-12 and
