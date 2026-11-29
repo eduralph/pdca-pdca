@@ -1,0 +1,181 @@
+diff --git a/docs/07-crosscutting.md b/docs/07-crosscutting.md
+index 27b9415..3eb2f12 100644
+--- a/docs/07-crosscutting.md
++++ b/docs/07-crosscutting.md
+@@ -1009,10 +1009,13 @@ wave builds on, via `[driver].wave_mode`:
+   re-run that still finds it builds the dependent there without the merge, and
+   one that does not starts from the base, which has the merge commit. Dropping
+   the edge before the re-run, as the prerequisite's own line above asks, skips
+-  this check, which is why that line gives the delete step too. When no line was
+-  judged for the dependent but a re-run may continue one, because it is held for
+-  something else too (say the carry or fold that would give it a line failed),
+-  the step says that line was not checked and to delete it if it is there. It says
++  this check, which is why that line gives the delete step too. When the run did
++  not check that line for the merge (it has no recorded tip, the carry or fold
++  failed, the line was not trusted, or a re-gate was red), the step says that line
++  was not checked and to delete it if it is there. It does so for a dependent that
++  is on the run's line, by any seam (a `Conflicts with` edge to a finished id the
++  run names is one), whether or not it is held for anything else, and for one kept
++  off the line only this run because a prerequisite it names was left unbuilt. It says
+   the same of the line of a re-run naming another prerequisite the dependent is
+   told to name, which is another line. Nothing is held for a prerequisite with no
+   patch or no usable target, for a dependent with no usable target of its own,
+diff --git a/template/src/pdca_harness/flow.py b/template/src/pdca_harness/flow.py
+index 8f3c85a..1a3786f 100644
+--- a/template/src/pdca_harness/flow.py
++++ b/template/src/pdca_harness/flow.py
+@@ -1143,9 +1143,11 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+     as merged there (:func:`_uncounted_squash`, #626), to drop the edge, since no wait ends
+     that hold, and, when the bundle is cut from a line of this run that lacks the merge
+     (:func:`_line_lacks_merge`), to delete that line too, since with the edge gone nothing
+-    checks it. Where no such line was judged but a re-run may continue one, because the bundle
+-    is held for something else too (the carry or fold that would give it a line failed, say),
+-    it is told that line was not checked, and to delete it if it is there. It is told the same
++    checks it. Where no such line was judged (no recorded tip, the carry or fold failed, the
++    line was not trusted, a red re-gate) but a re-run may continue one — the bundle is on the
++    run's line by any seam, or held for a prerequisite this run left unbuilt — it is told that
++    line was not checked, and to delete it if it is there, held for anything else or not (#911).
++    "Not judged" and "not on the line" are separate facts. It is told the same
+     of the line of a re-run naming a prerequisite it is told to name, which is another line.
+     ``merge_notes`` is not ``None`` in merge mode (#839), where the run has no line at all, so
+     no prerequisite is on one: a plain ``Depends on`` one waits whether or not the run was
+@@ -1241,6 +1243,7 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+         squashed: list[tuple[str, str]] = []   # … not those: merged there, never counted (#626)
+         stale: list[tuple[str, str, bool]] = []  # … of those, not on d's line: off_line's shape
+         unjudged = False                         # … of those, no line was judged for d
++        unchecked = False                        # … d is on a line now, and it was not judged
+         older: list[tuple[str, str]] = []  # … not those: their PR is another patch's (#865)
+         busy: list[str] = []       # could not be claimed before wave 0, so not judged (#839)
+         for dep in deps:
+@@ -1296,7 +1299,10 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+                     # The way out drops this edge, and only an edge makes a run check its
+                     # line for the merge (above), so the line is judged here, once.
+                     line = (lines or {}).get((repo, base))
+-                    if line and line[1] and (on_line is None or d.name in on_line):
++                    # On a line now: one a seam keeps there (`on_line`), or, where none gets a
++                    # base of its own, every one once the target has a line.
++                    here = d.name in on_line if on_line is not None else line is not None
++                    if line and line[1] and here:
+                         key = (p.name, repo, base)
+                         if key not in lacks:
+                             lacks[key] = _line_lacks_merge(cfg, dep, repo, line, views)
+@@ -1305,6 +1311,9 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+                             stale.append((p.name, *lack))
+                     else:
+                         unjudged = True
++                        # No recorded tip, a failed carry or fold, an untrusted line, a red
++                        # re-gate: d is on a line this run did not check (#911).
++                        unchecked = unchecked or here
+                     continue
+                 # Its PR is another patch's (#865): a carry would fold that older head, and a
+                 # wait ends with a merge that does not count. Merge mode names it in the way
+@@ -1359,7 +1368,7 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+                 step = (f"{drop} and, once this run ends, delete {branch} on origin, then "
+                         f"re-run: the line {d.name} would build on, {branch} at "
+                         f"{(tip or '')[:12]}, {has} the merge of {which}, {after}")
+-            elif (unjudged and unmet) or carryable:
++            elif (unjudged and unmet) or carryable or unchecked:
+                 branch = integrate.integration_branch(cfg, base, asked | set(carryable))
+                 of = (f", the line of a re-run naming {', '.join(carryable)} too,"
+                       if carryable else "")
+diff --git a/template/tests/test_stack_squash_merge.py b/template/tests/test_stack_squash_merge.py
+index b50c463..22c6d1b 100644
+--- a/template/tests/test_stack_squash_merge.py
++++ b/template/tests/test_stack_squash_merge.py
+@@ -1544,6 +1544,68 @@ class ReissueCarry(_Git):
+         self.assertEqual(self.seen["issue_D"][0], line)
+         self.assertFalse(self.fx._ancestor(oid, self.seen["issue_D"][1]))   # hence the step
+ 
++    def _conflicts_with_r(self) -> Path:
++        """D names P only, and `Conflicts with` R, finished and named in the run: a seam that
++        keeps D on the run's line, with no other edge to hold it (#911)."""
++        d = self.cfg.bundle("D")
++        sb._brief(d, extra="- **Depends on:** P\n- **Conflicts with:** R\n")
++        return d
++
++    def test_a_seam_with_no_other_hold_is_told_the_line_was_not_checked(self):
++        # D is on the line by its `Conflicts with` edge to R, and held for nothing but P. The
++        # fold fails, so the run records no line for main and judges none for D. Before: only
++        # "drop issue_P from issue_D's brief, then re-run", and that re-run continued the older
++        # line, so D was COMPLETE on a tip without P's merge commit, with no word of it. Every
++        # step D's line prints is followed, and no other: D is built on a tip that has the
++        # merge.
++        line, oid = self._line_older_than_the_merge(_onto_record("P"))
++        d = self._conflicts_with_r()
++        with mock.patch.object(integrate, "fold",
++                               side_effect=integrate.IntegrationError("the fold failed")):
++            self._run([d], ["R", "D"])
++        self.assertEqual(self.line, line)
++        self._assert_never_built("D")
++        self.assertTrue(self.fx._has(line))
++        said = self._d_held()
++        self.assertIn("drop issue_P from issue_D's brief", said)
++        sb._brief(d, extra="- **Conflicts with:** R\n")     # drop P from D's brief
++        if f"delete {line} on origin" in said and self.fx._has(line):
++            self.fx._delete(line)                            # delete the line it names
++        self._run([d], ["R", "D"])                           # re-run R, D
++        self.assertEqual(self.results["D"], state.COMPLETE)
++        # D's published branch is what it was built on plus its own commit.
++        self.assertTrue(self.fx._ancestor(oid, "fix/D"), "D built without P's merge commit")
++        self.err = said
++        self._assert_told_line_not_checked(oid, line)
++
++    def test_a_seam_whose_line_a_re_run_continues_is_built_on_the_merge(self):
++        # As above, with E in the batch naming R in its plain `Depends on`, so the re-run's
++        # carry does continue the older line, and D's seam keeps D on it. Before: the drop step
++        # alone, and once it was followed D was COMPLETE on that line's tip, without P's merge
++        # commit, with no word of it. Every step D's line prints is followed, and no other.
++        batch = ["R", "E", "D"]
++        line, oid = self._line_older_than_the_merge(_onto_record("P"), batch=tuple(batch))
++        e, d = self._planned("E", "R"), self._conflicts_with_r()
++        with mock.patch.object(integrate, "fold",
++                               side_effect=integrate.IntegrationError("the fold failed")):
++            self._run([e, d], batch)
++        self.assertEqual(self.line, line)
++        self.assertIn("the fold failed", self._not_carried("R"))
++        self._assert_never_built("D")
++        said = self._d_held()
++        self.assertIn("drop issue_P from issue_D's brief", said)
++        sb._brief(d, extra="- **Conflicts with:** R\n")     # drop P from D's brief
++        if f"delete {line} on origin" in said and self.fx._has(line):
++            self.fx._delete(line)                            # delete the line it names
++        self._run([e, d], batch)                             # re-run R, E, D
++        self.assertIn("carried issue_R", self.err)
++        self.assertEqual(self.results["D"], state.COMPLETE)
++        self.assertEqual(self.seen["issue_D"][0], line)
++        self.assertTrue(self.fx._ancestor(oid, self.seen["issue_D"][1]),
++                        "D built on a line without P's merge commit")
++        self.err = said
++        self._assert_told_line_not_checked(oid, line)
++
+     def test_a_prerequisite_to_name_in_the_re_run_brings_that_lines_step(self):
+         # A run of O and D left O on its line. A run of D alone is told to name O and to drop P:
+         # that re-run continues the older line, which this run's line is not.
+@@ -1729,16 +1791,23 @@ class ReissueCarry(_Git):
+         self.assertIn("drop issue_O, issue_P from issue_D's brief and", said)
+         self.assertIn(f"the-line at {tip[:12]}, does not have the merge of issue_P,", said)
+ 
+-    def test_a_target_with_no_line_or_no_recorded_tip_has_none_to_delete(self):
+-        # Judged as before, as for a record that counts (a dry-run records no tip), and so is a
+-        # line of another target.
++    def test_a_target_with_no_line_has_none_to_delete_and_one_with_no_tip_is_not_checked(self):
++        # Judged as before, as for a record that counts, and so is a line of another target:
++        # D is on no line this run.
+         d, oid = self._left_naming_p(_onto_record("P"))
+-        for lines in ({}, {TARGET: (sb.LINE, None)}, {("org/other", "main"): (sb.LINE, ABSENT)}):
++        for lines in ({}, {("org/other", "main"): (sb.LINE, ABSENT)}):
+             with self.subTest(lines=lines):
+                 self.merge_commit_reads.clear()
+                 self.assertEqual(self._judge(d, lines=lines), [])
+                 self._assert_told_to_drop(oid)
+                 self.assertEqual(self.merge_commit_reads, ["P"])
++        # A line with no recorded tip, every bundle on it (`on_line` None): D is on a line the
++        # run did not check (#911). Before: the drop step alone, as for no line at all.
++        self.merge_commit_reads.clear()
++        self.assertEqual(self._judge(d, lines={TARGET: (sb.LINE, None)}), [])
++        self._assert_told_line_not_checked(
++            oid, integrate.integration_branch(self.cfg, "main", [d.name]))
++        self.assertEqual(self.merge_commit_reads, ["P"])
+ 
+     def test_a_bundle_not_on_the_line_is_not_told_to_delete_it(self):
+         d, oid = self._left_naming_p(_onto_record("P"))

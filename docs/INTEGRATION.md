@@ -166,10 +166,26 @@ Contract-tested by `engine/tests/test_run_verify.py`.
   The planner reserves it for changes that warrant a proposal; most work uses the
   brief. Any canonical upstream process (GEPS/RFC) still owns the final document;
   the cycle produces the draft + the Do spec.
-- **Required project-specific frontmatter/sections:** none beyond the template;
-  a brief touching `copier.yml` or `template/` SHOULD name the render/update
+- **Required project-specific sections** (Act 2026-10-30, both are fields of
+  `templates/brief.md.tpl`): `Cases` — mandatory when the slice adds or changes hold /
+  carry / refuse / merge / recover behaviour; it lists the states of every input the
+  criterion touches and ends with ONE fail-closed rule for every unlisted cell.
+  `Supersedes` — mandatory when the brief reverses a recorded decision (tracker body,
+  doc / ADR line, code comment); the old record is updated before publish. Beyond
+  those, a brief touching `copier.yml` or `template/` SHOULD name the render/update
   suites in its verification plan (they are the only executable spec of the
   template contract).
+- **An `oversized` sizer band at Plan is answered, never passed over** (Act
+  2026-10-30: 626, 839 and 464 were each flagged `oversized` before Do and spent 4–6
+  build rounds): the brief's `Ordering note` either records the split
+  (`pdca-pdca split <id>`) or one line saying why the slice stays whole. `size_guard`
+  stays `warn` — the hold mode is deliberately unimplemented
+  (`src/pdca_harness/plan_policy.py:117`) — so this is the human's rule, checked at
+  sign-off.
+- **Plan-time case coverage** (Act 2026-10-30): a second plan-advisory leaf,
+  `plan-cases` (`.claude/agents/plan-cases.md`, instance-owned so it survives
+  `copier update`), runs on briefs whose `Kind` contains `enhancement` and reports the
+  cells the brief leaves to Do. Advisory, like `plan-reviewer`.
 
 ## 7. Bundle and act-log paths
 - **Bundle root + ID format:** `results/issue_<id>/`

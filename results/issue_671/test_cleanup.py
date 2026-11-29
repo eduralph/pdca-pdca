@@ -624,7 +624,6 @@ class GuardsAndScope(CleanupBase):
         self.assertIn("completed", close)
 
 
-
 class DuplicateClose(CleanupBase):
     """#671: a duplicate close/no-fix bundle closes as a duplicate of a named issue, and
     only once its recorded `Close when` condition holds; otherwise it is report-only."""
@@ -791,6 +790,37 @@ class DuplicateClose(CleanupBase):
         self.assertEqual(self._mutations(), [])
         self.assertIn("is not one of", out)
 
+    # a target or condition that names the bundle's own issue -----------------------
+    def test_target_naming_the_issue_itself_is_report_only(self) -> None:
+        # A copy-paste slip: closing it would post "a duplicate of #40" on #40 itself.
+        # `042` is issue 42 too, so the check compares numbers, not strings.
+        self._dup("40", fields="- **Duplicate of:** #40\n- **Close when:** now\n")
+        self._dup("42", fields="- **Duplicate of:** 042\n- **Close when:** now\n")
+        rc, out, _err = self._run(apply=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._mutations(), [])
+        for iid in ("40", "42"):
+            line = next(ln for ln in out.splitlines() if ln.startswith(f"issue_{iid}"))
+            self.assertIn("names this issue itself", line)
+            self.assertIn("Duplicate of:** #N", line)
+
+    def test_condition_naming_the_issue_itself_needs_a_human(self) -> None:
+        # `#40 closed` on issue 40 waits on an issue that is open whenever this row runs;
+        # `PR #42 merged` on issue 42 names a PR that cannot exist (issues and PRs share
+        # one number sequence), so asking gh would only read as "unknown, retry later".
+        # Neither can ever be met, so both go to a human.
+        self._dup("40", fields="- **Duplicate of:** #41\n- **Close when:** #40 closed\n")
+        self._dup("42", fields="- **Duplicate of:** #41\n- **Close when:** PR #42 merged\n")
+        rc, out, _err = self._run(apply=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self._mutations(), [])
+        self.assertEqual([c for c in self.gh_calls if c[1:3] == ["pr", "view"]], [])
+        for iid in ("40", "42"):
+            line = next(ln for ln in out.splitlines() if ln.startswith(f"issue_{iid}"))
+            self.assertIn("names this issue itself", line)
+            self.assertIn("can never be met", line)
+            self.assertIn("human decision", line)
+
     # other close classes are unchanged ------------------------------------------
     def test_wontfix_marker_without_a_target_still_closes_not_planned(self) -> None:
         self._dup(marker="wontfix", fields="")
@@ -798,6 +828,30 @@ class DuplicateClose(CleanupBase):
         self.assertEqual(rc, 0)
         close = self._closes()[0]
         self.assertIn("not planned", close)
+
+    def test_template_placeholders_left_unfilled_still_close_not_planned(self) -> None:
+        # The common shape the two new template fields create: a non-duplicate close brief
+        # written from brief.md.tpl that leaves `Duplicate of` / `Close when` as their `<…>`
+        # placeholders. They must read as absent, so each bundle still closes as not
+        # planned. Read from the real template, so a reworded placeholder is covered too.
+        tpl = (TEMPLATES / "brief.md.tpl").read_text(encoding="utf-8")
+        for line in ("- **Duplicate of:** <", "- **Close when:** <"):
+            self.assertTrue(line in tpl, f"brief.md.tpl has no `{line}…` placeholder line")
+        authored = "".join("- **Slug:** s\n" if ln.startswith("- **Slug:**") else ln
+                           for ln in tpl.splitlines(keepends=True))
+        # `likely-close` too: a filled `Duplicate of` makes it a duplicate, a placeholder must not.
+        markers = {"40": "wontfix", "42": "by-design", "44": "likely-close"}
+        for iid, marker in markers.items():
+            d = self._dup(iid, marker=marker, fields="")
+            (d / "brief.md").write_text(authored, encoding="utf-8")
+            self.assertEqual(state.state(d), state.COMPLETE)
+        rc, _out, _err = self._run(apply=True)
+        self.assertEqual(rc, 0)
+        closes = self._mutations()
+        self.assertEqual(sorted(c[3] for c in closes), sorted(markers), closes)
+        for close in closes:
+            self.assertEqual(close[1:3], ["issue", "close"])
+            self.assertEqual(close[close.index("--reason") + 1], "not planned")
 
 
 if __name__ == "__main__":

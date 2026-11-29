@@ -1,0 +1,17 @@
+# Advisory code review — issue_894 (stack-refresh-strict-line-level-work-guard)
+
+Lens: bugs the patch introduces, plus reuse/simplification. Grounded on `$PDCA_TARGET` (patch applied). One real bug, reproduced; the rest are minor notes.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — `template/src/pdca_harness/integrate.py:2353-2359` (the "shared" check in `_lines_lost`) together with the warning's second step at `integrate.py:2415` (and `docs/07-crosscutting.md:1017`): the step "if the change on {base_ref} was a mistake, put the lines back there, then re-run" does **not** end the refusal for the main case it targets (leg (i): W merged into main with a merge commit, reverted, plus an edit beside). When the user restores W's line on main (for example `git revert` of the revert), main's `git blame` gives the restored line to the new commit, not to W's commit `c`. `c` is still in `based`, so `has[c]` is 0 against `held[c]` = 1 and the line counts as lost. Any later merge that changes that file (the edit beside already does) is then refused on every re-run, even though the merged tree holds W's line. I reproduced this in a scratch repo by calling `integrate._lines_lost` directly. Line: base, fold-merge of W (`b`→`bW`). Main: `--no-ff` merge of W, `git revert -m 1`, revert of that revert, then edit `f`→`fM`. After the refresh merge `s.txt` holds `bW`, but `_lines_lost` returns `([('s.txt', [], True, 1)], [])`. The same history without the revert/re-apply pair returns `([], [])`. So the warning gives a way out that does not work, and only "delete the line" is left. Possible fix: count a shared commit's lines on the base by text, or only treat it as lost when the merged tree's own copy is gone too. At minimum, check that the restored text is present in the base. Then add a test: follow the step, re-run, expect the refresh kept. No current test covers the second step (`test_iv_*` only re-runs with nothing changed).
+
+- `template/src/pdca_harness/integrate.py:1987-2000` (`_cut_point`) and `integrate.py:2010` (`_own_commits`) (`--` added to `rev-list`): the brief says the path-check helpers that `_take_in_base`/`_keep_merge` use stay byte-identical. These two are shared with that path. Adding a trailing `--` only removes the revision-vs-file ambiguity and does not change output for normal trees, so this is fine. I mention it only because leg (viii) depends on those callers being unchanged. No action needed.
+
+- `template/src/pdca_harness/integrate.py:2324` and `:2333`: `_own_by_bundle(wt, _owner_tips(cfg, wt, owners), ...)` appears twice, guarded by `own is None`. A small helper, or computing `own` lazily once, would read more clearly. The behaviour is correct as written. Cosmetic.
+
+- `template/src/pdca_harness/integrate.py` `_own_by_bundle` (refactor of `_owned`): with one tip per owner, as `_owned` still passes, `us != ts` compares lists the same way the old `t != tip` compared strings, so `_owned`, `_last_changed` and `_undone_paths` behave as before. With two tips per owner, the `_in_line` check runs once per (u, t) pair, and only when the walks overlap. That cost is acceptable. No issue.
+
+Nothing else found on either lens. The byte-preserving reader (`_raw`), the parsing in `_raw_changed`/`_changes`, the porcelain regex `_BLAMED`, the gitlink handling in `_written` and the `fold` call site (`base`/`batch` are in scope at `integrate.py:887-889`) all look correct.
+
+<!-- pdca:leaf-complete -->

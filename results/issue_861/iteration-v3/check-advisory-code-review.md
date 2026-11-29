@@ -1,0 +1,17 @@
+# Advisory code review — issue 861 (squash-recovery-names-every-line)
+
+No correctness bugs found in this diff. Nothing here needs a human decision. The notes below are small cleanups plus two things I checked and found safe. Gates: C4 shows the new cases red without the fix (19 failures) and green with it; T3 suite OK.
+
+## Correctness checks (no defect found)
+
+- `template/src/pdca_harness/flow.py:2018` / `:2029` — The carry now judges every target (`carry_view`: a fetch plus a read of the line's tip) before it folds any target. Before, it judged and folded one target at a time. I checked whether a later target's judged data could go stale when an earlier target is folded into the same checkout. It can't: what gets kept is commit ids (`tip`, `heads`), and folding one target pushes only that target's line. No variable from the first loop (for example `repo`) leaks into the second, because `base_ref` and `partners` are set again for each target.
+- `template/src/pdca_harness/integrate.py:1473-1477` — `_gone_branch` updates the shared `Reissue` (`leave_out`, `drop_on`, and `tell` through `next_line`/`delete_step`) before it raises. So later lines treat a line as already named only if the caller prints the exception text. All three callers print it today. The carry puts `str(exc)` into `skipped`, which becomes the printed reason (`integrate.py:685`, `flow.py:2069-2088`). The in-run fold stop prints it. `_bundle_bases` passes it to `_base_hold_why` (`flow.py:1375`), which returns the full `str(exc)` because the "branch … is gone" text matches none of the `_BASE_HOLD_STEPS` prefixes. So this is correct now, but it is a trap: a future caller that catches the error and prints only `exc.cause` (or prints nothing) would make later lines skip a line they should name. One sentence in the `Reissue` docstring ("record only what you print") would guard against that. Advisory only.
+- `template/src/pdca_harness/flow.py:896-962` — `_runnable` always prints what it records. `ask_to_name`/`delete_step` run only when `names` is true (`unmerged and carryable and not in_merge_mode`), and that is exactly when the `elif unmerged:` branch (`:971-978`) prints `also`. The `tell` calls in the `squashed` block match the lines that block puts into `step`. Order is also right: `delete_step` runs before `drop_on` for this bundle's target, so a bundle's own drop is named by its own `step`, not twice.
+
+## Reuse / simplification (cleanups, not blocking)
+
+- `template/src/pdca_harness/flow.py:1043` — The new `_capital` helper repeats code the same patch adds inline at `template/src/pdca_harness/integrate.py:1723` (`f". {rule[:1].upper()}{rule[1:]}"`). Put the helper in `integrate` and call it from both places, or have `delete_step` use one shared helper, so the two sentence-building sites can't drift apart.
+- `template/src/pdca_harness/integrate.py:1531-1557` — `reissue_batch` and `_to_name` each have their own copy of the "add each `named` id not already present, once" loop. `reissue_batch` could be written as the batch without `without`, plus `_to_name(batch, without, named)`, so the dedupe rule lives in one place.
+- `template/src/pdca_harness/flow.py:1252` / `:1255` — `_on_a_line_next` turns ids into names in two different ways within ten lines: `integrate._bundle_name(n)` at `:1247-1248` and `cfg.bundle(x).name` at `:1252`/`:1255`. Both give `issue_<id>` for the ids `brief` returns, so this works, but using one (`integrate._bundle_name`) would make it read as a single rule. A minor nit.
+
+<!-- pdca:leaf-complete -->

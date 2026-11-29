@@ -1,0 +1,25 @@
+Review stage-one merge-mode remark rounds: reopen an accepted bundle on its PR head, rebuild and present a checked reply plan, while holding publication, merge and dependents.
+
+Source citations are relative to `$PDCA_TARGET` (`target/`). Evidence files are relative to this review directory.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The opt-in stage-one boundary and failure behavior are explicit and testable; invalid round counts safely disable reopening rather than enabling it accidentally (`brief.md:5`; `template/src/pdca_harness/config.py:776`). |
+| C2 Reproduction (red pre-fix) | PASS | Independently stashing the production patch leaves the feature unavailable: 59 tests produce 50 failures and 6 errors, matching the frozen red evidence (`review-red.log:1114`; `template/tests/test_merge_remark_round_open.py:488`). |
+| C3 Change | PASS | Reopening is restricted to the stopping bundle and preserves the accepted contribution; publishing a live round is refused before branch mutation (`template/src/pdca_harness/flow.py:3570`; `template/src/pdca_harness/remark_round.py:450`; `template/src/pdca_harness/publish.py:163`). |
+| C4 Verification (red→green) | PASS | Stash → red → restore → green reproduced independently: all 59 feature tests pass after restoration, including moved/deleted-head and unresolved-target cases (`review-restored-green.log:3`; `template/tests/test_merge_remark_round_open.py:702`; `template/tests/test_merge_remark_round_open.py:1618`). |
+| C5 Causal adequacy | PASS | A changed/unreadable PR head now stops automatic rebuilding, including beside another implementation finding; an unresolved round target cannot silently gate in place; production-path tests cover both causes (`template/src/pdca_harness/gates.py:580`; `template/src/pdca_harness/autoiterate.py:229`; `template/src/pdca_harness/worktree.py:681`). |
+| T1 Structure | PASS | Round state survives iteration while attempt responses are archived, and the reopen can restore partial writes/moves; control remains deterministic (`template/src/pdca_harness/state.py:197`; `template/src/pdca_harness/remark_round.py:435`; `template/src/pdca_harness/remark_round.py:477`). |
+| T2 Shape | PASS | Independent docs lint, 70-page render/link audit, six checker tests, 629 relative links and ADR-index checks pass; patch whitespace is clean (`docs/07-crosscutting.md:1117`; `review-host-docs.log:3`; `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | Independent driver run passes 3,040 tests (two skips); frozen evidence also shows all 52 root tests passing, including render/update compatibility, whose Copier-dependent cases cannot run in this interpreter (`gate-logs/T3-suite.log:83`; `gate-logs/T3-suite.log:2061`; `review-root-validator.log:65`). |
+| T4 Contribution | N/A | Contribution artifacts are absent by design; the frozen row explicitly defers their substantive audit to the mandatory publish check, while round-reply regressions pass (`gate-logs/T4-contribution.log:10`; `template/tests/test_merge_remark_round_open.py:1191`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm affected-path prior art in merged history and closed/rejected work — all 22 affected paths were investigated, but this target contains only a synthetic base commit and no remote/history evidence, so duplication or prior rejection cannot be settled (`review-prior-art.log:1`; `review-prior-art.log:24`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the stage-one manual delta handoff and persistent dependent hold meet operator needs — offline tests establish control flow, but cannot decide the usability of manual completion or the deferred round-verifier/recovery policy (`docs/07-crosscutting.md:1154`; `docs/07-crosscutting.md:1169`; `brief.md:62`). |
+
+Independent evidence: `review-red.log`, `review-restored-green.log`, `review-driver-suite.log`, `review-docs.log`, `review-host-docs.log` and `review-prior-art.log`. The feature tests use real local Git with `gh` and model leaves stubbed, as specified. The production-package import scan passes. No load-time capability-probe workaround was found.
+
+The instance-scoped gate wrappers are not supplied here; their frozen logs were read alongside independent equivalent checks. The local root validator explicitly reports missing importable Copier, so its 47-test run with three skips is not claimed as render/update verification; that coverage rests on the frozen 52-test gate output. No stale-target caveat was needed: the restored tree accepts the entire patch in reverse-check mode, and `git diff --check` passes. No production source was edited.
+
+For the fitness decision, the offline scenario can be inspected with `cd target/template && PYTHONPATH=src python3 -m unittest discover -s tests -p test_merge_remark_round_open.py -v`: it checks the reply plan, nonzero round stop, blocked publish and dependent hold. Live-host/manual completion remains a sign-off judgment, not a verified outcome here.
+
+<!-- pdca:leaf-complete -->

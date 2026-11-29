@@ -1,0 +1,26 @@
+# Adversarial review — issue_926 (no-PR hold), iteration 5
+
+Bottom line: I could not break this round's three requested fixes. The red→green evidence is real: each new test fails when only its own fix is taken out. I found two gaps next to the fixes. Both behave the same before and after this patch, and both are scope calls, so I tag them `[human]`.
+
+## Findings
+
+- NEEDS-HUMAN [human] — **A `Stacks on` dependent of a finished bundle held "no-pr" is still built and published on that bundle's rejected branch.** Item 1 keeps a held finished id out of the carry (`template/src/pdca_harness/flow.py:2476`, fed from `:4153`). But `_runnable` holds an out-of-batch prerequisite only through a plain `Depends on` edge (`flow.py:1329`, `not out_of_batch or dep in plain_deps`). This is documented at `flow.py:1176` ("a `Stacks on` edge to it is not held"). **Probe P2:** A is published, then iterated, and its texts fail, so its record still names the old PR with the old digest. B has `Stacks on: A` (own-repo). Running `pdca flow A B` exits 3 with holds `{'A': 'no-pr'}`, and B ends COMPLETE. B's record is `stacked-pr` with base `fix/A-fix`, and B's branch holds `a.txt` (A's rejected attempt) plus `b.txt`. When A is published again (a force-push of `fix/A-fix`), B's PR will show the rejected `a.txt` again. This is the same harm the round-4 sign-off asked to stop ("B must not end COMPLETE with A's old code"), reached through `Stacks on` instead of `Depends on`. The sign-off limited item 1 to plain `Depends on`, and the base (pre-patch) code behaves the same (it exited 0 there; now it exits 3). So whether to extend the hold to `Stacks on` dependents is a scope decision. The code change would be small: at `flow.py:1329`, also hold any edge to an id the no-PR check held.
+- NEEDS-HUMAN [human] — **Item 2 makes two readers of the same legacy record disagree.** `on_pr_target` now reads a missing `repo` as the target's repo (`template/src/pdca_harness/publish.py:878`). `merged.counts_into` (`template/src/pdca_harness/merged.py:159`) still requires `rec["repo"] == repo`, and `merged_into` uses it. **Probe P3:** L is COMPLETE with a record that has no `repo` and no digest, and its PR is merged. X has `Depends on (merged): L`. Running `pdca flow L X` exits 1. The no-PR check trusts L ("flow: note — … it is trusted"). Then `merged:` prints "L's PR … merged, but into ? @ main; treating as not merged into org/repo @ main". X is held: "wait until their PR merges into main". That wait never ends, because the PR has already merged into main. This bug exists on the base too, and the brief's leg (f) says `merged.py` is not edited. But the brief defined the on-target test as "the same shape test as `merged.counts_into`", and after item 2 the two differ for this record. Also, the precedent the ruling cites (`publish.py:960`, `_batch_branch_producer`) reads a missing `repo` that way to fail *closed*, while here the same read fails *open*. A no-`repo` record never has a digest, so a cross-repo retarget of one is trusted with only the "cannot be confirmed" note. That case is rare.
+
+## Refutation attempts that did not land
+
+- **Red→green evidence.** The C4 red leg (`gate-logs/C4-verify.log`) fails on assertions, not imports: B ends `COMPLETE` instead of `PLANNED`, the exit is 0 instead of 3, and there are 0 notes instead of 1. I also took each fix out alone, in a scratch copy:
+  - Without item 1 (`no_pr=frozenset()` at `flow.py:4153`), both new carry tests fail (`'COMPLETE' != 'PLANNED'`).
+  - Without item 2 (removing `publish.py:878`), `test_a_record_with_no_repo_field_is_this_repos` fails (`3 != 0`).
+
+  So the new tests check these fixes specifically, not just the round-4 code. The tests run the real `cli._flow`, the real `publish.publish` and real git. Only the build, sign-off and `gh` are stubbed. The 32 tests pass on the patched tree.
+- **Once-per-run cache vs. R1.** I looked for a bundle that is first checked with `pushed=None` and later read from the cache, which would skip R1. A split child this run drives is in `known`, and it is refused before the terminal check (`flow.py:3322-3332`). A named terminal id is never driven. I found no path where a bundle the run accepted gets a cached answer from `pushed=None`.
+- **Item 1 in merge mode.** The carry does not run in merge mode. A held finished prerequisite is still kept out by #839's marker digest and #865's `merged_into` digest, so its old PR is neither merged nor counted for B.
+- **`Onto branch` rebuild (probe P1).** I followed the hold's step (`pdca publish O`). The PR branch keeps the earlier commit and adds the rebuild's, and the run goes clean. This is not a defect: publish requires the patch to apply to the branch's current tip (`publish.py`'s `git apply --check`), so the rebuild is a change on top of that branch, which is what Check tested.
+- **Item 3 (docs).** `docs/07-crosscutting.md:892` now says "a bundle whose record names no PR". That matches `merge.py:784` (`if not pr_url: return 1`), which also covers a missing record.
+
+## Not checked
+
+- The round-4 sign-off said "change nothing else". `iteration-v4/patch.diff` is not among my inputs, so I could not confirm that nothing outside the three items changed.
+
+<!-- pdca:leaf-complete -->

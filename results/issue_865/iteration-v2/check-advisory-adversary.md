@@ -1,0 +1,27 @@
+# Adversarial review: issue 865 (merged-into-checks-patch-digest)
+
+**Verdict:** I could not break the release rule itself. The red→green evidence holds, and the tests run production code. Two open points remain. Both are fitness-to-purpose calls for the human, not build defects.
+
+## Evidence
+
+- C4 red→green holds (`gate-logs/C4-verify.log`). With the production hunks reverted, 8 stack-mode tests and 21 merge-mode tests fail on their assertions, not on import errors. Every new leg is among them: (a), (b), (b2), (d), (f), (g), (g2), (h) and the same-lines (g2) case. With the fix, 42 + 142 pass. The full offline suite is green in T3 (3026 tests).
+- The tests run production code, not copies. `_run` drives the real `flow._runnable` and `merged.merged_into`; only `_drive_wave` and `_publish_bundle` are stubbed (`template/tests/test_merge_resume_stranded_prereq.py:290-296`). Legs (f), (g) and (g2) call the real `publish.publish` (`_real_publish`, `:274-288`). C5's "pass" checked nothing ("patch adds no new test file — nothing to assert", `gate-logs/C5-prod-path.log`), so I checked by hand and found no copy.
+
+## Attacks that did not break it
+
+- **Squash path.** `_older_attempt` needs `counts_into` to be true (`template/src/pdca_harness/flow.py:1483`). `_uncounted_squash` returns "" for any record that counts (`flow.py:1529-1531`). So a digest mismatch can never take the "drop the edge" path.
+- **False mismatch caused by the harness.** Nothing rewrites `patch.diff` after Do; only the Do leaf writes it (`leaves.py:2676` is the stub). merge.py's record rewrites (the mark at `merge.py:825-829`, the retarget at `:862-864`) edit the loaded dict, so `patch_digest` survives them.
+- **Digest vs the bytes actually pushed.** The digest comes from the same file `git apply` uses (`publish.py:390` vs `:301`), and it is written only after the push. An unreadable patch fails at `git apply` first, so publish never writes a `null` digest. A `null` or wrong-type digest fails closed anyway (`merged.py:295-299`).
+- **The rebuild step in the hold line.** `pdca signoff P --iterate-do` works on a COMPLETE bundle: `cli.py:1521` handles it, and `signoff.record` overwrites the Outcome field (`signoff.py:340`).
+
+## Findings
+
+- NEEDS-HUMAN [human] — **A merged older attempt plus a re-publish that applies cleanly lands a tree nobody checked.** The hold line (`template/src/pdca_harness/flow.py:1501-1504`, shared by both modes) and the docs (`docs/07-crosscutting.md:985-991`) give a plain re-publish as the step. They ask for a rebuild only when publish refuses the patch. Concrete case: the older attempt adds a guard at `foo.py:10`, the fix the reviewer rejected. The accepted rebuild was made on a base without that guard, and fixes the bug at `foo.py:80` instead. The hunks don't overlap, so `git apply` succeeds and the new PR merges. `merged_into` then counts it, and D is built on the old fix plus the new one. P's Check (C4 and the review) only ever ran against a base without the older attempt. The (g2) test pins exactly this outcome: `template/tests/test_merge_resume_stranded_prereq.py:1753-1774` ends with both `P.txt` and `P2.txt` on main. The brief chose this on purpose in (g2), so it is a scope call. The question: for a MERGED older attempt, should the step always be to rebuild on the base (`--iterate-do`)? Then the accepted patch is re-checked on the base it will actually land on.
+- NEEDS-HUMAN [human] — **Rule (e) still lets #865's exact case through for every record on disk today, and refusing those records costs less than the brief assumes.** `merged.py:141` refuses only when a digest is present. `flow.py:1441-1460` prints a note but still releases D. Concrete case: P is published before the upgrade, so its record has no digest. After the upgrade, `pdca signoff P --iterate-do` runs, the rebuild is accepted with `--no-publish`, and the old PR is merged by hand. D is then built on the older attempt, exactly as before #865. Yet the bundle already shows that it was rebuilt: the iterate moves the previous attempt into `iteration-v<N>/` and leaves `publish.json` in place (`driver.py:133`, `:457`). So a narrower rule is available at sign-off: trust a no-digest record only when no `iteration-v*` archive is newer than it, and hold it otherwise, with the re-publish/rebuild step. Legacy bundles that were never rebuilt keep releasing; only rebuilt ones are held. Caveat: merge.py's retarget write (`merge.py:864`) also bumps `publish.json`'s mtime, so a check based on file times can still miss some rebuilt bundles.
+
+## Notes that need no rebuild
+
+- The pre-wave walk's `takes()` still checks only the marker hash (`flow.py:2273`), while the release now checks both keys (`merged.for_this_patch`, `merged.py:281-292`). A record whose marker hash matches but whose `patch_digest` does not would be merged by the walk and then not counted. I found no production path that writes such a record (`merge.py:825-827` marks only a PR that this run's own publish pushed). This is a consistency gap, not a failing case.
+- In stack mode, naming P in the run (`pdca flow P D`) still folds P's recorded branch, which is the older head: `_carry_finished` (`flow.py:2347`) reads no digest. The brief scopes this out, and the docs now say so (`docs/07-crosscutting.md:982`). The old hold line taught operators to name P, so this is the obvious next route to the same harm. Make sure the follow-up issue the brief mentions actually gets filed.
+
+<!-- pdca:leaf-complete -->
