@@ -1,19 +1,19 @@
 diff --git a/docs/07-crosscutting.md b/docs/07-crosscutting.md
-index 35bb1c3..bce9f10 100644
+index 3c05278..b9f9b35 100644
 --- a/docs/07-crosscutting.md
 +++ b/docs/07-crosscutting.md
-@@ -949,7 +949,8 @@ pdca cleanup --apply    # execute the matched actions below
+@@ -1138,7 +1138,8 @@ pdca cleanup --apply    # execute the matched actions below
  | not `COMPLETE` | PR MERGED | **report only, always** — never auto-writes an accept past the C6 guard |
  | `COMPLETE` split parent (`close-disposition` = `split`) | issue OPEN | checked **first**, ahead of the PR rows: **report only** while any child issue is open or its state can't be read (or the lineage record's `children` list is missing, empty, or has an entry that is not an issue number — close it by hand); once every child issue is closed, comments (naming every child) + closes as `completed` if at least one child was completed, else `not planned` |
  | `COMPLETE` with a merged PR | issue OPEN | comments + closes the issue |
 -| `COMPLETE` (close/no-fix) or `DISCONTINUED` | issue OPEN | comments + closes the issue |
-+| `COMPLETE` (close/no-fix) duplicate (brief has `Duplicate of: #N`, or `close-disposition` = `duplicate`) | issue OPEN | comments (naming `#N`) + closes as `duplicate`, only once the brief's `Close when` holds: `now`, `PR #M merged`, or `#M closed` (closed as completed). **Report only** while it does not yet hold, and when the target or the condition is missing, unrecognized, unreadable, or can no longer be met (PR closed unmerged, issue closed not as completed) |
++| `COMPLETE` (close/no-fix) duplicate (brief has `Duplicate of: #N`, or `close-disposition` = `duplicate`) | issue OPEN | comments (naming `#N`) + closes as `duplicate`, only once the brief's `Close when` holds: `now`, `PR #M merged`, or `#M closed` (closed as completed). **Report only** while it does not yet hold, and when the target or the condition is missing, unrecognized, unreadable, or can no longer be met (PR closed unmerged, issue closed not as completed), or names the issue itself |
 +| `COMPLETE` (close/no-fix, not a duplicate) or `DISCONTINUED` | issue OPEN | comments + closes the issue as `not planned` |
  | `COMPLETE` with an unmerged PR | issue OPEN | **report only** — stays open until the PR actually merges |
  
  This is where the `RESOLVED` state from [step 00](00-introduction.md) actually
 diff --git a/template/src/pdca_harness/cleanup.py b/template/src/pdca_harness/cleanup.py
-index 44b6edf..f3625af 100644
+index 44b6edf..59f7e5d 100644
 --- a/template/src/pdca_harness/cleanup.py
 +++ b/template/src/pdca_harness/cleanup.py
 @@ -28,8 +28,15 @@ Reconciliation matrix (local state × remote state):
@@ -27,8 +27,8 @@ index 44b6edf..f3625af 100644
 +  → closed as ``duplicate`` with a comment naming ``#N`` only once the brief's
 +  ``Close when`` condition holds (``now``, ``PR #M merged``, ``#M closed`` as completed).
 +  Report only while the condition is not yet met; also report only when the target or the
-+  condition is missing, is not one of those forms, cannot be read, or can no longer be met
-+  (PR closed unmerged, issue closed not as completed).
++  condition is missing, is not one of those forms, names the issue itself, cannot be read,
++  or can no longer be met (PR closed unmerged, issue closed not as completed).
 +* issue OPEN, bundle COMPLETE close/no-fix (empty patch, not a duplicate) or
 +  DISCONTINUED → comment + ``gh issue close --reason "not planned"``.
  * issue OPEN, bundle COMPLETE with an unmerged PR → report only (the issue stays
@@ -63,9 +63,9 @@ index 44b6edf..f3625af 100644
      if proc.returncode != 0:
          return ""
      try:
-@@ -307,6 +319,107 @@ def _split_parent_row(d: Path, st: str, number: str, repo: str) -> _Row:
-                                             fallback_body=body,
+@@ -308,6 +320,123 @@ def _split_parent_row(d: Path, st: str, number: str, repo: str) -> _Row:
                                              prefer_bundle_comment=False)])
+ 
  
 +# The `Close when` forms a duplicate bundle may record (#671). Anything else is report-only.
 +_COND_NOW = re.compile(r"^now$", re.IGNORECASE)
@@ -74,43 +74,48 @@ index 44b6edf..f3625af 100644
 +_DUP_TARGET = re.compile(r"^#?(\d+)$")
 +
 +
-+def _close_condition(cond: str, repo: str) -> tuple[str, str]:
-+    """``(verdict, text)`` for a ``Close when`` value (#671): verdict is ``met``,
-+    ``wait`` (not yet met), ``never`` (can no longer be met) or ``unknown`` (unreadable
-+    state, or a value that is none of the three forms). Only ``met`` may close."""
++def _close_condition(cond: str, number: str, repo: str) -> tuple[str, str]:
++    """``(verdict, text)`` for a ``Close when`` value on issue ``number`` (#671): verdict
++    is ``met``, ``wait`` (not yet met), ``never`` (can no longer be met) or ``unknown``
++    (unreadable state, or a value that is none of the three forms). Only ``met`` may close.
++
++    A condition on ``number`` itself is ``never``, without asking gh: this row runs only
++    while that issue is open, and no PR can carry its number (GitHub numbers issues and
++    PRs in one sequence)."""
 +    if _COND_NOW.match(cond):
 +        return "met", "`Close when: now`"
-+    m = _COND_PR.match(cond)
-+    if m:
-+        pr = m.group(1)
-+        st = _pr_state(pr, repo)
++    pr_m, issue_m = _COND_PR.match(cond), _COND_ISSUE.match(cond)
++    m = pr_m or issue_m
++    if not m:
++        return "unknown", (f"`Close when: {cond}` is not one of `now`, `PR #M merged`, "
++                           "`#M closed`")
++    num = int(m.group(1))                    # `#053` is #53
++    if num == int(number):
++        return "never", f"`Close when: {cond}` names this issue itself, so it can never be met"
++    if pr_m:
++        st = _pr_state(str(num), repo)
 +        if st == "MERGED":
-+            return "met", f"PR #{pr} merged"
++            return "met", f"PR #{num} merged"
 +        if st == "OPEN":
-+            return "wait", f"waiting on PR #{pr} to merge (still open)"
++            return "wait", f"waiting on PR #{num} to merge (still open)"
 +        if st == "CLOSED":
-+            return "never", (f"PR #{pr} was closed without merging, so `Close when: {cond}` "
++            return "never", (f"PR #{num} was closed without merging, so `Close when: {cond}` "
 +                             "can no longer be met")
-+        return "unknown", (f"the state of PR #{pr} could not be read (gh failed or gave no "
++        return "unknown", (f"the state of PR #{num} could not be read (gh failed or gave no "
 +                           "usable state; a later run retries)")
-+    m = _COND_ISSUE.match(cond)
-+    if m:
-+        num = m.group(1)
-+        remote = _issue_state(num, repo)
-+        st = str((remote or {}).get("state", "") or "")
-+        if st == "OPEN":
-+            return "wait", f"waiting on #{num} to close (still open)"
-+        if st == "CLOSED":
-+            # The real gh prints `COMPLETED` / `NOT_PLANNED`; compare without case.
-+            reason = str(remote.get("stateReason", "") or "").upper()
-+            if reason == "COMPLETED":
-+                return "met", f"#{num} closed as completed"
-+            return "never", (f"#{num} was closed as {reason.replace('_', ' ').lower() or 'closed'}"
-+                             f", not completed, so `Close when: {cond}` can no longer be met")
-+        return "unknown", (f"the state of #{num} could not be read (gh failed or gave no "
-+                           "usable state; a later run retries)")
-+    return "unknown", (f"`Close when: {cond}` is not one of `now`, `PR #M merged`, "
-+                       "`#M closed`")
++    remote = _issue_state(str(num), repo)
++    st = str((remote or {}).get("state", "") or "")
++    if st == "OPEN":
++        return "wait", f"waiting on #{num} to close (still open)"
++    if st == "CLOSED":
++        # The real gh prints `COMPLETED` / `NOT_PLANNED`; compare without case.
++        reason = str(remote.get("stateReason", "") or "").upper()
++        if reason == "COMPLETED":
++            return "met", f"#{num} closed as completed"
++        return "never", (f"#{num} was closed as {reason.replace('_', ' ').lower() or 'closed'}"
++                         f", not completed, so `Close when: {cond}` can no longer be met")
++    return "unknown", (f"the state of #{num} could not be read (gh failed or gave no "
++                       "usable state; a later run retries)")
 +
 +
 +def _duplicate_row(d: Path, st: str, number: str, repo: str) -> _Row | None:
@@ -122,7 +127,8 @@ index 44b6edf..f3625af 100644
 +    ``likely-close``) or whose marker reads ``duplicate``. It closes as ``duplicate``,
 +    naming the target, only once the brief's ``Close when`` condition holds. Unknown
 +    never acts: a missing or non-numeric target, a missing or unrecognized condition, a
-+    state gh cannot read, or a condition that can no longer be met is report-only."""
++    target or condition that names the issue itself, a state gh cannot read, or a
++    condition that can no longer be met is report-only."""
 +    bp = d / "brief.md"
 +    raw_target = brief.field(bp, "duplicate of") if bp.is_file() else ""
 +    marker_path = d / state.CLOSE_MARKER
@@ -138,14 +144,20 @@ index 44b6edf..f3625af 100644
 +                    f"duplicate — {what} — no action; record it in brief.md as "
 +                    "`- **Duplicate of:** #N` plus a `- **Close when:**` condition "
 +                    "(`now`, `PR #M merged` or `#M closed`), then re-run")
-+    target = m.group(1)
++    target = int(m.group(1))                 # `#041` is #41
++    if target == int(number):
++        # A copy-paste slip; closing would post "a duplicate of #40" on #40 itself.
++        return _Row(d.name, st, "OPEN",
++                    f"duplicate — `Duplicate of: {raw_target}` names this issue itself — "
++                    "no action; record the issue it duplicates as `- **Duplicate of:** #N`, "
++                    "then re-run")
 +    cond = brief.field(bp, "close when").strip()
 +    if not cond:
 +        return _Row(d.name, st, "OPEN",
 +                    f"duplicate of #{target} — no close condition recorded — no action; "
 +                    "add `- **Close when:** now` (or `PR #M merged` / `#M closed`) to "
 +                    "brief.md to close it")
-+    verdict, text = _close_condition(cond, repo)
++    verdict, text = _close_condition(cond, number, repo)
 +    if verdict == "wait":
 +        return _Row(d.name, st, "OPEN",
 +                    f"duplicate of #{target} — close condition not yet met: {text} — "
@@ -162,16 +174,20 @@ index 44b6edf..f3625af 100644
 +        dup_text += f" Close condition met: {text}."
 +    hand = _bundle_comment(d)
 +    body = f"{hand}\n\n{dup_text}" if hand else dup_text
++    # `--reason duplicate` with no `--duplicate-of`: gh posts the comment, then closes with
++    # stateReason DUPLICATE and no duplicateIssueId (optional in GitHub's GraphQL schema),
++    # so the comment is what names the target.
 +    return _Row(d.name, st, "OPEN",
 +                f"close as duplicate of #{target} ({text})",
 +                apply=[lambda: _close_issue(d, number, repo, reason="duplicate",
 +                                            fallback_body=body,
 +                                            prefer_bundle_comment=False)])
 +
- 
++
  def _plan_bundle(cfg: Config, d: Path, *, issue_side: bool, repo: str,
                   by: str, today: str) -> _Row | None:
-@@ -423,6 +536,11 @@ def _plan_bundle(cfg: Config, d: Path, *, issue_side: bool, repo: str,
+     """The reconciliation row for one bundle, or None when local and remote agree."""
+@@ -423,6 +552,11 @@ def _plan_bundle(cfg: Config, d: Path, *, issue_side: bool, repo: str,
                              "retry (a merged PR closes as completed, never "
                              "'not planned')")
              if _empty_patch(d):
@@ -184,10 +200,10 @@ index 44b6edf..f3625af 100644
                              "close as not planned (accepted close/no-fix disposition)",
                              apply=[lambda: _close_issue(
 diff --git a/template/templates/brief.md.tpl b/template/templates/brief.md.tpl
-index 04c2b16..732a1a6 100644
+index bc70ea6..10d453f 100644
 --- a/template/templates/brief.md.tpl
 +++ b/template/templates/brief.md.tpl
-@@ -94,6 +94,12 @@
+@@ -95,6 +95,12 @@
    repo's defect), `external` (not a defect in scope). `NO-NOTES` is a low-triage-signal
    flag, not an outcome. The close set is configurable per instance in `pdca.toml`
    `[driver].close_dispositions` — keep this list in step with it.>
@@ -201,14 +217,13 @@ index 04c2b16..732a1a6 100644
  ## STOP discipline
  
 diff --git a/template/tests/test_cleanup.py b/template/tests/test_cleanup.py
-index f5a4913..ef3e246 100644
+index f5a4913..a6d5972 100644
 --- a/template/tests/test_cleanup.py
 +++ b/template/tests/test_cleanup.py
-@@ -624,5 +624,181 @@ class GuardsAndScope(CleanupBase):
+@@ -624,5 +624,235 @@ class GuardsAndScope(CleanupBase):
          self.assertIn("completed", close)
  
  
-+
 +class DuplicateClose(CleanupBase):
 +    """#671: a duplicate close/no-fix bundle closes as a duplicate of a named issue, and
 +    only once its recorded `Close when` condition holds; otherwise it is report-only."""
@@ -375,6 +390,37 @@ index f5a4913..ef3e246 100644
 +        self.assertEqual(self._mutations(), [])
 +        self.assertIn("is not one of", out)
 +
++    # a target or condition that names the bundle's own issue -----------------------
++    def test_target_naming_the_issue_itself_is_report_only(self) -> None:
++        # A copy-paste slip: closing it would post "a duplicate of #40" on #40 itself.
++        # `042` is issue 42 too, so the check compares numbers, not strings.
++        self._dup("40", fields="- **Duplicate of:** #40\n- **Close when:** now\n")
++        self._dup("42", fields="- **Duplicate of:** 042\n- **Close when:** now\n")
++        rc, out, _err = self._run(apply=True)
++        self.assertEqual(rc, 0)
++        self.assertEqual(self._mutations(), [])
++        for iid in ("40", "42"):
++            line = next(ln for ln in out.splitlines() if ln.startswith(f"issue_{iid}"))
++            self.assertIn("names this issue itself", line)
++            self.assertIn("Duplicate of:** #N", line)
++
++    def test_condition_naming_the_issue_itself_needs_a_human(self) -> None:
++        # `#40 closed` on issue 40 waits on an issue that is open whenever this row runs;
++        # `PR #42 merged` on issue 42 names a PR that cannot exist (issues and PRs share
++        # one number sequence), so asking gh would only read as "unknown, retry later".
++        # Neither can ever be met, so both go to a human.
++        self._dup("40", fields="- **Duplicate of:** #41\n- **Close when:** #40 closed\n")
++        self._dup("42", fields="- **Duplicate of:** #41\n- **Close when:** PR #42 merged\n")
++        rc, out, _err = self._run(apply=True)
++        self.assertEqual(rc, 0)
++        self.assertEqual(self._mutations(), [])
++        self.assertEqual([c for c in self.gh_calls if c[1:3] == ["pr", "view"]], [])
++        for iid in ("40", "42"):
++            line = next(ln for ln in out.splitlines() if ln.startswith(f"issue_{iid}"))
++            self.assertIn("names this issue itself", line)
++            self.assertIn("can never be met", line)
++            self.assertIn("human decision", line)
++
 +    # other close classes are unchanged ------------------------------------------
 +    def test_wontfix_marker_without_a_target_still_closes_not_planned(self) -> None:
 +        self._dup(marker="wontfix", fields="")
@@ -382,6 +428,30 @@ index f5a4913..ef3e246 100644
 +        self.assertEqual(rc, 0)
 +        close = self._closes()[0]
 +        self.assertIn("not planned", close)
++
++    def test_template_placeholders_left_unfilled_still_close_not_planned(self) -> None:
++        # The common shape the two new template fields create: a non-duplicate close brief
++        # written from brief.md.tpl that leaves `Duplicate of` / `Close when` as their `<…>`
++        # placeholders. They must read as absent, so each bundle still closes as not
++        # planned. Read from the real template, so a reworded placeholder is covered too.
++        tpl = (TEMPLATES / "brief.md.tpl").read_text(encoding="utf-8")
++        for line in ("- **Duplicate of:** <", "- **Close when:** <"):
++            self.assertTrue(line in tpl, f"brief.md.tpl has no `{line}…` placeholder line")
++        authored = "".join("- **Slug:** s\n" if ln.startswith("- **Slug:**") else ln
++                           for ln in tpl.splitlines(keepends=True))
++        # `likely-close` too: a filled `Duplicate of` makes it a duplicate, a placeholder must not.
++        markers = {"40": "wontfix", "42": "by-design", "44": "likely-close"}
++        for iid, marker in markers.items():
++            d = self._dup(iid, marker=marker, fields="")
++            (d / "brief.md").write_text(authored, encoding="utf-8")
++            self.assertEqual(state.state(d), state.COMPLETE)
++        rc, _out, _err = self._run(apply=True)
++        self.assertEqual(rc, 0)
++        closes = self._mutations()
++        self.assertEqual(sorted(c[3] for c in closes), sorted(markers), closes)
++        for close in closes:
++            self.assertEqual(close[1:3], ["issue", "close"])
++            self.assertEqual(close[close.index("--reason") + 1], "not planned")
 +
 +
  if __name__ == "__main__":

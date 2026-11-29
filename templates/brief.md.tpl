@@ -50,6 +50,17 @@
   (a capability check, `hasattr`, `try/except import`): naming a mechanism seats the fix
   shape for Do. Leave mechanism to Do; Do prefers removing the cause over guarding it
   (principles.md §3.1, §3.3).> / out of scope: <what is explicitly excluded>
+- **Cases:** <REQUIRED when the slice adds or changes hold / carry / refuse / merge /
+  recover behaviour; otherwise `none: one path`. For every input the success criterion
+  touches, the states it can be in — a PR (open / closed / merged / merged elsewhere / none
+  on record), a bundle record (brief or target absent, `Onto branch`, iterated and not
+  re-published), a branch or line (on origin / deleted / older than the merge), a host read
+  (fails / paginates), the batch shape (one or two targets, in- or out-of-batch, a chain) —
+  and for each cell that matters: the criterion leg that covers it, `out of scope`, or
+  `refused` / `held` with its message. End with ONE fail-closed rule for everything not
+  listed. Act 2026-10-30: the briefs that spent 4–6 build rounds (626, 838, 839) lost each
+  round to an unlisted cell; a brief with no default rule makes Do invent a policy per
+  scenario and the reviewer finds the next cell every round (upstream #656).>
 - **Repro instruction:** <fixture + exact steps on the target branch>
 - **External dependencies:** <the build tools (e.g. `protoc`), runtime services (Docker, a
   live etcd/TiKV), and required topology/environment shape (a ≥3-replica cluster) the slice
@@ -86,6 +97,12 @@
   where the peer uses the registered domain — is avoided. Cite it precisely; anything not
   cited stays out of Do's input.
 - **Prior-art check (triage cycles):** <searched by affected file path — merged history / open PRs / closed-unmerged PRs (the `docs/INTEGRATION.md` §5 commands; cite their output, not an issue-number search) — result>
+- **Supersedes:** <a recorded decision this brief reverses or narrows — a tracker body or
+  comment, a doc / ADR line, a code comment — quoted, plus where the new ruling is recorded
+  (tracker comment, bundle §9 date). The old record is updated or annotated BEFORE publish,
+  so a reader of the linked issue never finds a patch contradicting it. `none` otherwise.
+  Act 2026-10-30: third case in ten cycles (625, 500, 842), each caught only by the plan
+  reviewer; upstream #641.>
 - **Disposition hint:** <one triage flag — drives the driver's Do path. FIX (full
   Do+Check band): `likely-fix`, `POSSIBLY-FIXED → verify first` (needs verification, so
   NOT close). CLOSE / no-fix (FAST-PATHED — builder + reviewer leaves skipped, routed

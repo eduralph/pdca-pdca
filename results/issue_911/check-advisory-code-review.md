@@ -1,0 +1,14 @@
+# Advisory code review — issue_911
+
+No correctness bugs found in this diff, and nothing to reuse or simplify. No NEEDS-HUMAN items.
+
+What I checked (all lines on `$PDCA_TARGET`, patched tree):
+
+- `template/src/pdca_harness/flow.py:1304` — the new `here` matches the old judged-branch test exactly. Before, it was `on_line is None or d.name in on_line`. Inside `line and line[1] and here`, `line is not None` is already implied by `line`, so the judged path (`stale`) acts the same as before. Only the `else` arm changes.
+- `template/src/pdca_harness/flow.py:1313-1316` — `unchecked` is set only when D is on a line now (a seam in `on_line`, or `on_line` None with a line recorded for D's target) and that line was not judged. A D that a seam keeps off the line (`on_line` set, D not in it) still gets `unjudged` alone, so the a2 control (`flow.py:1278`-style off-line case) keeps the drop-only step. A str plan in `_base_plans` (`flow.py:1728`) means "the seam that keeps it on the run's line", so `on_line` membership is the right "on a line" test.
+- `template/src/pdca_harness/flow.py:1371` — the new path is added with OR onto `(unjudged and unmet) or carryable`, not swapped in. So no D that got the not-checked step before loses it (a3). The branch it names is unchanged (`integration_branch(cfg, base, asked | set(carryable))`), as the brief's scope asks.
+- Dry run: the `on_line is None` + no-tip case (`lines={tgt: (branch, None)}`, built at `flow.py:3955-3956`) now gives the delete step where it used to give drop-only. In a real dry run this cannot fire, because `_uncounted_squash` returns "" under the stub publisher (`flow.py:1555`), so `squashed` stays empty. The docstring note at `flow.py:1211` ("no recorded tip: a dry-run … judged as before") still holds. The test at `template/tests/test_stack_squash_merge.py:1794-1810` that was changed on purpose covers the non-dry-run form of that state. The brief's invariant lists "no recorded tip" as not checked, so this is intended.
+- Tests (`template/tests/test_stack_squash_merge.py:1547-1607`): both new legs run the failing fold through `_drive_and_act`, follow only the steps that were printed (the delete happens only when the line says to delete), and then assert COMPLETE plus P's merge commit being an ancestor. Pre-fix, the missing delete step leaves the older line in place, so the ancestor assertion goes red. C4 confirms red pre-fix / green post-fix. Small style point, not a defect: the tests set `self.err = said` (`:1578`, `:1606`) so that `_assert_told_line_not_checked` can re-read the first run's line after the re-run has overwritten `err`. It works, but a `said`-taking variant of the helper would be clearer. Not worth a round trip.
+- Docs (`docs/07-crosscutting.md:1012-1018`) match the code's new condition: any seam, held for something else or not, plus the unbuilt-prerequisite case.
+
+<!-- pdca:leaf-complete -->

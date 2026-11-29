@@ -1,0 +1,453 @@
+"""An accepted bundle whose accepted patch is on no PR holds the run (#926).
+
+Before #926 a run reported success while an accepted bundle's patch was on no PR: its branch
+was pushed but ``gh pr create`` failed, or it was accepted and never pushed (its texts failed
+T4), or it was rebuilt after its PR was opened and the rebuild was never published. The
+stack fold's ``"unpushed"`` hold (#593) only ran at a non-final wave boundary and never read
+the PR; a re-run of the same ``pdca flow <ids>`` printed ``already complete … rm -rf <dir>``,
+pointing at deleting the accepted work. Now such a bundle is held ``"no-pr"`` at the end of
+the run that accepted it, and again by every ``pdca flow`` that names it (or re-runs the
+split parent that adopted it), and the hold line says to ``pdca publish`` it.
+
+These cases drive the WHOLE CLI route, ``cli._flow``, on the ``StackFoldGit`` fixture of
+tests/test_integrate_stack_bases.py (a bare ``origin`` and a primary checkout), loaded by
+path as tests/test_flow_same_wave_conflict.py does. Only the build and sign-off are stubbed
+(``flow._drive_wave`` writes a ``patch.diff`` and the two publish texts, then accepts), and
+``gh`` is answered by a stub in front of ``subprocess.run``. Publish itself is NOT stubbed:
+the publisher is in ``command`` mode, so ``flow._publish_bundle`` runs the real
+``publish.publish`` — the real ``git push`` to the bare ``origin``, then the stubbed
+``gh pr create``, which fails for the ids in ``fail_create``. The exit code is the one
+``cli._flow`` returns; the hold kind is read from the ``holds`` map ``cli._flow`` hands to
+``flow.flow_ids`` / ``flow.flow_batch`` (and then to ``cli._results_rc``).
+
+Only modules are imported (never a symbol the fix adds), so with the production change
+reverted these cases still load and run — and fail on their assertions.
+    cd template && PYTHONPATH=src python3 -m unittest tests.test_flow_no_pr_hold
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import importlib.util
+import io
+import json
+import subprocess
+import unittest
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from pdca_harness import cli, driver, flow, leaves, publish, split, state
+
+_SPEC = importlib.util.spec_from_file_location(
+    "stack_bases_fixture", Path(__file__).with_name("test_integrate_stack_bases.py"))
+sb = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(sb)
+
+TODAY = "2026-11-11"
+#: The words of the hold line that tell it apart from every other line naming the bundle
+#: (publish's own "re-run `pdca publish <id>`" after a failed `gh pr create` included).
+_NO_PR = "is on no PR against its target"
+#: The #593 hold line, printed at a non-final wave's fold for an accepted bundle that pushed
+#: no branch this run.
+_UNPUSHED = "pushed no branch this run"
+#: The `Onto branch` PR the `gh pr list` stub reports for `feature/x`.
+ONTO_PR = "https://example.test/org/repo/pull/7"
+
+
+class NoPrHold(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self.fx = sb.StackFoldGit()          # the fixture's real-git setUp/tearDown and helpers
+        self.fx.setUp()
+        self.addCleanup(self.fx.tearDown)
+        self.cfg = self.fx.cfg
+        self.cfg.publisher = dataclasses.replace(self.cfg.publisher, mode="command")
+        self.files: dict[str, dict[str, str]] = {}   # id → the files its build adds
+        self.fail_create: set[str] = set()           # ids whose `gh pr create` fails
+        self.fail_texts: set[str] = set()            # ids whose publish texts fail (draft/T4)
+        self.gh_calls: list[list[str]] = []
+        self.opened: list[str] = []                  # the PR urls `gh pr create` returned
+        self._real_run = subprocess.run
+        # What `gh pr list` matches an `Onto branch` PR's head owner against (publish reads
+        # it off origin's URL), read once here with the real `git`.
+        self.owner = publish._fork_owner(self.fx.primary, "origin")
+
+    # -- fixture ---------------------------------------------------------------------------
+
+    def _plan(self, iid: str, files: dict[str, str], *, target: str = "org/repo @ main",
+              extra: str = "") -> Path:
+        """A briefed bundle (PLANNED) whose build adds ``files`` (none: a close/no-fix, an
+        empty patch); ``target`` "" writes no `Repo + branch target` at all."""
+        d = self.cfg.bundle(iid)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "brief.md").write_text(
+            "- **Slug:** fix\n"
+            + (f"- **Repo + branch target:** {target}\n" if target else "") + extra,
+            encoding="utf-8")
+        self.files[iid] = files
+        return d
+
+    def _patch(self, iid: str) -> str:
+        return "".join(sb._new_file_patch(name, text)
+                       for name, text in self.files[iid].items())
+
+    def _build(self, d: Path) -> None:
+        """What Do and sign-off leave for an accepted bundle: its patch, its two publish
+        texts (drafted and T4-gated by the stubbed pre-pass), the accept."""
+        iid = d.name.removeprefix("issue_")
+        (d / "patch.diff").write_text(self._patch(iid), encoding="utf-8")
+        (d / publish.COMMIT_MSG).write_text(f"Fix {iid}\n\nFixes #1\n", encoding="utf-8")
+        (d / publish.PR_BODY).write_text(f"Fixes {iid}.\n\nFixes #1\n", encoding="utf-8")
+        sb._accept(d)
+
+    def _iterate(self, iid: str, files: dict[str, str]) -> None:
+        """``signoff --iterate-do`` on an accepted bundle, as the driver applies it: the
+        attempt is archived (``driver._archive_iteration``), the bundle is PLANNED again, and
+        its ``publish.json`` stays. The rebuild will add ``files``."""
+        d = self.cfg.bundle(iid)
+        driver._archive_iteration(d, driver._next_iteration_no(d), include_brief=False)
+        self.assertEqual(state.state(d), state.PLANNED)
+        self.assertTrue((d / "publish.json").exists())
+        self.files[iid] = files
+
+    def _record(self, iid: str) -> dict:
+        return json.loads((self.cfg.bundle(iid) / "publish.json").read_text(encoding="utf-8"))
+
+    def _digest(self, iid: str) -> str:
+        return hashlib.sha256((self.cfg.bundle(iid) / "patch.diff").read_bytes()).hexdigest()
+
+    def _state(self, iid: str) -> str:
+        return state.state(self.cfg.bundle(iid))
+
+    # -- stubs -----------------------------------------------------------------------------
+
+    def _gh(self, args, *a, **kw):
+        """``gh pr create`` opens a PR (stdout: its url) unless its head is the branch of an
+        id in ``fail_create``; ``gh pr list`` reports the `Onto branch` PR on ``feature/x``;
+        any other ``gh`` call reads OPEN. Everything that is not ``gh`` runs for real."""
+        if not (isinstance(args, list) and args[:1] == ["gh"]):
+            return self._real_run(args, *a, **kw)
+        self.gh_calls.append(list(args))
+        if args[1:3] == ["pr", "create"]:
+            head = args[args.index("--head") + 1].partition(":")[2]
+            if any(head.startswith(f"fix/{iid}-") for iid in self.fail_create):
+                return subprocess.CompletedProcess(
+                    args, 1, "", "GraphQL: something went wrong (createPullRequest)")
+            url = f"https://example.test/org/repo/pull/{100 + len(self.opened)}"
+            self.opened.append(url)
+            return subprocess.CompletedProcess(args, 0, url + "\n", "")
+        if args[1:3] == ["pr", "list"]:
+            head = args[args.index("--head") + 1]
+            prs = ([{"url": ONTO_PR, "number": 7, "headRefName": head,
+                     "headRepositoryOwner": {"login": self.owner}}]
+                   if head == "feature/x" else [])
+            return subprocess.CompletedProcess(args, 0, json.dumps(prs), "")
+        return subprocess.CompletedProcess(
+            args, 0, json.dumps({"state": "OPEN", "headRefOid": ""}), "")
+
+    def _drive_wave(self, cfg, wave: list[Path], **_kw) -> int:
+        for d in wave:
+            self._build(d)
+        return 1
+
+    def _texts(self, cfg, d: Path, **_kw) -> bool:
+        """The flow's draft + T4 pre-pass: fails for the ids in ``fail_texts``."""
+        return d.name.removeprefix("issue_") not in self.fail_texts
+
+    def _stubs(self, stack: ExitStack) -> None:
+        stack.enter_context(mock.patch.object(subprocess, "run", self._gh))
+        stack.enter_context(mock.patch.object(publish, "_warn_if_squash_only",
+                                              lambda *a, **k: None))
+
+    def _flow(self, ids: list[str], *, csv: str | None = None,
+              no_publish: bool = False) -> int:
+        """One ``pdca flow <ids…>`` (or, with no ids, ``pdca flow --from-csv <csv>``), Act
+        off, through ``cli._flow``; returns its exit code. ``self.holds`` is the ``holds``
+        map ``cli._flow`` collected, ``self.err`` the run's stderr."""
+        args = SimpleNamespace(issue_ids=list(ids), from_csv=csv, from_briefs=None,
+                               no_publish=no_publish, no_act=True, by="T", lanes=None)
+        seen: list[dict[str, str]] = []
+        real_ids, real_batch = flow.flow_ids, flow.flow_batch
+
+        def ids_spy(*a, **k):
+            seen.append(k["holds"])
+            return real_ids(*a, **k)
+
+        def batch_spy(*a, **k):
+            seen.append(k["holds"])
+            return real_batch(*a, **k)
+
+        self.gh_calls.clear()
+        err, out = io.StringIO(), io.StringIO()
+        with ExitStack() as stack:
+            self._stubs(stack)
+            stack.enter_context(mock.patch.object(leaves, "do_plan_batch",
+                                                  lambda *a, **k: None))
+            stack.enter_context(mock.patch.object(flow, "_drive_wave", self._drive_wave))
+            stack.enter_context(mock.patch.object(publish, "draft_texts", self._texts))
+            stack.enter_context(mock.patch.object(flow, "flow_ids", ids_spy))
+            stack.enter_context(mock.patch.object(flow, "flow_batch", batch_spy))
+            stack.enter_context(redirect_stdout(out))
+            stack.enter_context(redirect_stderr(err))
+            rc = cli._flow(self.cfg, args)
+        self.err, self.out = err.getvalue(), out.getvalue()
+        self.holds = dict(seen[-1]) if seen else {}
+        self.assertNotIn("Traceback", self.err)
+        return rc
+
+    def _publish(self, iid: str) -> int:
+        """A real ``pdca publish <iid>`` of an accepted bundle, ``gh`` stubbed."""
+        with ExitStack() as stack:
+            self._stubs(stack)
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            return publish.publish(self.cfg, iid, by="T", today=TODAY)
+
+    def _hold_lines(self, iid: str) -> list[str]:
+        return [x for x in self.err.splitlines() if f"issue_{iid} " in x and _NO_PR in x]
+
+    def _assert_held(self, rc: int, iid: str) -> None:
+        """The run exited 3, held ``iid`` (and nothing else) as ``"no-pr"``, said so on ONE
+        line that gives the way out, and never told the operator to delete the bundle."""
+        self.assertEqual(rc, 3, self.err)
+        self.assertEqual(self.holds, {iid: "no-pr"}, self.err)
+        lines = self._hold_lines(iid)
+        self.assertEqual(len(lines), 1, self.err)
+        self.assertIn(f"`pdca publish {iid}`", lines[0])
+        self.assertNotIn("rm -rf", self.err)
+
+    def _assert_clean(self, rc: int) -> None:
+        self.assertEqual(rc, 0, self.err)
+        self.assertEqual(self.holds, {}, self.err)
+        self.assertNotIn(_NO_PR, self.err)
+
+    # -- (a) pushed, but `gh pr create` failed: held, and held again on every re-run ---------
+
+    def test_a_pushed_bundle_whose_pr_was_not_opened_holds_the_run_and_each_rerun(self):
+        self._plan("A", {"a.txt": "a"})
+        self.fail_create.add("A")
+        rc = self._flow(["A"])
+        self.assertEqual(self._state("A"), state.COMPLETE, self.err)
+        rec = self._record("A")
+        self.assertTrue(self.fx._has(rec["branch"]), rec)       # really pushed to origin
+        self.assertEqual(rec["pr_url"], "", rec)                # but no PR was opened
+        self._assert_held(rc, "A")
+
+        # The same command again: the terminal filter re-checks the record, holds it, and
+        # gives the hold line in place of `already complete … rm -rf <dir>`. It reads
+        # files only — no `gh` call.
+        rc = self._flow(["A"])
+        self._assert_held(rc, "A")
+        self.assertIn("issue_A — already terminal (COMPLETE), skipped", self.err)
+        self.assertEqual(self.gh_calls, [])
+
+        # …and beside a new id, which is driven and published as usual.
+        self._plan("B", {"b.txt": "b"})
+        rc = self._flow(["A", "B"])
+        self.assertEqual(self._state("B"), state.COMPLETE, self.err)
+        self.assertTrue(self._record("B")["pr_url"], self.err)
+        self._assert_held(rc, "A")
+
+    # -- (b) a rebuild never published: the old PR holds the rejected patch --------------
+
+    def _rebuilt_never_published(self, iid: str) -> None:
+        """``iid`` published (its PR opened), then iterated, rebuilt and accepted, with its
+        texts failing T4, so the rebuild is never published: its record still names the
+        old PR, for the old patch."""
+        rc = self._flow([iid])
+        self._assert_clean(rc)
+        old = self._record(iid)
+        self.assertTrue(old["pr_url"], old)
+        self._iterate(iid, {f"{iid.lower()}2.txt": "rebuilt"})
+        self.fail_texts.add(iid)
+        self._flow([iid])
+        self.assertEqual(self._state(iid), state.COMPLETE, self.err)
+        self.assertEqual(self._record(iid), old)              # nothing published this run
+        self.assertNotEqual(self._digest(iid), old.get("patch_digest"))
+
+    def test_an_iterated_bundle_whose_rebuild_was_never_published_is_held_on_rerun(self):
+        self._plan("I", {"i.txt": "first"})
+        self._rebuilt_never_published("I")
+        # The re-run: nothing of this run was pushed or accepted, so only the patch digest
+        # on the record can tell that its PR holds the earlier attempt.
+        rc = self._flow(["I"])
+        self._assert_held(rc, "I")
+
+    def test_an_iterated_onto_branch_bundle_whose_rebuild_was_never_published_is_held(self):
+        self.fx._push_from_human({"feature.txt": "feature"}, to="feature/x")
+        self._plan("O", {"o.txt": "first"}, extra="- **Onto branch:** origin/feature/x\n")
+        self._rebuilt_never_published("O")
+        self.assertEqual(self._record("O")["mode"], "stacked")
+        self.assertEqual(self._record("O")["pr_url"], ONTO_PR)
+        rc = self._flow(["O"])
+        self._assert_held(rc, "O")
+
+    # -- (c) R1: a run that pushed nothing is held over an old record; a re-run trusts it --
+
+    def test_a_run_that_did_not_push_is_held_over_an_old_record_and_a_rerun_trusts_it(self):
+        d = self._plan("L", {"l.txt": "l"})
+        # An earlier attempt's record, written before publish recorded a patch digest.
+        (d / "publish.json").write_text(json.dumps({
+            "mode": "new-pr", "branch": "fix/L-fix", "pr_url": "https://example.test/pr/9",
+            "base": "main", "repo": "org/repo", "by": "T", "date": "2026-01-02",
+            "id_pending": False}), encoding="utf-8")
+        self.fail_texts.add("L")
+        rc = self._flow(["L"])
+        self.assertEqual(self._state("L"), state.COMPLETE, self.err)
+        self._assert_held(rc, "L")
+
+        rc = self._flow(["L"])
+        self._assert_clean(rc)
+        notes = [x for x in self.err.splitlines() if "issue_L" in x and "patch digest" in x]
+        self.assertEqual(len(notes), 1, self.err)
+
+    # -- (d) the right patch, but a PR for another target -----------------------------------
+
+    def test_a_record_for_another_target_is_held_on_rerun(self):
+        d = self._plan("R", {"r.txt": "r"})
+        self._assert_clean(self._flow(["R"]))
+        self.assertEqual(self._record("R")["patch_digest"], self._digest("R"))
+        brief = (d / "brief.md").read_text(encoding="utf-8")
+        (d / "brief.md").write_text(brief.replace("org/repo @ main", "org/repo @ release"),
+                                    encoding="utf-8")
+        rc = self._flow(["R"])
+        self._assert_held(rc, "R")
+
+    # -- (e) re-running a split parent checks the COMPLETE children it reaches ----------
+
+    def test_rerunning_a_split_parent_holds_an_adopted_child_with_no_pr(self):
+        parent = self.cfg.bundle("SP")
+        sb._brief(parent)
+        proposal = "<!-- pdca:split-proposal v1 -->\n\n"
+        for n, cid in enumerate(("K1", "K2"), 1):
+            proposal += (f"<!-- pdca:child child-{n} -->\n- **Slug:** fix\n"
+                         f"- **Repo + branch target:** org/repo @ main\n"
+                         f"<!-- pdca:end child-{n} -->\n\n")
+            self.files[cid] = {f"{cid.lower()}.txt": cid}
+        (parent / split.PROPOSAL).write_text(proposal, encoding="utf-8")
+        split.accept(parent, ["K1", "K2"], self.cfg)
+        sb._accept(parent)
+        self.fail_create.add("K1")
+        self._flow(["SP"])                       # adopts K1 and K2 and drives them
+        for cid in ("K1", "K2"):
+            self.assertEqual(self._state(cid), state.COMPLETE, (cid, self.err))
+        self.assertEqual(self._record("K1")["pr_url"], "")
+
+        rc = self._flow(["SP"])
+        self.assertIn("issue_K1 — child of issue_SP NOT adopted: already terminal", self.err)
+        self._assert_held(rc, "K1")
+
+    # -- (f) an `Onto branch` publish records the patch it pushed ----------------------------
+
+    def test_an_onto_branch_publish_records_its_patch_digest(self):
+        self.fx._push_from_human({"feature.txt": "feature"}, to="feature/x")
+        d = self._plan("F", {"f.txt": "f"}, extra="- **Onto branch:** origin/feature/x\n")
+        self._build(d)
+        self.assertEqual(self._publish("F"), 0)
+        rec = self._record("F")
+        self.assertEqual(rec["mode"], "stacked")
+        self.assertEqual(rec["base"], "origin/feature/x")
+        self.assertEqual(rec.get("patch_digest"), self._digest("F"), rec)
+
+    # -- (g) GUARD: a bundle the fold held "unpushed" keeps that one hold -------------------
+
+    def test_a_bundle_the_fold_held_unpushed_keeps_that_one_hold(self):
+        self._plan("G", {"g.txt": "g"})
+        self._plan("C", {"c.txt": "c"})
+        self._plan("D", {"d.txt": "d"}, extra="- **Depends on:** C\n")   # a second wave
+        self.fail_texts.add("G")
+        rc = self._flow(["C", "D", "G"])
+        self.assertEqual(rc, 3, self.err)
+        self.assertEqual(self.holds, {"G": "unpushed"}, self.err)
+        unpushed = [x for x in self.err.splitlines() if "issue_G" in x and _UNPUSHED in x]
+        self.assertEqual(len(unpushed), 1, self.err)
+        self.assertEqual(self._hold_lines("G"), [], self.err)
+        for iid in ("C", "D", "G"):
+            self.assertEqual(self._state(iid), state.COMPLETE, (iid, self.err))
+
+    # -- (h) merge mode: the failed create in the final (only) wave --------------------------
+
+    def test_merge_mode_holds_a_bundle_of_its_final_wave_whose_pr_was_not_opened(self):
+        self.cfg.wave_mode = "merge"
+        self._plan("M", {"m.txt": "m"})
+        self.fail_create.add("M")
+        rc = self._flow(["M"])
+        self.assertEqual(self._record("M")["pr_url"], "")
+        self._assert_held(rc, "M")
+
+    # -- (h2) GUARD: in a non-final merge wave the merge stops the run, exit 1 as before ---
+
+    def test_merge_mode_stops_on_a_non_final_wave_bundle_with_no_pr(self):
+        self.cfg.wave_mode = "merge"
+        self._plan("N", {"n.txt": "n"})
+        self._plan("Q", {"q.txt": "q"}, extra="- **Depends on:** N\n")
+        self.fail_create.add("N")
+        rc = self._flow(["N", "Q"])
+        self.assertIn("wave 0 did not merge; STOPPING", self.err)
+        self.assertEqual(self._state("Q"), state.PLANNED, self.err)
+        self.assertEqual(rc, 1, self.err)
+
+    # -- (i) GUARDS --------------------------------------------------------------------------
+
+    def test_a_close_or_no_fix_bundle_and_a_no_target_bundle_are_clean(self):
+        self._plan("Z", {})                                     # an empty patch: no-fix
+        self._plan("T", {"t.txt": "t"}, target="")              # no usable target
+        self._assert_clean(self._flow(["T", "Z"]))
+        for iid in ("T", "Z"):
+            self.assertEqual(self._state(iid), state.COMPLETE, (iid, self.err))
+            self.assertFalse((self.cfg.bundle(iid) / "publish.json").exists())
+        self._assert_clean(self._flow(["T", "Z"]))
+
+    def test_a_hand_declared_stacks_on_pr_on_its_parents_branch_is_clean_on_rerun(self):
+        p = self._plan("P", {"p.txt": "p"})
+        s = self._plan("S", {"s.txt": "s"}, extra="- **Stacks on:** P\n")
+        self._build(p)
+        self.assertEqual(self._publish("P"), 0)
+        self._build(s)
+        self.assertEqual(self._publish("S"), 0)
+        rec = self._record("S")
+        self.assertEqual(rec["mode"], "stacked-pr")
+        self.assertEqual(rec["base"], self._record("P")["branch"])   # chained on its parent
+        self.assertEqual(rec["patch_digest"], self._digest("S"))
+        self._assert_clean(self._flow(["S"]))
+        self._assert_clean(self._flow(["P", "S"]))
+
+    def _published_with_no_pr(self, iid: str) -> None:
+        """``iid`` accepted and published by a run whose ``gh pr create`` failed: its branch
+        is on origin, its record names no PR (that run's exit code is (a)'s, not read here)."""
+        self._plan(iid, {f"{iid.lower()}.txt": iid})
+        self.fail_create.add(iid)
+        self._flow([iid])
+        self.assertEqual(self._state(iid), state.COMPLETE, self.err)
+        self.assertEqual(self._record(iid)["pr_url"], "", self.err)
+
+    def test_a_dry_run_reports_no_missing_pr(self):
+        self._published_with_no_pr("A")
+        # --no-publish: no publish, so nothing is asked of the host or reported missing.
+        self._plan("B", {"b.txt": "b"})
+        for ids in (["A"], ["B"]):
+            self._assert_clean(self._flow(ids, no_publish=True))
+            self.assertEqual(self.gh_calls, [])
+        self.assertFalse((self.cfg.bundle("B") / "publish.json").exists())
+        # A stub publisher: every publish is a dry run, which pushes and records nothing.
+        self.cfg.publisher = dataclasses.replace(self.cfg.publisher, mode="stub")
+        self._plan("C", {"c.txt": "c"})
+        for ids in (["A"], ["C"], ["A", "B", "C"]):
+            self._assert_clean(self._flow(ids))
+            self.assertEqual(self.gh_calls, [])
+        self.assertFalse((self.cfg.bundle("C") / "publish.json").exists())
+
+    def test_a_csv_sweep_rerun_does_not_see_a_complete_bundle(self):
+        # Out of scope by design: the sweep resumes in-flight bundles only, so the re-check
+        # of a COMPLETE one belongs to `pdca flow <ids>` (docs 08, 11).
+        self._published_with_no_pr("A")
+        rc = self._flow([], csv="tracker.csv")
+        self.assertIn("nothing to do", self.err)
+        self._assert_clean(rc)
+
+
+if __name__ == "__main__":
+    unittest.main()

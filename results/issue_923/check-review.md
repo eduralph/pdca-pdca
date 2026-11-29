@@ -1,0 +1,25 @@
+Issue #923 completes merge-mode remark rounds by answering addressed review threads, proving the PR landed on the bundle’s target, and then releasing dependent work.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines the authorized thread actions, the merge proof required to release dependents, and the boundary with the sibling retry work in #879. The main acceptance case makes the same-run outcome observable (`template/tests/test_merge_remark_round_resolve.py:684`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production patch stashed and its tests retained, the main batch reached the post-publish stop and failed on the missing reply to T1 (`template/tests/test_merge_remark_round_resolve.py:694`, `review-red.log`). |
+| C3 Change | NEEDS-HUMAN | Confirm merged-history coverage of the affected-path prior-art search before sign-off. The brief records the five production paths, the closed-unmerged results and the human’s overlap clearance. The disposable checkout has one synthetic base commit and no remote, so it cannot corroborate merged history. |
+| C4 Verification (red→green) | PASS | Independently ran all three remark-round suites with the same tests on both legs. The pre-fix run failed on behavior assertions and all 144 tests passed after the patch was restored (`template/tests/test_merge_remark_round_resolve.py:694`, `review-red.log`, `review-green.log`, `gate-logs/C4-verify.log`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Require proof of the PR’s target repository before releasing dependents. The two-repository probe recorded `ended` and built Q with exit 0 after the PR merged into `org/foreign @ main`, while `org/repo @ main` lacked the round commit (`template/src/pdca_harness/merge.py:1583`, `template/src/pdca_harness/merged.py:144`, `review-repo-proof.log`). |
+| T1 Structure | PASS | The pre-wave retry and wave-boundary run share the same round driver, so both use the same reply and merge-proof path while retaining separate pass allowances (`template/src/pdca_harness/flow.py:1841`). |
+| T2 Shape | PASS | Docs lint, site render and link audit, all six docs-check tests, the relative-link and ADR index checks, and the Git whitespace check passed locally (`docs/07-crosscutting.md:1212`, `gate-logs/T2-docs.log`, `gate-logs/host-ci-docs.log`). |
+| T3 Runtime | PASS | The local driver suite passed with 3,145 tests and two skips. The root suite passed 47 tests with the prior-release class skipped because the checkout has no release tags. The frozen gate ran and passed those five update cases as part of its 52 root tests (`tests/test_update_compat.py:245`, `gate-logs/T3-suite.log`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The deferred contribution gate runs the substantive audit at publish (`gate-logs/T4-contribution.log`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Add a deduplication regression with the existing reply on page two. The 66-case suite stayed green with valid next-page cursors suppressed and encountered zero such cursors. An independent two-page probe followed the cursor, resolved T1 and posted zero replies (`template/tests/test_merge_remark_round_resolve.py:390`, `template/src/pdca_harness/merge.py:1074`, `review-pagination-suite.log`, `review-pagination.log`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Accept the offline workflow for this slice and assess real-host readiness at rollout. The independent runs exercised the prescribed Git fixture with stubbed `gh`. A real merge queue, a pending review and GitHub App authentication remain unexercised under the brief’s rollout decision (`template/tests/test_merge_remark_round_resolve.py:1232`, `docs/07-crosscutting.md:1291`). |
+
+The supplied target’s synthetic base names the brief’s stacked base `3abc3af`. The restored tree passed a reverse-apply check against `patch.diff`. All eight changed Python files compiled, and an AST scan confirmed that the added suite imports the production package (`template/tests/test_merge_remark_round_resolve.py:65`, `gate-logs/C5-prod-path.log`).
+
+### Rollout trial
+
+1. In a disposable repository with a GitHub merge queue, enable `[driver].wave_mode = "merge"` and `[driver].remark_rounds = 1`, enable worktrees, and configure a listed review bot. Prepare a prerequisite with an addressed bot thread and a dependent on the same target. Run `pdca flow <prerequisite-id> <dependent-id> --no-act` and accept the round’s reply plan.
+2. Hold the PR in the queue through the driver’s wait. Verify that it stays ready with `merge_requested` recorded and that the dependent waits. Rerun while queued and check for zero reposts and zero new merge requests. After the host lands it, rerun and check for `ended` and the dependent building from the landed work.
+3. Repeat with a pending review under the posting credential. Check whether the reply is visibly submitted and whether a rerun treats a pending-only reply as complete. Repeat with a GitHub App installation token and confirm the viewer read identifies the posting account and deduplication still works.
+
+<!-- pdca:leaf-complete -->
