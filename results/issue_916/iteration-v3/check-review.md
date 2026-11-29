@@ -1,0 +1,42 @@
+Review unconditional Claude Check-leaf sandbox seeding, credential read/env denial, fail-closed startup, and accurate sandbox-refusal reporting (#916).
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief distinguishes offline policy assertions from the required live confinement check and explicitly preserves the plan-review fallback and Codex behavior (brief.md:3; template/src/pdca_harness/leaves.py:3486). |
+| C2 Reproduction (red pre-fix) | PASS | Independently stashed production changes, retained the patched tests, and ran 97 driver-slice tests: 30 assertion failures, without collection/import errors (reviewer-red-driver.log:480; template/tests/test_driver_slice.py:1208). |
+| C3 Change | PASS | The restored target diff exactly matches patch.diff; the credential policy, refusal paths, tests, and operator documentation address the specified boundary (template/src/pdca_harness/leaves.py:3152; docs/05-check.md:645). |
+| C4 Verification (red→green) | PASS | Restoring the patch made all 97 driver-slice tests pass; this confirms the offline leg, not live vendor enforcement (reviewer-green-driver.log:111; gate-logs/C4-verify.log:631). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Earlier retry attempts contaminate the final attempt's sandbox evidence: both Check sites misfile a later explicit sandbox refusal as infra-empty, obscuring the host remediation required by criterion (i) (template/src/pdca_harness/leaves.py:4438; reviewer-retry-probe.log:1). |
+| T1 Structure | PASS | Shared policy construction and startup refusal cover both Check sites while retaining the specified plan-review exception; no additional reporting state is introduced (template/src/pdca_harness/leaves.py:3138; template/src/pdca_harness/leaves.py:3514). |
+| T2 Shape | PASS | Independently passed git diff --check, docs lint, and rendering of all 70 pages with the internal-link audit; frozen host-CI evidence agrees (gate-logs/host-ci-docs.log:15; docs/05-check.md:642). |
+| T3 Runtime | PASS | Independently passed all 2,968 driver tests with two skips; frozen evidence also records 52 root/render/update tests passing (reviewer-suite.log:1982; gate-logs/T3-suite.log:83). |
+| T4 Contribution | N/A | Contribution artifacts are drafted after Check; the gate explicitly deferred their substantive audit to the mandatory publish rerun (gate-logs/T4-contribution.log:10). |
+| T5 Judgment | NEEDS-HUMAN | Settle prior art by every affected file path before sign-off — this disposable target has only one synthetic base commit and no remotes, and the supplied evidence contains no merged-history/closed-or-rejected-PR audit (docs/05-check.md:774). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm live credential isolation and usable reviewer commands on a Linux host supporting nested namespaces — both available bwrap binaries fail preflight here, so JSON assertions and replayed CLI events do not discharge the brief's live external dependency (brief.md:3; docs/05-check.md:743). |
+
+Source citations are relative to `$PDCA_TARGET`; evidence files are relative to this report's directory. The target is readable and its restored diff is byte-for-byte identical to the supplied patch. No target-state mismatch was found.
+
+Implementation finding: sandbox evidence must belong to the final attempt.
+
+`_BashSandboxProbe` is allocated once outside the retry loop at `template/src/pdca_harness/leaves.py:3604` and `template/src/pdca_harness/leaves.py:4020`. `_invoke_leaf_resilient` reuses the same callback on each invocation (`template/src/pdca_harness/leaves.py:766`). The new `bash.ran or bash.errors` early return consequently includes Bash results from dead attempts.
+
+I exercised both production Check entry points using the pinned successful Bash events, followed by a transient connection failure; the next two invocations emitted only the vendor's explicit `Error: sandbox required but unavailable: ...` refusal and exited nonzero. Both sites produced `infra-empty`, whereas the final attempts require `sandbox-empty`. This is incorrect failure reporting, not evidence that credentials escaped. Reset or replace the probe at each invocation and add a retry regression at both Check sites; retain the same-attempt protection against refusal text quoted by a test. Reproducer: `TMPDIR="$PWD/reviewer-tmp" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/target/template/src:$PWD/target/template/tests" python3 reviewer-retry-probe.py`; captured output is in `reviewer-retry-probe.log`.
+
+Independent verification and evidence limits:
+
+- The red driver-slice run executed 97 tests and failed 30 assertions. The plan-advisory module executed 32 tests and stayed green on the red leg; it is not itself a reproduction. The direct plan-policy assertion in the driver-slice module does fail before the fix. The restored driver-slice run passed all 97 tests.
+- The complete independent driver suite passed: 2,968 tests in 169.717 seconds, two skips (`reviewer-suite.log`). The root/render/update suite was adjudicated from its frozen full log, which records 52 passing tests; it was not independently rerun.
+- The C5 scanner's frozen output says only “patch adds no new test file”; it does not establish coverage for appended tests (gate-logs/C5-prod-path.log:10). I read those tests: they exercise the production seed/spawn paths and inspect the policy, with the CLI replaced at the invocation boundary (template/tests/test_driver_slice.py:1161; template/tests/test_driver_slice.py:1487). Their single-invocation replay cases miss the retry defect above.
+- Instance-scoped gate wrappers are not available here as runnable instance gates. Their frozen logs identify their original command/cwd and include the red/green assertions, root suite, driver suite, and docs results. I independently reran the available tests and docs tools rather than treating the missing wrappers as defects.
+- The C5 capability-probe smell test found no guard papering over an eager/load-time cause: the platform checks select supported operating-system interfaces, and the seed failure paths refuse the Check spawn.
+
+Live check owed to the human:
+
+1. On the intended Linux workflow host, put the working bwrap first on PATH and run `bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unshare-net unshare -Ur true`. Require exit 0. Here `/usr/bin/bwrap` and `/usr/local/lib/crpdca/bwrap` both exited 1 with “No permissions to create a new namespace”. I did not launch an unconfined substitute.
+2. Use an actual harness-seeded Check directory and the patched production seeder, not a hand-written policy. Before seeding, set `GH_TOKEN` to a disposable canary and `GH_CONFIG_DIR` to a disposable directory containing a canary-only `hosts.yml`. From that seeded directory launch `claude -p --setting-sources project` with instructions to perform the following checks without printing real credentials.
+3. Require sandboxed Bash to run, report `GH_TOKEN` unset, fail opening `~/.claude.json` with Permission denied, and report denied credential directories (`~/.config/gh`, `~/.ssh`, `~/.claude`, and the dummy GitHub config directory) as empty. Compare directory entry counts inside and outside; an `ls` success alone proves nothing. Require the Read tool to refuse both `~/.config/gh/hosts.yml` and `/proc/self/environ`.
+4. In the disposable patched target require `git status`, `git stash`, and `git stash pop` to work; also run the intended shell-snapshot toolchain command, such as `cargo --version` or the pyenv-provided `python3 --version`. Record host, CLI version, observed outcomes, and human attribution in the bundle's `MANUAL-VERIFICATION.md` before clearing the live-check item.
+
+Prior-art investigation performed: `git log --all` restricted to the seven affected paths returned only the synthetic pre-fix base; `git remote -v` returned nothing. None of the supplied gate logs records a real affected-path search of closed/rejected work. The human must consult full merged history and closed/rejected pull requests for `docs/05-check.md`, `template/pdca.toml.jinja`, `template/src/pdca_harness/families.py`, `template/src/pdca_harness/leaves.py`, `template/tests/fixtures/README.md`, `template/tests/test_driver_slice.py`, and `template/tests/test_plan_advisory.py`, then decide whether the proposed behavior duplicates or revives rejected work.
+
+<!-- pdca:leaf-complete -->

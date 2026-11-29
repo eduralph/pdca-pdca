@@ -1,0 +1,30 @@
+Bash was unavailable in this run (sandbox start failed: `apply-seccomp: write /proc/self/setgroups … Permission denied`); this review was done with Read, Grep and Glob only.
+
+# Plan review — do-exit-restores-pre-existing-bundle-inputs
+
+- NEEDS-HUMAN — **The base is `main`, but the plan is written against child-1, which does not exist yet.** The brief sets `Repo + branch target: eduralph/pdca-harness @ main` and declares no `Stacks on`. Every load-bearing piece belongs to child-1: "Extend child-1's Do hold (`driver.py:69-75`)", "In child-1's `finally`", child-1's quarantine directory, record, hold marker and §6 reader. The Reproduction runs "on child-1's accepted result". On the target, `driver.py:69-75` is just the plain `if s == state.PLANNED: … leaves.do_build(d, cfg)` dispatch. It has no hold and no `finally`. A Grep for quarantine/hold-marker/planted-sweep code finds nothing (the only `quarantine` hit is `flow._quarantine_summary`). Child-1's `template/tests/test_evidence_provenance.py` does not exist. `dependency-state.json` lists `919` as `"state": "PLANNED"`, not accepted. So none of the cited extension points exist on the declared base, and the C4 revert/red→green gate has nothing to stand on. A builder on `main` would have to re-implement child-1, which is a hidden second change. Either target child-1's branch with a `Stacks on: 919`, or hold this bundle until 919 is accepted and merged. Also, the claim "Child-1's §6 reader shows them; no new `assemble.py` code is expected" cannot be checked against anything on the base.
+
+- NEEDS-HUMAN — **The driver's own Do-time writes are only partly carved out, so a clean rebuild after a failed Do will report fake tampering.** The hold snapshot is taken in `driver.advance` around `leaves.do_build` (`driver.py:69-75`). Inside `do_build`, the driver unlinks `build.error.log` and `build.memory.jsonl` (`leaves.py:2397-2399`). The retry wrapper then writes a fresh `build.error.log` attempt by attempt (`leaves.py:2550-2557`, plus the capture at `leaves.py:2424-2430`). The brief re-copies only `loop-telemetry.json` and `rubric-snapshot.md` after driver writes. A stale `build.error.log` left by a failed earlier Do is a pre-existing top-level regular file. Under rule 1 it would count as "vanished/changed": the stale log gets put back over the driver's real one, the real one is quarantined, and a false §6 tampering item is raised. The brief's own case "Failed Do left `tests/test_x.py` and no `patch.diff`; rebuild …" is exactly the case that leaves `build.error.log` behind. Whether child-1's owner table already counts these as Do-owned can't be checked on this base. The brief should list every driver-written bundle file inside `do_build` (error and memory logs, anything `worktree.ensure`/`lane_lock` writes into `d`) and say how each is classified. It should also add a case: pre-existing `build.error.log`, clean build → nothing put back.
+
+- NEEDS-HUMAN — **The Test-file fix changes a shared function: a second change smuggled in.** The scope says "Fix the Test-file exemption: `brief.test_files` (`brief.py:181-192`) tokens exempt only the exact named path." `brief.test_files` is a general regex tokenizer (`re.findall(r"[\w./-]+\.\w+", raw)`, `brief.py:192`). The tamper exemption is only one of its uses. `_archive_iteration` uses it to decide which test file to archive (`driver.py:484`), `_do_residue`/`_report_failed_do` uses it (`leaves.py:2442`), the stub builder uses it (`leaves.py:2668`), and so does `scripts/size-calibrate:317`. If the fix is made inside `brief.test_files`, it changes iterate archiving and residue reporting, and none of the listed Cases cover those. The brief should say the exact-path rule lives in the hold's exemption check (the consumer), with `brief.test_files` left unchanged. Otherwise it should list the other callers as in-scope and add cases for them.
+
+- NEEDS-HUMAN — **No tracker record was available to check the problem framing.** This sandbox contains only `brief.md` and `dependency-state.json`. There is no `notes.json` and no `sources/`. So I could not check the defect statement, the "issue item 3" residual, or the prior-art claim about `results/issue_908/iteration-v2/`/`-v3/` against the #908 thread or a maintainer constraint. The code-side claims I could check do hold on `main`:
+  - `_close_class` re-reads the brief's hint on every beat (`driver.py:41`, `:246-249`), so a rewritten hint at BUILT sends Check down the N/A close path (`driver.py:88-91`).
+  - `prompt_for(attempt≥2)` rebuilds the prompt (`leaves.py:2541-2546`).
+  - `ensure_notes` only fetches when `notes.json` is absent (`leaves.py:1355`).
+
+  A human should confirm the thread supports splitting #908 this way before sign-off.
+
+- NEEDS-HUMAN — **Minor: some citations need to be re-anchored.** `sources.seed` is defined at `sources.py:46`, not `:67`; `:67` may be an inner line, but the Do builder is told to cite it. "On the offline fixture" never names the fixture. The "Reproduction" and "Falsifiability" fields name the command-mode `do_build` path with a shell builder, which is concrete enough. Everything else I spot-checked resolves on the target:
+  - `assemble.py:483` (`PLAN_ADVISORY_CLEARED`)
+  - `autoiterate.py:73`/`:82`
+  - `state.py:183`
+  - `leaves.py:1971`, `:2401`, `:2488`, `:2595`, `:3618`
+  - `driver.py:247`, `:363`, `:457`
+  - `rubric.py:181`
+
+Attempted to fault the root cause, the success criterion and the scope. The success criterion is concrete and testable: named cells, byte-level put-back, state readings, §6/stderr items. Apart from the findings above, I could not fault it.
+
+> **pdca:** Bash was unavailable to this reviewer. The vendor sandbox could not start on this host, so every Bash call it made failed before running (`apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied`) and it ran no commands; this review was delivered without Bash.
+
+<!-- pdca:leaf-complete -->

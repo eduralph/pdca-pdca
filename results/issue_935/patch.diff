@@ -1,0 +1,2253 @@
+diff --git a/docs/05-check.md b/docs/05-check.md
+index eb17d62..3d563d6 100644
+--- a/docs/05-check.md
++++ b/docs/05-check.md
+@@ -628,12 +628,224 @@ Claude Code loads project settings relative to the subprocess cwd — the same
+ walk-up that finds `.claude/agents`.
+ 
+ What travels is an **allow-list of named `sandbox.network` keys** — never a
+-copy of the `sandbox` block, and never `permissions` (whose allow-list carries
+-`Edit`/`Write`). In particular `sandbox.excludedCommands`, covered just below
+-for your **gates**, makes a command bypass the sandbox *entirely*: carrying it
+-into the reviewer's cwd would let the reviewer run your test runner
+-unconfined, so it is never seeded however you configure it. Widening the seed
+-means adding a key to that list, deliberately.
++copy of the `sandbox` block, and never your project's `permissions` (whose
++allow-list carries `Edit`/`Write`). In particular `sandbox.excludedCommands`,
++covered just below for your **gates**, makes a command bypass the sandbox
++*entirely*: carrying it into the reviewer's cwd would let the reviewer run
++your test runner unconfined, so it is never seeded however you configure it.
++Widening the seed means adding a key to that list, deliberately.
++
++Beside whatever is granted, the seeded file also carries the harness's own
++credential deny ([below](#the-seeded-policy-denies-credential-reads)). Its
++`Read(...)` rules are the only `permissions` the seed writes, and they only
++take away.
++
++#### The seeded policy denies credential reads
++
++The reviewer's red→green re-run executes the bundle's patch and tests **on
++this host**. The vendor sandbox confines what those tests may *write* and
++which hosts they may reach — not what they may *read*. On its own, a test
++could read your `gh` token, your SSH keys or the CLI's own login and send it
++to any host in `allowedDomains`. So **every** sandbox policy the harness
++seeds into a leaf's temp cwd — the Check seed above and the plan reviewer's
++— also carries a credential deny (issue #935):
++
++- **credential reads denied**: every location below, in
++  `sandbox.filesystem.denyRead` *and* as a `Read(...)` permission deny (the
++  model's own Read tool runs outside the sandbox and answers to the
++  permission rules instead), absolute, in both the given and the
++  symlink-resolved spelling. A denied file reads `Permission denied`; a
++  denied directory reads as empty. A location that does not exist yet is
++  listed too: the Read tool is refused it once it exists, and the sandbox,
++  which places its denies as each command starts, denies it to every
++  command started after that (a path written as a pattern, below, has a
++  gap here). An entry of a denied directory that is itself
++  a symlink out of it (a key linked into `~/.ssh` from a secrets store, a
++  `~/.claude/projects` moved to another disk) is denied where it points as
++  well; that is one level deep, and a link further down is not followed.
++  The exception is a link to `/` or to a directory that holds your home
++  (`~/.ssh/r` → `/`, `~/.ssh/h` → `~`): denied where it points, it would
++  take every file there from the leaf, its toolchain and the target
++  included. The harness leaves such a link out and says so on stderr; the
++  locations below that it leads to stay denied under their own names. A
++  glob character in a path (`*`, `?`, `[`, `]`, `{`, `}`, `\`) is written
++  as `?` (one character, any), so the rule still matches the path: a home
++  named `home[1]` is written `home?1?`, where `[1]` would match only
++  `home1`. Every other character is written as it is
++  (`/home/jdoe@corp.example` stays as it is), so the sandbox reads the path
++  as a plain path, not a pattern; it handles a pattern its own way,
++  skipping a link that does not resolve and denying a matched directory
++  only where it finds files in it. A name read off the disk (an entry of
++  the config dir below) is written stricter: each character other than a
++  letter, a digit, `.`, `_` and `-` as `?`, and a character above U+FFFF
++  (an emoji, say) as `??`, because Claude Code counts it as two UTF-16
++  units and its `?` matches one. The Read tool is also denied
++  `/proc` (another process's environment). The harness writes that rule
++  for the Read tool only, but Claude Code merges `Read(...)` deny rules
++  into the sandbox's own read deny, so sandboxed commands may be denied
++  `/proc` as well, and a tool that finds itself through `/proc/self/exe`
++  could then fail in the re-run. Claude Code's own config dir is the one
++  location denied differently to the two (below);
++- **credential variables unset** for every sandboxed command
++  (`sandbox.credentials.envVars`, `mode: "deny"`).
++
++Nothing is *masked* (shown to the command as a stand-in value and swapped
++back in on the way out): a masked token still leaves with the leaf's
++traffic, which is the thing this exists to stop.
++
++**Where it holds.** The deny rides in every seeded file; it does not change
++*when* a file is seeded:
++
++| Leaf | Seeded file | The deny |
++|---|---|---|
++| plan reviewer (claude) | always, sandbox on, `--setting-sources project` | enforced |
++| claude Check leaf with `unsandboxed_commands` | yes, sandbox on, `--setting-sources project` | enforced |
++| claude Check leaf with only a network grant (`allowLocalBinding`, `allowedDomains`) | yes, `enabled` left to your own settings | the `Read(...)` rules bind the Read tool; the `sandbox` blocks bind only when your own settings turn the sandbox on |
++| Check leaf with nothing granted | none | none: the leaf runs under your ambient settings |
++
++Seeding every claude Check leaf with the sandbox on and confined to the
++seed is tracked in #936. A codex leaf reads none of this file
++([the two grants](#the-codex-leaf-reaches-docker-a-different-way)). The plan
++reviewer runs no bundle code, so there the deny is defence in depth.
++
++**The locations denied.** A named minimum, not the whole rule: a credential
++location missing here is a gap in "the re-run holds none of your
++credentials", and the fix is to add it. A `$VAR` entry counts only when the
++variable is set and non-empty. Its value is denied as written and, when it
++holds a `~` or a `$VARIABLE` (a systemd `Environment=` line or a
++`docker --env-file` leaves them in), also with those expanded:
++`AWS_SHARED_CREDENTIALS_FILE='~/work/creds'` is `~/work/creds` to the AWS
++tools, which expand it. `~` is your `$HOME` **and** your home as the
++system records it (the password database, which is what OpenSSH reads):
++both are denied when they differ, and an empty or relative `$HOME` counts as
++none. When no home can be found at all, only the locations a variable names
++and the `/run` ones are denied, and the harness says so on stderr.
++
++| Tool | Locations |
++|---|---|
++| Claude Code | `~/.claude.json`; `~/.claude` and `$CLAUDE_CONFIG_DIR` in their own way (below) |
++| Codex | `~/.codex`, `$CODEX_HOME` |
++| Gemini | `~/.gemini` |
++| GitHub CLI | `~/.config/gh`, `$GH_CONFIG_DIR`, `$XDG_CONFIG_HOME/gh` |
++| GitLab CLI | `~/.config/glab-cli`, `$GLAB_CONFIG_DIR`, `$XDG_CONFIG_HOME/glab-cli` |
++| SSH | `~/.ssh` |
++| git credential store | `~/.git-credentials`, `~/.config/git/credentials`, `$XDG_CONFIG_HOME/git/credentials` |
++| netrc | `~/.netrc`, `$NETRC` |
++| AWS | `~/.aws`, `$AWS_SHARED_CREDENTIALS_FILE`, `$AWS_CONFIG_FILE`, `$AWS_WEB_IDENTITY_TOKEN_FILE`, `$AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE` |
++| Kubernetes | `~/.kube`, each path in `$KUBECONFIG` |
++| Docker | `~/.docker/config.json`, `$DOCKER_CONFIG/config.json`, `~/.dockercfg` |
++| Podman, Buildah, Skopeo (registry logins) | `$REGISTRY_AUTH_FILE`, `$XDG_RUNTIME_DIR/containers/auth.json`, `/run/user/<uid>/containers/auth.json`, `/run/containers/<uid>/auth.json`, `~/.config/containers/auth.json`, `$XDG_CONFIG_HOME/containers/auth.json` |
++| npm | `~/.npmrc`, `$NPM_CONFIG_USERCONFIG` |
++| Cargo | `~/.cargo/credentials.toml`, `~/.cargo/credentials`, `$CARGO_HOME/credentials.toml`, `$CARGO_HOME/credentials` |
++| PyPI | `~/.pypirc` |
++| RubyGems | `~/.gem/credentials`, `~/.local/share/gem/credentials`, `$XDG_DATA_HOME/gem/credentials` |
++| Hugging Face | `~/.cache/huggingface/stored_tokens`, `$HF_HOME/stored_tokens`, `$XDG_CACHE_HOME/huggingface/stored_tokens` (not the `token` file beside it — below) |
++| Terraform | `~/.terraform.d/credentials.tfrc.json`, `~/.terraformrc`, `$TF_CLI_CONFIG_FILE` |
++| gcloud | `~/.config/gcloud`, `$XDG_CONFIG_HOME/gcloud`, `$CLOUDSDK_CONFIG`, `$GOOGLE_APPLICATION_CREDENTIALS` |
++| Azure | `~/.azure`, `$AZURE_CONFIG_DIR`, `$AZURE_CLIENT_CERTIFICATE_PATH`, `$AZURE_FEDERATED_TOKEN_FILE` |
++
++The two `/run/...` paths are denied whether or not `$XDG_RUNTIME_DIR` is set:
++a flow started from cron, a systemd service or a plain ssh session may not
++have it, while a desktop `podman login` still wrote to `/run/user/<uid>`.
++
++**The Claude Code config dir** (`~/.claude`, `$CLAUDE_CONFIG_DIR`) is
++denied two ways. To the leaf's commands it is denied whole: the re-run sees
++an empty directory. To the model's Read tool it is denied entry by entry —
++every entry except `projects` (those present when the policy is written,
++plus the CLI's own by name: `.credentials.json`, `settings.json`,
++`settings.local.json`, `history.jsonl`, `daemon.json`, `file-history`,
++`paste-cache`, `session-env`, `shell-snapshots`, `sessions`, `todos`,
++`plans`, `ide`, `debug`, `backups`, `jobs`, `daemon`); under `projects`,
++every folder present when the policy is written, by name, and in any folder
++every session transcript (`projects/*/*.jsonl`), the sub-agent transcripts
++and the project's `memory`. A `projects` that is a symlink is denied the
++same way where it points; one that exists but cannot be listed is denied
++whole. The reason: when a tool output is too large,
++Claude Code saves it under `projects/<project>/<session>/tool-results/` and
++the model opens it with Read. A deny of the whole directory refused the leaf
++its own saved outputs. Claude Code names a session's folder after its
++working directory, and each leaf runs in a fresh temporary one, so the
++leaf's own folder does not exist yet when the policy is written, and every
++folder that does is another session's. What stays readable to the Read tool
++(never to the leaf's commands) is the saved outputs in a folder made after
++the policy was written: the leaf's own, and those of another session started
++in a new directory while the leaf runs. The policy carries one rule per
++folder: on a host with 900 past sessions, about 900 rules. If you set
++`CLAUDE_CODE_PROJECT_DIR_NAME` (Claude Code reads it beside
++`$CLAUDE_CONFIG_DIR`), every session shares that one folder; once it exists
++it is denied, and the leaf cannot open its own saved outputs. The leaf's
++commands cannot read its saved outputs either, so a `grep` over one fails;
++the model reads it with Read.
++
++A config dir inside another (a `$CLAUDE_CONFIG_DIR` of
++`~/.claude/profiles/work`, say) keeps its own rules: no Read rule written
++for the outer dir reaches the inner one's `projects`, as Claude Code
++matches a rule. Claude Code checks a path under more than one spelling,
++reads a `?` as any one character, ignores case, and also applies each rule
++with the plain part of its path resolved through symlinks. So the outer
++dir's entry that holds the inner one (`profiles`) is denied entry by entry
++in turn, and so is any entry whose rule would match the inner one: a
++sibling `prod@us` (written `prod?us`) or `PROD-US` beside an active
++`prod-us`, or `profiles` by way of a symlinked `$HOME` when
++`$CLAUDE_CONFIG_DIR` gives the real path. The other profiles stay denied.
++An entry made in such a directory during the run is not denied to the Read
++tool. One that cannot be opened up this way (it cannot be listed, is a
++file, or does not exist yet) is denied whole, the inner dir's saved outputs
++with it. A symlink met on the way that leads back to a config dir
++(`~/.claude/alias` → `~/.claude`), to a directory already being opened up
++or to one above it (`~/.claude/r` → `/`), or to a directory that holds your
++home, gets no rule of its own: what it leads to is denied under its own
++name, and the Read tool checks a path in its resolved spelling too.
++Followed instead, a link back would be walked again on every visit, and
++the policy would never be written; and a rule for a link to `/` or to your
++home would refuse the leaf every file there, because Claude Code also
++applies a rule to the path it resolves to.
++
++**Known gaps.** `~/.gitconfig` is deliberately **not** listed: git treats an
++existing but unreadable global config as a fatal error, which would break
++the re-run's own `git stash`. Keep tokens in a credential store listed
++above, not in `.gitconfig`. The same goes for Maven (`~/.m2/settings.xml`,
++`settings-security.xml`), Gradle (`gradle.properties` in `~/.gradle` or
++`$GRADLE_USER_HOME`) and Composer (`auth.json` in `~/.config/composer`,
++`~/.composer`, `$COMPOSER_HOME` or `$XDG_CONFIG_HOME/composer`): each tool
++reads its file every time it starts and stops when it cannot, so denying it
++would break every re-run that builds with that tool. Likewise Hugging Face's
++`token` file (`~/.cache/huggingface/token`, `$HF_HOME/token`,
++`$HF_TOKEN_PATH`) and Vault's `~/.vault-token`: with `HF_TOKEN` and
++`VAULT_TOKEN` unset for the leaf's commands (below), each tool reads its
++file on every call, and an unreadable one is an error to it, not a missing
++token. **A token kept in one of these files stays readable to the re-run.**
++On a host that runs Check leaves, keep such tokens out of them (Composer,
++for instance, reads `COMPOSER_AUTH`, which is unset for the leaf's
++commands).
++
++A home, or a path a variable names, that holds one of `*`, `?`, `[`, `]`,
++`{`, `}` or `\` is written as a pattern (above), and the sandbox denies a
++pattern only as far as it matches when each command starts. It hides a
++matched directory whole only when a file sits directly in it, otherwise
++denies the files it finds one by one, and skips a link that does not
++resolve. So under such a path, a credential file that appears while a
++command runs is not denied to that command, and the names inside a denied
++directory can stay visible to it. The Read tool's rules match the pattern
++whenever they are checked, so the Read tool is not affected. A home or
++variable path without those characters is denied as a plain path, with no
++such gap.
++
++**The variables unset** (a named minimum too): `ANTHROPIC_API_KEY`,
++`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
++`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AWS_ACCESS_KEY_ID`,
++`AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
++`AWS_CONTAINER_AUTHORIZATION_TOKEN`, `NPM_TOKEN`, `CARGO_REGISTRY_TOKEN`,
++`DOCKER_AUTH_CONFIG`, `SSH_AUTH_SOCK`, `GH_TOKEN`, `GITHUB_TOKEN`,
++`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
++`ACTIONS_ID_TOKEN_REQUEST_TOKEN`, `ACTIONS_RUNTIME_TOKEN`, `GITLAB_TOKEN`,
++`GITLAB_ACCESS_TOKEN`, `GL_TOKEN`, `CI_JOB_TOKEN`, `TWINE_PASSWORD`,
++`GEM_HOST_API_KEY`, `COMPOSER_AUTH`, `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`,
++`VAULT_TOKEN`, `AZURE_CLIENT_SECRET`, `AZURE_CLIENT_CERTIFICATE_PASSWORD`,
++`AZURE_PASSWORD`. The leaf *process* keeps them — its own auth is read
++there — so this moves nobody's auth; only the commands it runs lose them. A
++variable known only by a pattern (`CARGO_REGISTRIES_<NAME>_TOKEN`,
++`TF_TOKEN_<host>`) cannot be listed this way and stays set.
+ 
+ #### Letting the reviewer settle prior art mechanically (opt-in)
+ 
+@@ -661,6 +873,17 @@ An **empty list seeds nothing** — that is what "off" means here — so this is
+ an explicit choice, not a default. Scoped to the hosts you name;
+ `deniedDomains` is carried too.
+ 
++**`gh` does not authenticate inside a claude leaf's sandbox when the
++harness seeds its policy.** Its credential — `~/.config/gh`,
++`$GH_CONFIG_DIR`, `GH_TOKEN` / `GITHUB_TOKEN` — is denied to every
++sandboxed command by design
++([above](#the-seeded-policy-denies-credential-reads)): the same leaf re-runs
++untrusted tests, and a token they could read they could send to any allowed
++host. So with the sandbox on, `gh pr list --state closed` fails there even
++with `github.com` granted, and for a claude reviewer the closed-PR half of
++the prior-art check stays NEEDS-HUMAN. Having the driver fetch that corpus
++outside the sandbox is tracked in #913.
++
+ Domain scoping is **claude** only. A `codex` leaf has no `allowedDomains`
+ equivalent — its `--sandbox workspace-write` denies the network wholesale — so
+ it takes the all-or-nothing `network_access` grant described under
+@@ -804,10 +1027,10 @@ same time. This is the one line Wyrd's `pdca.toml` carries under
+ **The two grants have different shapes, and neither is strictly tighter.**
+ Read them together:
+ 
+-| | what escapes | what stays confined |
+-|---|---|---|
+-| **claude** — `unsandboxed_commands` | a **named command**, fully (filesystem too) | every *other* command |
+-| **codex** — `network_access` | the **socket/network layer**, for *every* command (no per-domain scoping) | the **filesystem**, for every command |
++| | what escapes | what stays confined | reads | env |
++|---|---|---|---|---|
++| **claude** — `unsandboxed_commands` | a **named command**, fully (filesystem too) | every *other* command | credential locations **denied** to every other command ([the seeded policy](#the-seeded-policy-denies-credential-reads)); the named command can read them | credential variables **unset** for every other command; the named command inherits them |
++| **codex** — `network_access` | the **socket/network layer**, for *every* command (no per-domain scoping) | the **filesystem** (writes), for every command | **not confined**: codex reads none of the seeded policy, so a re-run can read your credentials | inherited by every command |
+ 
+ So they are deliberately **separate keys**. `unsandboxed_commands` promises
+ *"only these commands leave the sandbox"* — a promise codex's grant would not
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 0d331cc..f648460 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -2995,6 +2995,599 @@ _SEEDED_NETWORK_KEYS = {
+     "deniedDomains": lambda v: isinstance(v, list) and bool(v),            # its counterpart
+ }
+ 
++# The operator's credential locations every seeded sandbox policy DENIES reading (#935). The
++# Check reviewer re-runs the bundle's patch and tests on the workflow host, and the vendor
++# sandbox confines WRITES, not reads: without these a test could read the host's tokens and
++# send them to any host in `allowedDomains`. A NAMED MINIMUM, not the invariant — a credential
++# location missing here is a hole in "the re-run holds no operator credential" (docs 05), and
++# the fix is to add it. Each is (path under a home, is a directory); a directory is denied whole.
++#
++# `~/.gitconfig` is deliberately NOT listed: git treats an existing but unreadable global config
++# as FATAL, which would break the re-run's own `git stash`. The tokens live in the credential
++# files below, not there. Nor, for the same reason, are Maven's `~/.m2/settings.xml` and
++# `settings-security.xml`, Gradle's `gradle.properties` and Composer's `auth.json`: each tool
++# reads its file at every start and stops when it cannot, so denying one breaks every re-run
++# that builds with that tool. Nor Hugging Face's `token` file (`~/.cache/huggingface/token`)
++# and Vault's `~/.vault-token`: with the variable that would stand in for each unset below
++# (`HF_TOKEN`, `VAULT_TOKEN`), the tool reads its file at every call, and an unreadable one is
++# an error to it, not an absent token. A token kept in one of these files stays readable — a
++# known gap (docs 05).
++#
++# The CLI's own config dir is not here either: it is denied its own way
++# (:data:`_CLAUDE_CONFIG_ENTRIES`) — whole to the leaf's commands, entry by entry to its Read
++# tool, which must still open the oversized outputs the CLI saves for it under that dir.
++_CREDENTIAL_HOME_PATHS = (
++    (".claude.json", False),
++    (".codex", True),
++    (".gemini", True),
++    (".config/gh", True),
++    (".config/glab-cli", True),
++    (".ssh", True),
++    (".git-credentials", False), (".config/git/credentials", False),
++    (".netrc", False),
++    (".aws", True),
++    (".kube", True),
++    (".docker/config.json", False), (".dockercfg", False),
++    (".config/containers/auth.json", False),
++    (".npmrc", False),
++    (".cargo/credentials.toml", False), (".cargo/credentials", False),
++    (".pypirc", False),
++    (".gem/credentials", False), (".local/share/gem/credentials", False),
++    (".cache/huggingface/stored_tokens", False),
++    (".terraform.d/credentials.tfrc.json", False), (".terraformrc", False),
++    (".config/gcloud", True),
++    (".azure", True),
++)
++# Locations a variable NAMES, denied BESIDE the default one: (variable, path under it, is a
++# directory). Only when the variable is set and non-empty — an unset one names nothing. Paths
++# that do not exist are still denied: a file created later must not be readable either. A
++# value holding `~` or a `$VAR` is denied as written AND as expanded (:func:`_as_named`). Two
++# kinds belong here: a variable that MOVES a listed default (`$NETRC` for `~/.netrc`,
++# `$AWS_CONFIG_FILE` for the other file in `~/.aws` — static keys are read from it too,
++# `$XDG_DATA_HOME` / `$XDG_CACHE_HOME` for the `~/.local/share` / `~/.cache` ones), and one
++# that names a credential file wherever it sits (`$GOOGLE_APPLICATION_CREDENTIALS`, a
++# service-account key; `$AWS_WEB_IDENTITY_TOKEN_FILE`, a token; `$REGISTRY_AUTH_FILE`, a
++# container-registry login; `$TF_CLI_CONFIG_FILE`, whose `credentials` blocks hold tokens).
++# The containers tools (podman, buildah, skopeo) keep that login under `$XDG_RUNTIME_DIR` by
++# default, and read `$XDG_CONFIG_HOME` / `~/.config` and the Docker files after it
++# (containers-auth.json(5)).
++_CREDENTIAL_ENV_PATHS = (
++    ("CODEX_HOME", "", True),
++    ("GH_CONFIG_DIR", "", True),
++    ("XDG_CONFIG_HOME", "gh", True),
++    ("GLAB_CONFIG_DIR", "", True),
++    ("XDG_CONFIG_HOME", "glab-cli", True),
++    ("XDG_CONFIG_HOME", "git/credentials", False),
++    ("NETRC", "", False),
++    ("AWS_SHARED_CREDENTIALS_FILE", "", False),
++    ("AWS_CONFIG_FILE", "", False),
++    ("AWS_WEB_IDENTITY_TOKEN_FILE", "", False),
++    ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "", False),
++    ("DOCKER_CONFIG", "config.json", False),
++    ("REGISTRY_AUTH_FILE", "", False),
++    ("XDG_RUNTIME_DIR", "containers/auth.json", False),
++    ("XDG_CONFIG_HOME", "containers/auth.json", False),
++    ("NPM_CONFIG_USERCONFIG", "", False),
++    ("CARGO_HOME", "credentials.toml", False),
++    ("CARGO_HOME", "credentials", False),
++    ("XDG_DATA_HOME", "gem/credentials", False),
++    ("HF_HOME", "stored_tokens", False),
++    ("XDG_CACHE_HOME", "huggingface/stored_tokens", False),
++    ("TF_CLI_CONFIG_FILE", "", False),
++    ("XDG_CONFIG_HOME", "gcloud", True),
++    ("CLOUDSDK_CONFIG", "", True),
++    ("GOOGLE_APPLICATION_CREDENTIALS", "", False),
++    ("AZURE_CONFIG_DIR", "", True),
++    ("AZURE_CLIENT_CERTIFICATE_PATH", "", False),
++    ("AZURE_FEDERATED_TOKEN_FILE", "", False),
++)
++# …and `$KUBECONFIG`, which is a LIST of files (`os.pathsep`-separated): each one is denied.
++_KUBECONFIG_VAR = "KUBECONFIG"
++# …and the containers tools' per-user logins under /run, named by uid, denied WHATEVER the
++# harness's own environment says: `/run/user/<uid>` is where a desktop session's
++# `$XDG_RUNTIME_DIR` points (`podman login` writes there), and a flow started from cron, a
++# systemd service or a plain ssh session may have no `$XDG_RUNTIME_DIR` to name it by; and
++# `/run/containers/<uid>` is the tools' default when it is unset — always so for root (a CI
++# job running as root, say).
++_CONTAINERS_UID_AUTH = ("/run/user/{uid}/containers/auth.json",
++                        "/run/containers/{uid}/auth.json")
++# Credential variables the leaf inherits from the operator (`_invoke` spawns with
++# `{**os.environ, **env}`), UNSET for the leaf's sandboxed commands. The leaf PROCESS keeps
++# them — its own auth is read there — so this moves nobody's auth. A named minimum too.
++# A family of names (`CARGO_REGISTRIES_<NAME>_TOKEN`, `TF_TOKEN_<host>`) cannot be listed here.
++_DENIED_ENV_VARS = (
++    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
++    "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
++    "AWS_SESSION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "NPM_TOKEN",
++    "CARGO_REGISTRY_TOKEN", "DOCKER_AUTH_CONFIG", "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN",
++    "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
++    "ACTIONS_RUNTIME_TOKEN", "GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GL_TOKEN", "CI_JOB_TOKEN",
++    "TWINE_PASSWORD", "GEM_HOST_API_KEY", "COMPOSER_AUTH", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
++    "VAULT_TOKEN", "AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PASSWORD", "AZURE_PASSWORD",
++)
++# The model's own Read tool must not read another process's environment either. Written to
++# `permissions.deny` only, never to `denyRead`. That does not keep it from the leaf's commands:
++# Claude Code merges `Read(...)` deny rules into the sandbox's own read deny (its `denyRead`
++# schema, 2.1.322 to 2.1.325: "Merged with paths from Read(...) deny permission rules"), so
++# the commands may be denied `/proc` too. Whether they still run then — a toolchain that finds
++# itself through `/proc/self/exe` — is not settled offline.
++_PROC_READ_DENY = "Read(//proc/**)"
++# The Claude Code config dir — `~/.claude`, or `$CLAUDE_CONFIG_DIR`. It holds the CLI's login
++# (`.credentials.json`), its settings and every session's transcript, and ALSO the oversized
++# tool outputs the CLI saves for the leaf's own session
++# (`projects/<project>/<session>/tool-results/`), which the model is meant to open with its
++# Read tool. The Read tool checks the deny rules BEFORE its own "tool result files are allowed
++# for reading" (Claude Code 2.1.322), so a deny of the whole dir refuses the leaf its own saved
++# outputs (#916 round 5, seen live). Hence two denies of it:
++# * to the leaf's COMMANDS — the re-run's untrusted code — the dir WHOLE (`denyRead`): they see
++#   it empty, an entry made during the run included;
++# * to its Read TOOL entry by entry: each one but `projects`; under `projects`, each folder
++#   there when the policy is written, by name (#916 round 6), and the session history in any
++#   folder by pattern — every transcript, the sub-agent transcripts, each project's memory.
++#   Every folder there is ANOTHER session's: the CLI names a session's folder after its cwd
++#   (each character but a letter or digit made `-`), and the leaf's cwd is a fresh temp dir,
++#   so its own folder is made only once it runs. What stays readable, to that tool alone, is
++#   the saved outputs in a folder made after the policy was written: the leaf's own (the
++#   point), and another session's that started in a new cwd during the run. (A fixed
++#   `CLAUDE_CODE_PROJECT_DIR_NAME`, which the CLI honours beside `$CLAUDE_CONFIG_DIR`, puts every
++#   session in one folder; once that exists, it is denied, the leaf's own outputs with it.)
++# The entries are those there when the policy is written plus these, the CLI's own, denied by
++# name so that one created during the run is denied too. A config dir inside another (a
++# `$CLAUDE_CONFIG_DIR` of `~/.claude/profiles/work`) keeps its own rules: the outer dir's
++# entry that holds it — or any entry whose rule, as the CLI matches it, would reach its
++# `projects` — is denied entry by entry in turn, and a link on the way back to a config dir, to
++# a directory being opened up or to one above it, or to a directory holding a home, gets no
++# rule of its own (:func:`_read_rules_around`).
++_CLAUDE_CONFIG_ENTRIES = (
++    (".credentials.json", False), ("settings.json", False), ("settings.local.json", False),
++    ("history.jsonl", False), ("file-history", True), ("paste-cache", True),
++    ("session-env", True), ("shell-snapshots", True), ("sessions", True), ("todos", True),
++    ("plans", True), ("ide", True), ("debug", True), ("backups", True), ("jobs", True),
++    ("daemon", True), ("daemon.json", False),
++)
++_CLAUDE_PROJECTS = "projects"
++_CLAUDE_PROJECT_DENIES = ("*/*.jsonl", "*/*/subagents/**", "*/memory/**")
++# A path as it goes into a rule — a `denyRead` entry or a `Read(...)` deny. A glob character
++# makes the vendor read a path as a pattern (Claude Code 2.1.322): a `denyRead` entry, or a
++# Read rule merged into that list, holding one of `* ? [ ]` goes down a separate glob branch;
++# the Read tool matches its rules as gitignore patterns, where `\` escapes; and the glob
++# matchers the CLI bundles expand `{a,b}`. So a `[1]` in a home or in a path a variable names
++# would be a character class, and the rule for `home[1]` would match `home1`. Each of
++# `* ? [ ] { } \` in a path is written `?` instead, the one-character wildcard, which matches
++# the character it stands for. Every OTHER character is written as it is: a space, `@` or `+`
++# in a home is common (`/home/jdoe@corp.example`), and a path with no glob character keeps the
++# vendor's literal handling. The glob branch has rules of its own — it skips a link that does
++# not resolve, and denies a directory it matches only where it finds files in it, so a file
++# that appears while a command runs is not denied to that command (a known gap, docs 05) — so
++# a path goes there only when a glob character in it leaves no choice.
++_PATH_GLOB = re.compile(r"[][*?{}\\]")
++# A NAME read off the disk — an entry of a config dir, a folder under its `projects`, an entry
++# of a directory opened up around a nested config dir (:func:`_read_rules_around`) — is written
++# stricter: each character outside `[A-Za-z0-9._-]` as `?`. Such a name exists when the policy
++# is written, and it goes only into the Read tool's rules. Claude Code matches those rules as
++# JavaScript strings, where `?` becomes `[^/]` with no `u` flag and so stands for ONE UTF-16
++# code unit (2.1.322): a character above U+FFFF, an emoji say, is two units and is written
++# `??`, or the rule for `🔑keys` would be a character short of the entry (:func:`_utf16`).
++_NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
++
++
++def _rule_path(path: str) -> str:
++    """``path`` as it goes into a rule (:data:`_PATH_GLOB`)."""
++    return _PATH_GLOB.sub("?", path)
++
++
++def _utf16(text: str) -> list[str]:
++    """``text`` as Claude Code's matchers count it: one item per UTF-16 code unit, so a
++    character above U+FFFF is two (its surrogates). A lone surrogate — an undecodable byte of
++    a name read off the disk — stays one."""
++    data = text.encode("utf-16-le", "surrogatepass")
++    return [chr(int.from_bytes(data[i:i + 2], "little")) for i in range(0, len(data), 2)]
++
++
++def _rule_name(name: str) -> str:
++    """A name read off the disk as it goes into a rule (:data:`_NAME_UNSAFE`): each unsafe
++    character as one ``?`` per UTF-16 code unit."""
++    return _NAME_UNSAFE.sub(lambda unsafe: "?" * len(_utf16(unsafe.group())), name)
++
++
++def _read_rule(written: str, is_dir: bool) -> str:
++    """The Read-tool deny for one absolute path as it goes into a rule (:func:`_rule_path`):
++    ``Read(//abs/**)`` for a directory, ``Read(//abs)`` for a file."""
++    return f"Read(/{written}/**)" if is_dir else f"Read(/{written})"
++
++
++def _spellings(p: Path) -> list[str]:
++    """``p`` absolute, as given and as resolved — a symlinked home or config dir must not slip
++    past a rule written for the other spelling (the reason the `Edit` rules carry both, #526).
++    A relative ``p`` (a ``$VAR`` set to one) is made absolute against the HARNESS's cwd: that
++    is where the operator's own process finds the file. A path whose resolution loops cannot
++    be opened by either spelling, so the given one does."""
++    given = str(p.absolute())
++    try:
++        resolved = str(p.resolve())
++    except (OSError, RuntimeError):   # a symlink loop (RuntimeError before Python 3.13)
++        resolved = given
++    return list(dict.fromkeys((given, resolved)))
++
++
++def _spellings_along(p: Path) -> list[str]:
++    """``p`` absolute as given, again each time a symlink along it is resolved, left to right,
++    and as resolved (:func:`_spellings`). Claude Code checks a Read against more than the
++    path as given (2.1.322 walks it link by link and keeps more than one spelling from the
++    walk), so a path kept clear of every rule is kept clear in each spelling met on the way:
++    with ``~`` a link to ``/home/u`` and ``~/.claude/profiles`` a link to ``/data/profiles``,
++    ``~/.claude/profiles/work`` is also ``/home/u/.claude/profiles/work`` and
++    ``/data/profiles/work``."""
++    parts = p.absolute().parts
++    found = [str(Path(*parts))]
++    prefix = Path(parts[0])
++    for i, part in enumerate(parts[1:], start=2):
++        prefix = prefix / part
++        try:
++            if not prefix.is_symlink():
++                continue
++            prefix = prefix.resolve()
++        except (OSError, RuntimeError):   # unreadable, or a loop (RuntimeError before 3.13)
++            break
++        found.append(str(prefix.joinpath(*parts[i:])))
++    return list(dict.fromkeys(found + _spellings(p)))
++
++
++def _at_or_under(path: str, roots: list[str]) -> bool:
++    """Whether ``path`` is one of ``roots`` or lies under one."""
++    return any(path == root or path.startswith(root.rstrip("/") + "/") for root in roots)
++
++
++def _holds(directory: str, paths) -> bool:
++    """Whether ``directory`` is one of ``paths`` or holds one: ``/`` holds every path."""
++    return any(_at_or_under(path, [directory]) for path in paths)
++
++
++def _reaches(written: str, path: str) -> bool:
++    """Whether a Read rule for ``written`` (a path as it goes into a rule) reaches ``path`` —
++    names it, or a directory it lies under — as Claude Code's Read tool matches its rules
++    (2.1.322: gitignore rules, matched case-insensitively): ``?``, the one wildcard
++    :func:`_rule_path` and :func:`_rule_name` write, is any one UTF-16 code unit but ``/``
++    (:func:`_utf16`), and case is not told apart. A rule for ``/`` reaches every path (its
++    trailing ``/`` is dropped first: split whole, ``/`` would be two empty components, and the
++    second matches no name)."""
++    rule, parts = written.rstrip("/").split("/"), path.rstrip("/").split("/")
++    return len(rule) <= len(parts) and all(
++        len(r) == len(p) and all(a == "?" or a.casefold() == b.casefold() for a, b in zip(r, p))
++        for r, p in ((_utf16(r), _utf16(p)) for r, p in zip(rule, parts)))
++
++
++def _physical_twin(path: str, written: str) -> str | None:
++    """The second spelling Claude Code applies a Read rule for ``path`` (``written`` as it goes
++    into the rule) under, its "physical twin" (2.1.322): the part before the first component
++    with a wildcard resolved through symlinks, the rest as written. With ``~`` a link to
++    ``/home/u``, a rule for ``~/.claude/profiles`` is applied to ``/home/u/.claude/profiles``
++    too. A part that resolves to ``/`` (a link to the root on the way) makes the twin ``/``
++    followed by the rest, ``/`` alone when there is no rest — never ``//…``. None when that part
++    is the root as written."""
++    rule = written.split("/")
++    cut = next((i for i, part in enumerate(rule) if "?" in part), len(rule))
++    if cut < 2:
++        return None
++    head = os.path.realpath("/".join(path.split("/")[:cut]))
++    return "/".join([_rule_path(head).rstrip("/"), *rule[cut:]]) or "/"
++
++
++def _linked_out(directory: Path, homes: list[str]) -> list[tuple[str, str, bool]]:
++    """Each entry of ``directory`` that is itself a symlink resolving OUTSIDE it, as ``(name,
++    where it resolves, is a directory)``. Denying the directory covers the link, not what it
++    points at: a key linked into ``~/.ssh`` from a secrets store, or a ``~/.claude/projects``
++    moved to another disk and linked back, stays readable by its own path unless that path is
++    denied too. One level — the entries of ``directory`` itself; a link further down is not
++    followed. Empty when ``directory`` is absent or cannot be listed (no link in it can then
++    be named).
++
++    Except a link to ``/`` or to a directory holding a home (``homes``, each spelling):
++    ``~/.ssh/r`` → ``/``, ``~/.ssh/h`` → ``~``. Denied where it points, it would take every
++    file there from the leaf — its toolchain, the target, the inputs in its cwd — and the
++    credential locations it holds are denied under their own names anyway. Such a link is left
++    out, with a warning. (A config dir is matched only through its home: one that sits under no
++    home — a ``$CLAUDE_CONFIG_DIR`` on another disk — is denied whole to the commands anyway,
++    and denying a directory above it is what hides the profiles beside it, a link like
++    ``~/.claude/p`` → ``/data/profiles`` with ``/data/profiles/work`` the active one.)"""
++    names: list[str] = []
++    try:
++        with os.scandir(directory) as it:
++            for entry in it:
++                if entry.is_symlink():
++                    names.append(entry.name)
++    except OSError:
++        pass
++    roots = _spellings(directory)
++    found: list[tuple[str, str, bool]] = []
++    for name in names:
++        for spelling in _spellings(directory / name):
++            if _at_or_under(spelling, roots):
++                continue
++            if spelling == "/" or _holds(spelling, homes):
++                print(f"leaves: {directory / name} links to {spelling}, which is / or holds a "
++                      "home; it is NOT denied where it points, which would take every file "
++                      "there from the leaf. The credential locations in it stay denied under "
++                      "their own names", file=sys.stderr)
++                continue
++            found.append((name, spelling, os.path.isdir(directory / name)))
++    return found
++
++
++def _credential_homes() -> list[Path]:
++    """Every home the operator's credentials can sit under: ``$HOME``, where the leaf's own
++    tools resolve ``~``, AND this user's home as the system records it — the password
++    database on POSIX (what OpenSSH reads, whatever ``$HOME`` says), ``Path.home()``
++    elsewhere. The two differ when a wrapper points ``$HOME`` elsewhere (or empties it, or sets
++    it to ``/``), and the real home's files must not stay readable by absolute path.
++
++    Only an ABSOLUTE ``$HOME`` counts: an empty one is not ``/``, as ``Path.home()`` would have
++    it, and a relative one names no fixed place. Empty when no home is found at all."""
++    homes = [os.environ.get("HOME", "")]
++    try:
++        import pwd
++    except ImportError:   # not POSIX
++        homes.append(str(Path.home()))
++    else:
++        try:
++            homes.append(pwd.getpwuid(os.getuid()).pw_dir)
++        except KeyError:  # no entry for this uid (an arbitrary container uid)
++            pass
++    return list(dict.fromkeys(Path(h) for h in homes if os.path.isabs(h)))
++
++
++def _as_named(value: str) -> list[Path]:
++    """The path a credential variable's ``value`` names, as written AND with a ``~`` or a
++    ``$VAR`` in it expanded against this process's environment (``$VAR`` first, then ``~``):
++    the leaf inherits that environment, and a tool may read the value either way. Written
++    ``~/work/aws-creds`` — common in a systemd ``Environment=`` line, a ``docker --env-file``
++    or a quoted ``.env`` export, none of which expands it — the AWS tools read
++    ``<home>/work/aws-creds`` (botocore runs ``expandvars`` then ``expanduser`` on its file
++    paths) and npm expands a leading ``~/``, while a tool that takes the value literally reads
++    ``<its cwd>/~/work/aws-creds``. Both are denied."""
++    return list(dict.fromkeys(
++        (Path(value), Path(os.path.expanduser(os.path.expandvars(value))))))
++
++
++def _credential_locations(homes: list[Path]) -> list[tuple[Path, bool]]:
++    """Every credential location to deny, as ``(path, is a directory)``: the named ones under
++    each of ``homes``, those the variables of THIS process's environment name — the one the
++    leaf inherits — each as written and as expanded (:func:`_as_named`), and the per-uid ones
++    under ``/run``."""
++    found = [(home / rel, is_dir) for home in homes for rel, is_dir in _CREDENTIAL_HOME_PATHS]
++    for var, under, is_dir in _CREDENTIAL_ENV_PATHS:
++        if value := os.environ.get(var, ""):
++            found += [(named / under if under else named, is_dir) for named in _as_named(value)]
++    found += [(named, False)
++              for entry in os.environ.get(_KUBECONFIG_VAR, "").split(os.pathsep) if entry
++              for named in _as_named(entry)]
++    if hasattr(os, "getuid"):   # POSIX; denied whatever `$XDG_RUNTIME_DIR` says now
++        found += [(Path(path.format(uid=os.getuid())), False) for path in _CONTAINERS_UID_AUTH]
++    return found
++
++
++def _claude_config_dirs(homes: list[Path]) -> list[Path]:
++    """Every Claude Code config dir to deny: ``.claude`` under each of ``homes``, and
++    ``$CLAUDE_CONFIG_DIR`` when it is set and non-empty."""
++    found = [home / ".claude" for home in homes]
++    if value := os.environ.get("CLAUDE_CONFIG_DIR", ""):
++        found.append(Path(value))
++    return list(dict.fromkeys(found))
++
++
++def _entries(directory: Path | str) -> dict[str, bool] | None:
++    """Each entry of ``directory`` now, as ``{name: is a directory}``: empty when there is no
++    such directory, ``None`` when there is one that cannot be listed."""
++    try:
++        with os.scandir(directory) as it:
++            return {entry.name: entry.is_dir() for entry in it}
++    except FileNotFoundError:
++        return {}
++    except OSError:
++        return None
++
++
++def _claude_config_entries(config: Path) -> dict[str, bool]:
++    """The entries of a config dir its Read-tool denies name, as ``{name: is a directory}``:
++    the CLI's own (:data:`_CLAUDE_CONFIG_ENTRIES`) and every one there now — except
++    ``projects``, denied folder by folder instead (:func:`_claude_project_entries`). An
++    absent or unreadable dir has only the CLI's own."""
++    entries = dict(_CLAUDE_CONFIG_ENTRIES)
++    entries.update(_entries(config) or {})
++    entries.pop(_CLAUDE_PROJECTS, None)
++    return entries
++
++
++def _claude_project_entries(config: Path) -> dict[str, bool] | None:
++    """Each entry of a config dir's ``projects`` when the policy is written, as ``{name: is a
++    directory}`` — every one ANOTHER session's, since the leaf's own folder is made only once
++    it runs (:data:`_CLAUDE_CONFIG_ENTRIES`). Empty when there is no ``projects``; ``None``
++    when there is one that cannot be listed: none of it can then be told from the leaf's own,
++    so all of it is denied (:func:`_claude_projects_read_rules`)."""
++    return _entries(config / _CLAUDE_PROJECTS)
++
++
++class _Kept(NamedTuple):
++    """What the Read-tool denies leave to each Claude Code config dir's own rules
++    (:func:`_read_rules_around`), each path in every spelling Claude Code may check a path
++    under (:func:`_spellings_along`) — the resolved one, where a link to it leads, included —
++    and the homes no rule may take whole, each as given and as resolved."""
++    configs: list[str]    # each config dir: no rule for it here, its own rules apply
++    projects: list[str]   # each one's `projects`, where the leaf's outputs are saved
++    homes: list[str]      # each home: an entry met on the way that holds one gets no rule
++
++
++def _read_rules_around(path: str, written: str, is_dir: bool, kept: _Kept,
++                       seen: frozenset[str] = frozenset()) -> list[str]:
++    """The Read-tool denies for ``path`` (``written`` as it goes into a rule) that reach no
++    config dir's ``projects`` in ``kept`` — where the CLI saves the leaf's own oversized
++    outputs (:data:`_CLAUDE_CONFIG_ENTRIES`) — from outside that dir's own rules.
++
++    What is tested is the rule as Claude Code applies it, not the path: ``written`` as a
++    pattern, case aside (:func:`_reaches`), and again as its physical twin
++    (:func:`_physical_twin`). So a ``$CLAUDE_CONFIG_DIR`` of ``~/.claude/profiles/prod-us`` is
++    reached by the rule for ``~/.claude/profiles``, which holds it, and as surely by the rule
++    for a sibling ``prod@us`` (a name read off the disk, written ``prod?us``), for a
++    ``PROD-US``, and for ``<link>/.claude/profiles`` when the dir is given by its real path.
++
++    A path whose rule reaches none is denied whole. A config dir in ``kept`` is not denied
++    here at all: its own entry-by-entry rules apply. Any other path whose rule reaches one is
++    opened up: each of its entries is denied the same way instead, so all of it stays denied
++    but what that one rule would have taken from the leaf — the other profiles beside the
++    active one, the sibling's login and sessions. An entry made in it during the run is not
++    denied to the Read tool (the leaf's commands see none of it: ``denyRead`` holds every
++    config dir whole). A path whose rule reaches one but that cannot be opened up — a file,
++    a directory that cannot be listed, a path that does not exist — is denied whole: fail
++    closed, the leaf's own saved outputs refused with it.
++
++    A config dir is known by where it RESOLVES too, so a link to one found on the way
++    (``~/.claude/alias`` → ``~/.claude``) is that dir again and gets no rule here. On the way
++    down — ``seen`` holds the directories the walk is inside, each where it resolves — so does
++    an entry that resolves to one of those or to a directory above one: a link back
++    (``profiles/up`` → ``profiles``, ``~/.claude/r`` → ``/``). And so does one that resolves to
++    a directory holding a home (``$CLAUDE_CONFIG_DIR/h`` → ``~``). What such an entry leads to
++    is denied under its own names, and Claude Code checks a path it reads in its resolved
++    spelling too (2.1.323: the Read tool tries every spelling of the path, links resolved), so
++    nothing it holds becomes readable through it. Walked instead, a link back is entered again
++    on every visit (two of them, and the policy is never written), and a link to a home gets a
++    rule for each entry of the home, which Claude Code also applies where it resolves: the
++    leaf would lose its toolchain and the target. A path named outright (``seen`` empty: a
++    credential location, ``$GH_CONFIG_DIR`` set to the home say) is still opened up, holding a
++    home or not: which of its files are the credential is not known, so all of them are
++    denied."""
++    twin = _physical_twin(path, written)
++    if not any(_reaches(rule, projects) for rule in (written, twin) if rule
++               for projects in kept.projects):
++        return [_read_rule(written, is_dir)]
++    physical = os.path.realpath(path)
++    if (path in kept.configs or physical in kept.configs
++            or seen and _holds(physical, [*seen, *kept.homes])):
++        return []
++    listing = _entries(path)
++    if listing is None or not os.path.isdir(path):
++        return [_read_rule(written, is_dir)]
++    return _entry_read_rules(path, written, listing, kept, seen | {physical})
++
++
++def _entry_read_rules(directory: str, written: str, entries: dict[str, bool],
++                      kept: _Kept, seen: frozenset[str]) -> list[str]:
++    """The Read-tool denies for each of ``entries`` — names in ``directory``, which goes into a
++    rule as ``written`` — each around what ``kept`` holds, inside the directories ``seen``
++    (:func:`_read_rules_around`)."""
++    return [rule for name, is_dir in entries.items()
++            for rule in _read_rules_around(f"{directory}/{name}", f"{written}/{_rule_name(name)}",
++                                           is_dir, kept, seen)]
++
++
++def _claude_projects_read_rules(under: str, written: str, projects: dict[str, bool] | None,
++                                kept: _Kept, seen: frozenset[str] = frozenset()) -> list[str]:
++    """The Read-tool denies for one spelling of a config dir's ``projects`` (``under``, which
++    goes into a rule as ``written``; see :data:`_CLAUDE_CONFIG_ENTRIES`): the session history
++    in any folder, by pattern, and each folder there now, by name
++    (:func:`_claude_project_entries`) — or the whole of it, when it could not be listed."""
++    rules = [f"Read(/{written}/{pattern})" for pattern in _CLAUDE_PROJECT_DENIES]
++    if projects is None:
++        return rules + [_read_rule(written, False), _read_rule(written, True)]
++    return rules + _entry_read_rules(under, written, projects, kept,
++                                     seen | {os.path.realpath(under)})
++
++
++def _claude_config_read_rules(spelling: str, entries: dict[str, bool],
++                              projects: dict[str, bool] | None, kept: _Kept) -> list[str]:
++    """The Read-tool denies for one spelling of a config dir (see
++    :data:`_CLAUDE_CONFIG_ENTRIES`): each entry, and its ``projects`` as
++    :func:`_claude_projects_read_rules` says, around what ``kept`` holds."""
++    written = _rule_path(spelling)
++    seen = frozenset({os.path.realpath(spelling)})
++    return (_entry_read_rules(spelling, written, entries, kept, seen)
++            + _claude_projects_read_rules(f"{spelling}/{_CLAUDE_PROJECTS}",
++                                          f"{written}/{_CLAUDE_PROJECTS}", projects, kept, seen))
++
++
++def _deny_credentials(policy: dict) -> dict:
++    """Add the credential deny to a seeded sandbox policy, in place (#935). Every seed the
++    harness writes goes through here — the Check seed (:func:`_seed_sandbox_settings`) and the
++    plan seed (:func:`_seed_plan_sandbox_settings`) — so no seeded policy hands a leaf's
++    commands the operator's credentials.
++
++    Three blocks, in the vendor's own shape (Claude Code 2.1.322 settings schema):
++    ``sandbox.filesystem.denyRead`` (paths no sandboxed command can read — a denied file reads
++    ``Permission denied``, a denied directory reads empty), ``sandbox.credentials.envVars``
++    (``{name, mode: "deny"}`` unsets the variable for sandboxed commands), and a ``Read(...)``
++    permission deny per location — ``Read(//abs/**)`` for a directory, ``Read(//abs)`` for a
++    file — because the model's Read tool runs OUTSIDE the sandbox and answers to the permission
++    rules, not to it. Every path absolute, in both spellings (:func:`_spellings`), a path a
++    variable names also with its ``~`` and ``$VAR`` expanded (:func:`_as_named`); an entry of
++    a denied directory that is a symlink out of it is denied where it points too, unless it
++    points at ``/`` or at a directory holding a home (:func:`_linked_out`); every path is
++    written as :func:`_rule_path` says, a name read off the disk as :func:`_rule_name` says.
++    The CLI's own config dir is the one exception: whole to the commands, entry by entry to
++    the Read tool (:data:`_CLAUDE_CONFIG_ENTRIES`). No Read rule from outside a config dir's
++    own reaches its ``projects``, as Claude Code applies the rule — one inside another keeps
++    its own rules, and the walk stops at a link back to a config dir, to a directory it is
++    inside or above one, or to a directory holding a home, so it always ends and never takes a
++    home whole (:func:`_read_rules_around`). The Read tool is denied ``/proc`` too
++    (:data:`_PROC_READ_DENY`). Existing ``permissions.deny`` rules (the plan seed's ``Edit``
++    denies) are kept.
++
++    Deny only: it grants nothing, so it never widens what a leaf may do. And nothing here is
++    MASKED (a sentinel the vendor proxy swaps for the real value on egress), and no
++    ``tlsTerminate`` is written: a masked credential still reaches the network with the leaf's
++    traffic, which is exactly what this exists to stop. Returns ``policy``."""
++    homes = _credential_homes()
++    if not homes:
++        print("leaves: no home directory found ($HOME is empty or relative, and the system "
++              "records none for this user); the seeded sandbox policy denies only the "
++              "credential locations a variable names and those under /run", file=sys.stderr)
++    configs = _claude_config_dirs(homes)
++    # Every spelling of every config dir and of its `projects`: no Read rule from outside a
++    # config dir's own may reach that `projects`, or it would refuse the leaf the outputs it
++    # saves there (:func:`_read_rules_around`). And every spelling of every home: no link is
++    # followed out to one, or above it, and denied there (:func:`_linked_out`).
++    kept = _Kept([spelling for config in configs for spelling in _spellings_along(config)],
++                 [spelling for config in configs
++                  for spelling in _spellings_along(config / _CLAUDE_PROJECTS)],
++                 [spelling for home in homes for spelling in _spellings(home)])
++    deny_read: list[str] = []
++    reads: set[str] = {_PROC_READ_DENY}
++
++    def deny(path: str, is_dir: bool) -> None:     # to the commands AND to the Read tool
++        written = _rule_path(path)
++        deny_read.append(written)
++        reads.update(_read_rules_around(path, written, is_dir, kept))
++
++    for path, is_dir in _credential_locations(homes):
++        for spelling in _spellings(path):
++            deny(spelling, is_dir)
++        if is_dir:
++            for _, target, target_is_dir in _linked_out(path, kept.homes):
++                deny(target, target_is_dir)
++    for config in configs:
++        entries = _claude_config_entries(config)
++        projects = _claude_project_entries(config)
++        for spelling in _spellings(config):
++            deny_read.append(_rule_path(spelling))
++            reads.update(_claude_config_read_rules(spelling, entries, projects, kept))
++        # An entry linked out of the dir is denied where it points, as the entry is. A linked
++        # `projects` keeps its own treatment there: the leaf's session folder, made under it
++        # during the run, must stay readable to the Read tool by either spelling.
++        for name, target, is_dir in _linked_out(config, kept.homes):
++            if name == _CLAUDE_PROJECTS:
++                deny_read.append(_rule_path(target))
++                reads.update(_claude_projects_read_rules(target, _rule_path(target), projects,
++                                                         kept))
++            else:
++                deny(target, is_dir)
++        for _, target, is_dir in _linked_out(config / _CLAUDE_PROJECTS, kept.homes):
++            deny(target, is_dir)                    # another session's folder, linked in
++    sandbox = policy.setdefault("sandbox", {})
++    sandbox["filesystem"] = {"denyRead": list(dict.fromkeys(deny_read))}
++    sandbox["credentials"] = {"envVars": [{"name": name, "mode": "deny"}
++                                          for name in _DENIED_ENV_VARS]}
++    permissions = policy.setdefault("permissions", {})
++    permissions["deny"] = sorted(set(permissions.get("deny", [])) | reads)
++    return policy
++
+ 
+ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
+                   seeded: bool) -> list[str]:
+@@ -3089,12 +3682,21 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+     is declared once, deliberately, in pdca.toml.
+ 
+     **Seeded through an ALLOW-LIST of individual keys** (:data:`_SEEDED_NETWORK_KEYS`), never
+-    by copying the ``sandbox`` block, and never ``permissions``. Each wider copy would hand
+-    the leaf a capability its ``tools:`` frontmatter does not grant: ``permissions.allow``
+-    carries ``Edit``/``Write``, and ``sandbox.excludedCommands`` — which docs 05 recommends to
+-    a project as the workaround for its *gates* — makes the named command bypass the sandbox
+-    **entirely**, so a reviewer could run the test runner unconfined (PR #268 review). Widening
+-    the seed means adding a key here, deliberately — not loosening the copy.
++    by copying the ``sandbox`` block, and never the project's ``permissions``. Each wider copy
++    would hand the leaf a capability its ``tools:`` frontmatter does not grant:
++    ``permissions.allow`` carries ``Edit``/``Write``, and ``sandbox.excludedCommands`` — which
++    docs 05 recommends to a project as the workaround for its *gates* — makes the named command
++    bypass the sandbox **entirely**, so a reviewer could run the test runner unconfined (PR #268
++    review). Widening the seed means adding a key here, deliberately — not loosening the copy.
++
++    **Every seed also carries the harness's credential deny** (#935, :func:`_deny_credentials`):
++    ``sandbox.filesystem.denyRead``, ``sandbox.credentials.envVars`` and ``permissions.deny``
++    ``Read(...)`` rules. Those ``Read`` rules are the only ``permissions`` the seed writes, and
++    they are deny-only — they narrow the leaf, never widen it — so the allow-list rule above
++    still holds for every grant. The deny rides BESIDE the grants; it changes nothing about
++    WHEN a file is written. Its ``sandbox`` blocks bind wherever the sandbox runs: an
++    exemption seed turns it on (below), while a network-only seed leaves ``enabled`` to the
++    operator's own scope. The ``Read`` rules bind the model's Read tool either way.
+ 
+     Each key is **value-filtered**, so a present-but-empty grant seeds nothing: that is how a
+     grant stays OFF by default (the shipped ``allowedDomains: []`` documents the knob without
+@@ -3106,7 +3708,8 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+     ``pdca.toml``. An absent or unparseable settings file costs the network grant and nothing
+     else — it must never suppress a pdca.toml exemption (PR #288 review). Best-effort
+     throughout, like the agent seeding: any read/parse/write error degrades to a no-op, never
+-    an aborted Check.
++    an aborted Check — and so does any failure while building the credential deny, of
++    whatever kind: the seed is then not written, and the fallback at the end applies.
+ 
+     Scope: this covers the reviewer / advisory **leaves**. Gate commands are plain
+     subprocesses of ``pdca`` and inherit the operator's ambient sandbox instead (docs 05).
+@@ -3209,12 +3812,20 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+ 
+     if not granted:
+         return True   # nothing promised, nothing to seed
++    policy: dict = {"sandbox": granted}
+     try:
++        # Whatever was granted, the seed denies the operator's credentials beside it (#935):
++        # the leaf re-runs the bundle's untrusted tests, and a policy that confines writes
++        # but not reads hands those tests every token on the host.
++        _deny_credentials(policy)
+         dest = sandbox / ".claude"
+         dest.mkdir(parents=True, exist_ok=True)
+-        (dest / "settings.json").write_text(
+-            json.dumps({"sandbox": granted}, indent=2), encoding="utf-8")
+-    except OSError as exc:
++        (dest / "settings.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
++    except Exception as exc:  # noqa: BLE001 — deliberately broad: any failure is a failed seed
++        # Building the deny walks the operator's home and config dirs, so more than a write
++        # can fail here, and not only with an OSError. Whatever it is, it is a seed that did
++        # not land, and takes the one fallback below — never an aborted Check.
++        #
+         # FAIL CLOSED (PR #290 review). This used to warn "the leaf runs under the ambient
+         # sandbox policy" and carry on — the exact OPPOSITE of what happened. The caller still
+         # passed `--setting-sources project`, so the leaf loaded ONLY project scope … which is
+@@ -3226,9 +3837,10 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+         # ambient sandbox. The exemption then simply does not happen and a Docker-backed leg
+         # defers to a human, exactly as when none is configured. Degrade the FEATURE, never the
+         # BOUNDARY.
+-        print(f"leaves: could not seed sandbox settings into {sandbox} ({exc}); the exemption "
+-              "did NOT take effect — the leaf keeps the operator's ambient sandbox and a "
+-              "Docker-backed leg will defer to a human", file=sys.stderr)
++        print(f"leaves: could not seed sandbox settings into {sandbox} "
++              f"({type(exc).__name__}: {exc}); the exemption did NOT take effect — the leaf "
++              "keeps the operator's ambient sandbox and a Docker-backed leg will defer to a "
++              "human", file=sys.stderr)
+         return False
+     return True
+ 
+@@ -3263,7 +3875,13 @@ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile,
+     anywhere in the leaf's working directories, the ``--add-dir`` target included
+     (observed: without these rules Write overwrote a file in the pinned target). A deny
+     rule only takes away; the three keys above are unchanged. Both the given and the
+-    resolved spelling are denied, so a symlinked temp dir cannot slip past."""
++    resolved spelling are denied, so a symlinked temp dir cannot slip past.
++
++    The same credential deny as every Check seed rides beside those rules
++    (:func:`_deny_credentials`, #935): the operator's credential locations denied to the
++    leaf's commands and its Read tool, their variables unset. Deny-only again, and the
++    ``Edit`` rules are kept; a failure while building it — of any kind, not only an OS
++    error — is a failed seed like any other, so it takes the fallback below."""
+     if not profile.settings_scope_argv:
+         return False
+     policy: dict = {"sandbox": {"enabled": True,
+@@ -3275,14 +3893,15 @@ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile,
+     if deny:
+         policy["permissions"] = {"deny": deny}
+     try:
++        _deny_credentials(policy)
+         dest = sandbox / ".claude"
+         dest.mkdir(parents=True, exist_ok=True)
+         (dest / "settings.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
+         return True
+-    except OSError as exc:
+-        print(f"leaves: could not seed the plan-review sandbox into {sandbox} ({exc}); "
+-              "the confinement flag is withheld — the leaf keeps the operator's ambient "
+-              "sandbox", file=sys.stderr)
++    except Exception as exc:  # noqa: BLE001 — deliberately broad: any failure is a failed seed
++        print(f"leaves: could not seed the plan-review sandbox into {sandbox} "
++              f"({type(exc).__name__}: {exc}); the confinement flag is withheld — the leaf "
++              "keeps the operator's ambient sandbox", file=sys.stderr)
+         return False
+ 
+ 
+diff --git a/template/tests/test_driver_slice.py b/template/tests/test_driver_slice.py
+index fc1cd05..d198374 100644
+--- a/template/tests/test_driver_slice.py
++++ b/template/tests/test_driver_slice.py
+@@ -8,9 +8,13 @@ plus the C6 accept-gate, the independence contract, and an iterate transition.
+ 
+ from __future__ import annotations
+ 
++import fnmatch
+ import io
+ import json
++import os
++import re
+ import shutil
++import signal
+ import subprocess
+ import sys
+ import tempfile
+@@ -26,6 +30,15 @@ TOY_BRIEF = Path(__file__).resolve().parents[1] / "examples" / "toy" / "brief.md
+ TEMPLATES_DIR = Path(__file__).resolve().parents[1] / "templates"
+ 
+ 
++def _js_units(text: str) -> str:
++    """``text`` as JavaScript counts it: a character above U+FFFF (an emoji) becomes its two
++    UTF-16 surrogates, so a regex `.` matches one code unit, as `[^/]` with no `u` flag does
++    in Claude Code's matchers (#935)."""
++    return "".join(chr(0xD800 + ((ord(c) - 0x10000) >> 10))
++                   + chr(0xDC00 + ((ord(c) - 0x10000) & 0x3FF)) if ord(c) > 0xFFFF else c
++                   for c in text)
++
++
+ def _stub_config(root: Path) -> Config:
+     return Config(
+         root=root,
+@@ -548,7 +561,12 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         (cdir / "settings.json").write_text(json.dumps(payload), encoding="utf-8")
+ 
+     def _capture_sandbox_settings(self) -> dict:
+-        """Run the sandboxed reviewer, returning what landed at <sandbox>/.claude/settings.json."""
++        """Run the sandboxed reviewer, returning what landed at <sandbox>/.claude/settings.json.
++
++        Against a fake host (:meth:`_fake_host`) unless the test set one up itself: since #935
++        every seed lists the operator's credential locations, and no test reads the CI host's."""
++        if getattr(self, "_host", None) is None:
++            self._fake_host()
+         (self.d / "patch.diff").write_text("x\n", encoding="utf-8")
+         (self.d / "check-gates.json").write_text("{}\n", encoding="utf-8")
+         seen: dict = {}
+@@ -582,7 +600,960 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self.assertIs(seen["content"]["sandbox"]["network"]["allowLocalBinding"], True)
+         # ONLY the loopback grant travels — the project's Edit/Write allow-list must not
+         # widen the reviewer's surface past what its `tools:` frontmatter grants.
+-        self.assertNotIn("permissions", seen["content"])
++        self.assertEqual(self._grants(seen["content"]),
++                         {"sandbox": {"network": {"allowLocalBinding": True}}})
++        # …and beside it, the harness's own credential deny (#935): deny rules only.
++        content = seen["content"]
++        self.assertTrue(self._deny_read(content))
++        self.assertTrue(self._env_entries(content))
++        self.assertEqual(set(content.get("permissions", {})), {"deny"})
++        self.assertIn("Read(//proc/**)", self._deny_rules(content))
++        self.assertFalse([r for r in self._deny_rules(content)
++                          if not r.startswith("Read(")])
++
++    def _grants(self, content: dict) -> dict:
++        """The seeded file with the harness's credential deny (#935) set aside: what is left is
++        exactly what was GRANTED, for the tests that pin the grant allow-list. The deny itself
++        is pinned by the `test_seed_*` cases below; here it is held to being deny-only — a
++        `filesystem` with nothing but `denyRead`, `credentials` with nothing but `deny`
++        entries, `permissions` with nothing but `Read(...)` denies — so no grant can hide in it.
++        """
++        content = json.loads(json.dumps(content))      # a copy; the caller's stays whole
++        sandbox = content.get("sandbox", {})
++        self.assertLessEqual(set(sandbox.pop("filesystem", {})), {"denyRead"})
++        credentials = sandbox.pop("credentials", {})
++        self.assertLessEqual(set(credentials), {"envVars"})
++        self.assertTrue(all(e.get("mode") == "deny" for e in credentials.get("envVars", [])))
++        permissions = content.pop("permissions", {})
++        self.assertLessEqual(set(permissions), {"deny"})
++        self.assertTrue(all(r.startswith("Read(") for r in permissions.get("deny", [])))
++        return content
++
++    # Lookups that come back empty, not KeyError, on a seed with no deny: the red leg then
++    # fails on the assertion that names the missing rule.
++    @staticmethod
++    def _deny_read(content: dict) -> list:
++        return content.get("sandbox", {}).get("filesystem", {}).get("denyRead", [])
++
++    @staticmethod
++    def _deny_rules(content: dict) -> list:
++        return content.get("permissions", {}).get("deny", [])
++
++    @staticmethod
++    def _env_entries(content: dict) -> list:
++        return content.get("sandbox", {}).get("credentials", {}).get("envVars", [])
++
++    # ---- #935: every seeded policy denies the operator's credentials ----------------------
++    # The brief's named minimum, written out HERE rather than read from `leaves`, so these
++    # tests pin the list itself and not whatever the code holds. (path under a home, is a dir)
++    _HOME_LOCATIONS = (
++        (".claude.json", False), (".codex", True), (".gemini", True), (".config/gh", True),
++        (".config/glab-cli", True), (".ssh", True), (".git-credentials", False),
++        (".config/git/credentials", False), (".netrc", False), (".aws", True), (".kube", True),
++        (".docker/config.json", False), (".dockercfg", False),
++        (".config/containers/auth.json", False), (".npmrc", False),
++        (".cargo/credentials.toml", False), (".cargo/credentials", False), (".pypirc", False),
++        (".gem/credentials", False), (".local/share/gem/credentials", False),
++        (".cache/huggingface/stored_tokens", False),
++        (".terraform.d/credentials.tfrc.json", False), (".terraformrc", False),
++        (".config/gcloud", True), (".azure", True),
++    )
++    # (variable, path under it, is a dir)
++    _VAR_LOCATIONS = (
++        ("CODEX_HOME", "", True), ("GH_CONFIG_DIR", "", True), ("XDG_CONFIG_HOME", "gh", True),
++        ("XDG_CONFIG_HOME", "glab-cli", True), ("XDG_CONFIG_HOME", "git/credentials", False),
++        ("XDG_CONFIG_HOME", "containers/auth.json", False), ("XDG_CONFIG_HOME", "gcloud", True),
++        ("GLAB_CONFIG_DIR", "", True), ("NETRC", "", False),
++        ("AWS_SHARED_CREDENTIALS_FILE", "", False), ("AWS_CONFIG_FILE", "", False),
++        ("AWS_WEB_IDENTITY_TOKEN_FILE", "", False),
++        ("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "", False),
++        ("DOCKER_CONFIG", "config.json", False), ("REGISTRY_AUTH_FILE", "", False),
++        ("XDG_RUNTIME_DIR", "containers/auth.json", False), ("NPM_CONFIG_USERCONFIG", "", False),
++        ("CARGO_HOME", "credentials.toml", False), ("CARGO_HOME", "credentials", False),
++        ("XDG_DATA_HOME", "gem/credentials", False), ("HF_HOME", "stored_tokens", False),
++        ("XDG_CACHE_HOME", "huggingface/stored_tokens", False),
++        ("TF_CLI_CONFIG_FILE", "", False), ("CLOUDSDK_CONFIG", "", True),
++        ("GOOGLE_APPLICATION_CREDENTIALS", "", False), ("AZURE_CONFIG_DIR", "", True),
++        ("AZURE_CLIENT_CERTIFICATE_PATH", "", False), ("AZURE_FEDERATED_TOKEN_FILE", "", False),
++    )
++    _CLAUDE_CONFIG_FILES = (".credentials.json", "settings.json", "settings.local.json",
++                            "history.jsonl", "daemon.json")
++    _CLAUDE_CONFIG_DIRS = ("file-history", "paste-cache", "session-env", "shell-snapshots",
++                           "sessions", "todos", "plans", "ide", "debug", "backups", "jobs",
++                           "daemon")
++    _DENIED_VARS = (
++        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
++        "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
++        "AWS_SESSION_TOKEN", "AWS_CONTAINER_AUTHORIZATION_TOKEN", "NPM_TOKEN",
++        "CARGO_REGISTRY_TOKEN", "DOCKER_AUTH_CONFIG", "SSH_AUTH_SOCK", "GH_TOKEN", "GITHUB_TOKEN",
++        "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
++        "ACTIONS_RUNTIME_TOKEN", "GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "GL_TOKEN",
++        "CI_JOB_TOKEN", "TWINE_PASSWORD", "GEM_HOST_API_KEY", "COMPOSER_AUTH", "HF_TOKEN",
++        "HUGGING_FACE_HUB_TOKEN", "VAULT_TOKEN", "AZURE_CLIENT_SECRET",
++        "AZURE_CLIENT_CERTIFICATE_PASSWORD", "AZURE_PASSWORD",
++    )
++
++    def _fake_host(self, **env: str) -> dict:
++        """Point every seed at a FAKE host for the rest of the test, never the CI host's own.
++
++        The environment is cleared (only PATH kept, so `git` still runs) and holds just
++        `HOME`, `CLAUDE_CONFIG_DIR` and ``env``. `HOME` is a symlink to the real home dir, so
++        every home location has two spellings; the password database says the real one. The
++        home's `.claude` holds the CLI's login, an entry the CLI's own list does not name, and
++        another session's `projects/` folder with its transcript — plus a folder whose name
++        carries pattern characters. `$CLAUDE_CONFIG_DIR` is a second config dir. Nothing
++        under the home but `.claude` exists: a missing location must still be denied."""
++        base = self.tmp.resolve() / "host"
++        real = base / "home"
++        claude = real / ".claude"
++        (claude / "projects" / "-tmp-old-session").mkdir(parents=True)
++        (claude / "projects" / "-tmp-old-session" / "f00d.jsonl").write_text("{}\n")
++        (claude / "projects" / "we[ir]d name").mkdir()
++        (claude / ".credentials.json").write_text("{}\n")
++        (claude / "statsig").mkdir()
++        link = base / "home-link"
++        link.symlink_to(real, target_is_directory=True)
++        config = base / "claude-config"
++        (config / "projects" / "-tmp-other").mkdir(parents=True)
++        self.enterContext(mock.patch.dict(os.environ, {
++            "PATH": os.environ.get("PATH", ""), "HOME": str(link),
++            "CLAUDE_CONFIG_DIR": str(config), **env}, clear=True))
++        self.enterContext(mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(real))))
++        self._host = {"base": base, "real": real, "link": link, "config": config}
++        return self._host
++
++    @staticmethod
++    def _as_written(path: Path | str) -> str:
++        """``path`` as a rule writes it: each glob character (`* ? [ ] { } \\`) as `?`, every
++        other character as it is. (A NAME read off the disk is written stricter, per the brief;
++        the tests that read one spell its rule out.) The identity on every path these tests
++        build under an ordinary temp dir; the two path-character cases pin it."""
++        return re.sub(r"[][*?{}\\]", "?", str(path))
++
++    @staticmethod
++    def _rule_covers(rule: str, path: Path | str) -> bool:
++        """Whether the Read rule ``rule`` could match ``path``, read generously: `*` and `?`
++        match across `/` too, case is not told apart, a rule matches everything under what it
++        names, and it matches through its "physical twin" too — Claude Code 2.1.322 applies
++        each rule again with the part before its first wildcard resolved through symlinks. A
++        rule that misses here misses under any stricter reading, the vendor's included. Like
++        the vendor's, a `?` is one UTF-16 code unit, so a character above U+FFFF takes two.
++        A rule for `/`, or one whose twin is `/` (it names a link to the root), covers every
++        path."""
++        pattern = rule[len("Read(/"):-1].removesuffix("/**").rstrip("/")
++        parts = pattern.split("/")
++        cut = next((i for i, part in enumerate(parts) if "*" in part or "?" in part),
++                   len(parts))
++        twins = [pattern] + (["/".join([os.path.realpath("/".join(parts[:cut])).rstrip("/"),
++                                        *parts[cut:]])]
++                             if cut > 1 else [])
++        return any(re.fullmatch("".join(".*" if c == "*" else "." if c == "?" else re.escape(c)
++                                        for c in _js_units(twin)) + "(/.*)?",
++                                _js_units(str(path)), re.IGNORECASE)
++                   for twin in twins)
++
++    def _covering(self, deny: list, path: Path) -> list:
++        """The Read rules in ``deny`` that could match ``path`` (:meth:`_rule_covers`)."""
++        return [rule for rule in deny if self._rule_covers(rule, path)]
++
++    def _assert_denied(self, content: dict, path: Path, is_dir: bool) -> None:
++        """``path`` is denied to the leaf's commands AND to its Read tool, absolute, in the
++        spelling given (here) — callers pass each spelling they need."""
++        written = self._as_written(path)
++        rule = f"Read(/{written}/**)" if is_dir else f"Read(/{written})"
++        self.assertIn(written, self._deny_read(content))
++        self.assertIn(rule, self._deny_rules(content))
++
++    def test_seed_denies_every_named_credential_location_under_the_home(self) -> None:
++        # (b) The exemption seed — written AND enabled on this code — lists each named home
++        # location in `denyRead` and as a Read deny, in the given (`$HOME`, a symlink) and the
++        # resolved spelling, whether or not it exists; the containers logins under /run always;
++        # and `Read(//proc/**)`, written to `permissions.deny` only (the brief). Whether Claude
++        # Code then hides `/proc` from the commands as well is the live check's to settle. Red
++        # before #935: no `filesystem`, no `Read(...)`.
++        h = self._fake_host()
++        self._exempt("cargo xtask fdb-conformance")
++        content = self._capture_sandbox_settings()["content"]
++        for rel, is_dir in self._HOME_LOCATIONS:
++            for home in (h["link"], h["real"]):
++                with self.subTest(home=str(home), location=rel):
++                    self.assertFalse((home / rel).exists())     # missing, and denied anyway
++                    self._assert_denied(content, home / rel, is_dir)
++        uid = os.getuid()
++        for path in (f"/run/user/{uid}/containers/auth.json", f"/run/containers/{uid}/auth.json"):
++            self._assert_denied(content, Path(path), False)     # no $XDG_RUNTIME_DIR set
++        self.assertIn("Read(//proc/**)", self._deny_rules(content))
++        self.assertFalse([p for p in self._deny_read(content)
++                          if p == "/proc" or p.startswith("/proc/")])   # not in `denyRead`
++        self.assertTrue(all(os.path.isabs(p) for p in self._deny_read(content)))
++
++    def test_seed_denies_the_locations_the_variables_name(self) -> None:
++        # (b) A variable-named location is denied when the variable is set and non-empty —
++        # each `$KUBECONFIG` entry too — and an empty one names nothing (it is not the cwd).
++        base = self.tmp.resolve() / "vars"
++        env = {var: str(base / var) for var, _, _ in self._VAR_LOCATIONS}
++        env["KUBECONFIG"] = os.pathsep.join([str(base / "kube-a"), str(base / "kube-b")])
++        h = self._fake_host(**env)
++        self._exempt("cargo xtask fdb-conformance")
++        content = self._capture_sandbox_settings()["content"]
++        for var, under, is_dir in self._VAR_LOCATIONS:
++            with self.subTest(var=var, under=under):
++                self._assert_denied(content, base / var / under if under else base / var,
++                                    is_dir)
++        for entry in ("kube-a", "kube-b"):
++            self._assert_denied(content, base / entry, False)
++        with mock.patch.dict(os.environ, {"GH_CONFIG_DIR": "", "NETRC": ""}):
++            content = self._capture_sandbox_settings()["content"]
++        deny_read = self._deny_read(content)
++        self.assertNotIn(self._as_written(os.getcwd()), deny_read)
++        self.assertNotIn(self._as_written(base / "GH_CONFIG_DIR"), deny_read)
++        self.assertIn(self._as_written(h["real"] / ".netrc"), deny_read)  # the default still is
++
++    def test_seed_denies_a_variable_path_with_a_tilde_or_a_variable_where_it_expands(
++            self) -> None:
++        # (b) A value with a literal `~` or `$VAR` in it — a systemd `Environment=` line, a
++        # `docker --env-file` or a quoted `.env` export leaves it unexpanded — names the file a
++        # tool that expands it reads: botocore runs `expandvars` then `expanduser` on its file
++        # paths, npm expands a leading `~/`. So that spelling is denied, in both home
++        # spellings, beside the value as written (a tool that takes it literally reads it
++        # against its cwd). Each `$KUBECONFIG` entry the same. Red on round 5's code, which
++        # denied only `<cwd>/~/work/aws-creds`, and `aws` in the re-run read the real file.
++        h = self._fake_host(
++            AWS_SHARED_CREDENTIALS_FILE="~/work/aws-creds",
++            GOOGLE_APPLICATION_CREDENTIALS="$HOME/keys/sa.json",
++            GH_CONFIG_DIR="${HOME}/gh-alt", DOCKER_CONFIG="~/docker-alt",
++            KUBECONFIG=os.pathsep.join(["~/kube/a", "$HOME/kube/b"]))
++        self._exempt("cargo xtask fdb-conformance")
++        content = self._capture_sandbox_settings()["content"]
++        for rel, is_dir in (("work/aws-creds", False), ("keys/sa.json", False),
++                            ("gh-alt", True), ("docker-alt/config.json", False),
++                            ("kube/a", False), ("kube/b", False)):
++            for home in (h["link"], h["real"]):
++                with self.subTest(home=str(home), location=rel):
++                    self._assert_denied(content, home / rel, is_dir)
++        for literal in ("~/work/aws-creds", "$HOME/keys/sa.json", "~/kube/a"):
++            with self.subTest(as_written=literal):
++                self._assert_denied(content, Path.cwd() / literal, False)
++
++    def test_seed_still_denies_a_variable_that_names_the_home_entry_by_entry(self) -> None:
++        # (b) Fail closed: a path a variable names is a credential location on the operator's
++        # own word, even when it is the home itself (`$GH_CONFIG_DIR` set to it: `gh` keeps
++        # `hosts.yml` there). Unlike a LINK to the home, which the walk passes by, it is
++        # denied: whole to the commands, and entry by entry to the Read tool, so its login is
++        # refused while the config dir in it keeps its own rules and the leaf its outputs.
++        h = self._fake_host()
++        (h["real"] / "hosts.yml").write_text("not a token\n")
++        self._exempt("cargo xtask fdb-conformance")
++        with mock.patch.dict(os.environ, {"GH_CONFIG_DIR": str(h["link"])}):
++            content = self._capture_sandbox_settings()["content"]
++        deny_read, deny = self._deny_read(content), self._deny_rules(content)
++        for home in (h["link"], h["real"]):
++            with self.subTest(home=str(home)):
++                self.assertIn(self._as_written(home), deny_read)
++                self.assertIn(f"Read(/{self._as_written(home)}/hosts.yml)", deny)
++                self.assertEqual(self._covering(deny, home / ".claude" / self._LEAF_OUTPUT), [])
++
++    def test_seed_denies_the_claude_config_dir_whole_to_commands_and_by_entry_to_read(
++            self) -> None:
++        # (b) `~/.claude` and `$CLAUDE_CONFIG_DIR`: whole in `denyRead`; to the Read tool the
++        # CLI's own names (existing or not) and every entry there now, `projects` never whole —
++        # its existing folders by name and the session history by pattern — so the leaf's
++        # own session folder, made after the seed, keeps its `tool-results/` readable.
++        h = self._fake_host()
++        self._exempt("cargo xtask fdb-conformance")
++        content = self._capture_sandbox_settings()["content"]
++        deny = self._deny_rules(content)
++        for given in (h["link"] / ".claude", h["real"] / ".claude", h["config"]):
++            config = self._as_written(given)
++            with self.subTest(config=config):
++                self.assertIn(config, self._deny_read(content))
++                self.assertNotIn(f"Read(/{config}/**)", deny)
++                for name in self._CLAUDE_CONFIG_FILES:
++                    self.assertIn(f"Read(/{config}/{name})", deny)
++                for name in self._CLAUDE_CONFIG_DIRS:
++                    self.assertIn(f"Read(/{config}/{name}/**)", deny)
++                projects = f"{config}/projects"
++                self.assertNotIn(f"Read(/{projects}/**)", deny)
++                self.assertNotIn(f"Read(/{projects})", deny)
++                under = sorted(r for r in deny if r.startswith(f"Read(/{projects}/"))
++                existing = (["-tmp-other"] if given == h["config"]
++                            else ["-tmp-old-session", "we?ir?d?name"])
++                self.assertEqual(under, sorted(
++                    [f"Read(/{projects}/{name}/**)" for name in existing]
++                    + [f"Read(/{projects}/*/*.jsonl)", f"Read(/{projects}/*/*/subagents/**)",
++                       f"Read(/{projects}/*/memory/**)"]))
++        for given in (h["link"] / ".claude", h["real"] / ".claude"):
++            self.assertIn(f"Read(/{self._as_written(given)}/statsig/**)", deny)  # there now
++
++    def test_seed_denies_where_a_link_in_a_denied_directory_points(self) -> None:
++        # (b) Both spellings hold INSIDE a denied directory too. The CLI's login linked to a
++        # file elsewhere, `projects` moved to another disk and linked back, a session folder
++        # in it linked from a third place, a key linked into `~/.ssh`: denying the directory
++        # hides each link, not what it points at, which the leaf's commands and its Read tool
++        # could still open by its own path. So each target is denied too, and the moved
++        # `projects` the way `projects` is: to the Read tool folder by folder and by pattern,
++        # never whole, so the leaf's own session folder made there during the run stays
++        # readable. Red on round 1's code, which resolved the config dir but not its entries.
++        h = self._fake_host()
++        claude, data = h["real"] / ".claude", h["base"] / "data"
++        login = data / "secret" / "cred.json"
++        login.parent.mkdir(parents=True)
++        login.write_text("{}\n")
++        (claude / ".credentials.json").unlink()
++        (claude / ".credentials.json").symlink_to(login)
++        moved = data / "cc-projects"
++        (claude / "projects").rename(moved)
++        (claude / "projects").symlink_to(moved, target_is_directory=True)
++        linked_session = data / "old-session"
++        linked_session.mkdir()
++        (moved / "-tmp-linked").symlink_to(linked_session, target_is_directory=True)
++        key = data / "keys" / "id_ed25519"
++        key.parent.mkdir()
++        key.write_text("not a key\n")
++        (h["real"] / ".ssh").mkdir()
++        (h["real"] / ".ssh" / "id_ed25519").symlink_to(key)
++        self._exempt("cargo xtask fdb-conformance")
++        content = self._capture_sandbox_settings()["content"]
++        deny = self._deny_rules(content)
++        self._assert_denied(content, login, False)
++        self._assert_denied(content, key, False)
++        self._assert_denied(content, linked_session, True)
++        projects = self._as_written(moved)
++        self.assertIn(projects, self._deny_read(content))       # whole, to the commands
++        self.assertNotIn(f"Read(/{projects}/**)", deny)
++        self.assertNotIn(f"Read(/{projects})", deny)
++        self.assertEqual(
++            sorted(r for r in deny if r.startswith(f"Read(/{projects}/")),
++            sorted([f"Read(/{projects}/{name}/**)"
++                    for name in ("-tmp-old-session", "-tmp-linked", "we?ir?d?name")]
++                   + [f"Read(/{projects}/*/*.jsonl)", f"Read(/{projects}/*/*/subagents/**)",
++                      f"Read(/{projects}/*/memory/**)"]))
++        for given in (h["link"] / ".claude", claude):          # the links' own spellings too
++            config = self._as_written(given)
++            self.assertIn(f"Read(/{config}/.credentials.json)", deny)
++            self.assertIn(f"Read(/{config}/projects/-tmp-linked/**)", deny)
++            self.assertNotIn(f"Read(/{config}/projects/**)", deny)
++
++    # Paths a leaf reads that no credential rule may take: a tool, the inputs in its temp cwd,
++    # an ordinary file in the home (the target often sits there).
++    def _ordinary(self, h: dict) -> list:
++        return [Path("/usr/bin/env"), self.tmp.resolve() / "pdca-review-leaf" / "brief.md",
++                h["real"] / "src" / "main.py"]
++
++    def test_seed_does_not_deny_a_link_to_root_or_to_a_home_where_it_points(self) -> None:
++        # (b) A link in a denied directory to `/` (`~/.ssh/r`), to the home (`~/.ssh/h`) or to
++        # a directory holding it (`~/.ssh/up`) is left out, with a warning. Denied where it
++        # points, it would take every file there from the leaf — its toolchain, the target,
++        # the inputs in its cwd — and the credential locations it holds are denied under their
++        # own names anyway. `~/.ssh` itself stays denied, and a link to an ordinary place is
++        # still followed. Red on round 5's code, which put `/` in `denyRead` and wrote
++        # `Read(///**)`, refusing the leaf's commands and its Read tool every file.
++        h = self._fake_host()
++        ssh = h["real"] / ".ssh"
++        ssh.mkdir()
++        (ssh / "r").symlink_to("/", target_is_directory=True)
++        (ssh / "h").symlink_to(h["link"], target_is_directory=True)
++        (ssh / "up").symlink_to(h["base"], target_is_directory=True)
++        key = h["base"] / "keys" / "id_ed25519"
++        key.parent.mkdir()
++        key.write_text("not a key\n")
++        (ssh / "id_ed25519").symlink_to(key)
++        self._exempt("cargo xtask fdb-conformance")
++        err = io.StringIO()
++        with redirect_stderr(err):
++            content = self._capture_sandbox_settings()["content"]
++        deny_read, deny = self._deny_read(content), self._deny_rules(content)
++        for target in ("/", h["real"], h["link"], h["base"]):
++            with self.subTest(target=str(target)):
++                self.assertNotIn(self._as_written(target), deny_read)
++        for path in self._ordinary(h):
++            with self.subTest(ordinary=str(path)):
++                self.assertEqual(self._covering(deny, path), [])
++        with self.subTest(deny_read="only the fake host and /run"):
++            self.assertEqual([p for p in deny_read if not p.startswith(str(h["base"]))
++                              and not p.startswith("/run/")], [])
++        for home in (h["link"], h["real"]):
++            self._assert_denied(content, home / ".ssh", True)
++        self._assert_denied(content, key, False)            # an ordinary link is still followed
++        for name in ("r", "h", "up"):
++            self.assertIn(f"{ssh / name} links to", err.getvalue())
++
++    def test_seed_writes_a_pattern_character_in_a_path_as_a_wildcard(self) -> None:
++        # (b) The vendor reads a path that holds a glob character as a pattern, so in every
++        # path — a home, a path a variable names, a `$KUBECONFIG` entry — each of
++        # `* ? [ ] { } \` is written as `?`. Written raw, `home[1]` is a character class that
++        # matches `home1`, never the real `home[1]`; written `home?1?`, the rule matches it.
++        h = self._fake_host()
++        odd = h["base"] / "odd"
++        home = odd / "home[1]"
++        (home / ".ssh").mkdir(parents=True)
++        with mock.patch.dict(os.environ, {"HOME": str(home), "GH_CONFIG_DIR": str(odd / "gh{x}"),
++                                          "KUBECONFIG": str(odd / "kube*")}):
++            self._exempt("cargo xtask fdb-conformance")
++            content = self._capture_sandbox_settings()["content"]
++        deny_read, deny = self._deny_read(content), self._deny_rules(content)
++        written = f"{self._as_written(odd)}/home?1?"
++        for path, rule in ((f"{written}/.ssh", f"Read(/{written}/.ssh/**)"),
++                           (f"{written}/.claude.json", f"Read(/{written}/.claude.json)"),
++                           (f"{self._as_written(odd)}/gh?x?",
++                            f"Read(/{self._as_written(odd)}/gh?x?/**)"),
++                           (f"{self._as_written(odd)}/kube?",
++                            f"Read(/{self._as_written(odd)}/kube?)")):
++            with self.subTest(path=path):
++                self.assertIn(path, deny_read)
++                self.assertIn(rule, deny)
++        self.assertIn(f"{written}/.claude", deny_read)
++        self.assertIn(f"Read(/{written}/.claude/.credentials.json)", deny)
++        # No path in the file carries a pattern of its own: no `[ ] { } \` anywhere, no `*`
++        # in `denyRead`, and in a Read rule only the `*` of `/**` and of the session-history
++        # patterns (longest first, so `…/subagents/**)` is not cut at its `/**)`).
++        tails = ("/*/*/subagents/**)", "/*/memory/**)", "/*/*.jsonl)", "/**)")
++        for path in deny_read:
++            self.assertNotRegex(path, r"[][{}\\*]")
++        for rule in deny:
++            head = next((rule[:-len(t)] for t in tails if rule.endswith(t)), rule)
++            self.assertNotRegex(head, r"[][{}\\*]")
++        # …and as a glob the written spelling matches the real path, where the raw one misses.
++        self.assertTrue(fnmatch.fnmatchcase(str(home / ".ssh"), f"{written}/.ssh"))
++        self.assertFalse(fnmatch.fnmatchcase(str(home / ".ssh"), str(home / ".ssh")))
++
++    def test_seed_writes_an_ordinary_character_in_a_path_as_it_is(self) -> None:
++        # (b) Only a glob character is rewritten. A space, `@`, `+`, `~` or `,` in a home or
++        # in a path a variable names is written as it is, so the vendor keeps reading the path
++        # as a literal path — the handling the by-hand check (h) runs — not as a glob, whose
++        # branch skips a link that does not resolve and denies a directory only where it finds
++        # files in it. (An SSSD home is `/home/jdoe@corp.example`.) Red on round 2's code,
++        # which wrote every such character as `?`.
++        h = self._fake_host()
++        odd = h["base"] / "odd"
++        home = odd / "jdoe@corp.example"
++        (home / ".claude" / "projects" / "-tmp-old").mkdir(parents=True)
++        gh = odd / "john smith" / "gh+1~,x"
++        with mock.patch.dict(os.environ, {"HOME": str(home), "GH_CONFIG_DIR": str(gh)}):
++            self._exempt("cargo xtask fdb-conformance")
++            content = self._capture_sandbox_settings()["content"]
++        deny_read, deny = self._deny_read(content), self._deny_rules(content)
++        for path, is_dir in ((home / ".ssh", True), (home / ".netrc", False),
++                             (home / ".claude.json", False), (gh, True)):
++            with self.subTest(path=str(path)):
++                self._assert_denied(content, path, is_dir)
++                self.assertIn(str(path), deny_read)                 # written as it is
++        claude = self._as_written(home / ".claude")
++        self.assertIn(claude, deny_read)
++        self.assertIn(f"Read(/{claude}/.credentials.json)", deny)
++        self.assertIn(f"Read(/{claude}/projects/-tmp-old/**)", deny)
++        self.assertIn(f"Read(/{claude}/projects/*/*.jsonl)", deny)
++        # Nothing under those two paths is written with a `?`.
++        self.assertEqual([p for p in deny_read + deny
++                          if (str(home) in p or str(gh) in p) and "?" in p], [])
++
++    def test_seed_denies_all_of_projects_when_it_cannot_be_listed(self) -> None:
++        # (b) Fail closed: a `projects` that exists but cannot be listed may hold any number
++        # of other sessions' folders, none of which can be told from the leaf's own, so the
++        # Read tool is denied all of it, plain and `/**` — whether `projects` is a file or a
++        # directory the harness may not list (root lists one anyway, so that leg needs a
++        # non-root run). The listable `projects` beside it is still denied folder by folder.
++        h = self._fake_host()
++        projects = h["config"] / "projects"
++        shutil.rmtree(projects)
++        projects.write_text("not a directory\n")
++        self._exempt("cargo xtask fdb-conformance")
++        cases = [("a file", self._capture_sandbox_settings()["content"])]
++        if os.geteuid() != 0:
++            projects.unlink()
++            (projects / "-tmp-other").mkdir(parents=True)
++            projects.chmod(0)
++            try:
++                cases.append(("a directory it may not list",
++                              self._capture_sandbox_settings()["content"]))
++            finally:
++                projects.chmod(0o755)
++        written = self._as_written(projects)
++        listable = self._as_written(h["real"] / ".claude" / "projects")
++        for case, content in cases:
++            with self.subTest(projects=case):
++                deny = self._deny_rules(content)
++                self.assertIn(f"Read(/{written})", deny)
++                self.assertIn(f"Read(/{written}/**)", deny)
++                self.assertIn(f"Read(/{written}/*/*.jsonl)", deny)
++                self.assertNotIn(f"Read(/{listable}/**)", deny)
++                self.assertIn(f"Read(/{listable}/-tmp-old-session/**)", deny)
++
++    # Where the CLI saves one of the LEAF's oversized outputs, under a config dir: a folder
++    # named after the leaf's fresh temp cwd, so made only once the leaf runs.
++    _LEAF_OUTPUT = "projects/-tmp-pdca-review-leaf/0b1e2c3d/tool-results/toolu_01.txt"
++
++    def _profiles(self, h: dict) -> Path:
++        """A profile layout inside the fake home's `.claude`: `profiles/work`, a config dir
++        with its own login and another session's folder; `profiles/personal`, another
++        profile's login; and a file beside them. Returns `profiles`."""
++        profiles = h["real"] / ".claude" / "profiles"
++        (profiles / "work" / "projects" / "-tmp-old-work").mkdir(parents=True)
++        (profiles / "work" / "projects" / "-tmp-old-work" / "5e55.jsonl").write_text("{}\n")
++        (profiles / "work" / ".credentials.json").write_text("{}\n")
++        (profiles / "personal").mkdir()
++        (profiles / "personal" / ".credentials.json").write_text("{}\n")
++        (profiles / "notes.txt").write_text("x\n")
++        return profiles
++
++    def test_seed_leaves_a_config_dir_inside_another_to_its_own_rules(self) -> None:
++        # (b) The leaf can still Read its own saved output when `$CLAUDE_CONFIG_DIR` sits
++        # inside `~/.claude` — a profile layout, `~/.claude/profiles/work`: no rule of the
++        # outer dir covers the inner one. `profiles` is denied entry by entry instead, so the
++        # profile and the file beside `work` stay denied, and `work` keeps its own rules. The
++        # same when `profiles` is a link out of `~/.claude` (its target is opened up the same
++        # way), and for an inner dir in a folder of `projects`. Red on round 2's code, which
++        # denied `~/.claude/profiles/**` whole.
++        h = self._fake_host()
++        profiles = self._profiles(h)
++        self._exempt("cargo xtask fdb-conformance")
++        w = self._as_written
++        work = h["link"] / ".claude" / "profiles" / "work"
++        # As given, and through the real home: resolved, until `profiles` is a link below.
++        inner = (work, h["real"] / ".claude" / "profiles" / "work")
++
++        def seed(config: Path) -> tuple[list, list]:
++            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(config)}):
++                content = self._capture_sandbox_settings()["content"]
++            return self._deny_read(content), self._deny_rules(content)
++
++        covering = self._covering
++        deny_read, deny = seed(work)
++        for spelling in inner:
++            with self.subTest(layout="profiles a directory", inner=str(spelling)):
++                self.assertEqual(covering(deny, spelling / self._LEAF_OUTPUT), [])
++                self.assertIn(w(spelling), deny_read)
++                self.assertIn(f"Read(/{w(spelling)}/.credentials.json)", deny)
++                self.assertIn(f"Read(/{w(spelling)}/projects/-tmp-old-work/**)", deny)
++                self.assertTrue(covering(deny, spelling / "projects/-tmp-old-work/5e55.jsonl"))
++        for home in (h["link"], h["real"]):
++            outer = w(home / ".claude" / "profiles")
++            with self.subTest(layout="profiles a directory", outer=outer):
++                self.assertIn(w(home / ".claude"), deny_read)
++                self.assertNotIn(f"Read(/{outer}/**)", deny)
++                self.assertNotIn(f"Read(/{outer}/work/**)", deny)
++                self.assertIn(f"Read(/{outer}/personal/**)", deny)
++                self.assertIn(f"Read(/{outer}/notes.txt)", deny)
++
++        data = h["base"] / "data" / "profiles"         # moved to another disk, linked back
++        data.parent.mkdir()
++        profiles.rename(data)
++        profiles.symlink_to(data, target_is_directory=True)
++        deny_read, deny = seed(work)
++        for spelling in (*inner, data / "work"):
++            with self.subTest(layout="profiles linked out", inner=str(spelling)):
++                self.assertEqual(covering(deny, spelling / self._LEAF_OUTPUT), [])
++        self.assertIn(w(data), deny_read)                      # whole, to the commands
++        self.assertNotIn(f"Read(/{w(data)}/**)", deny)
++        self.assertIn(f"Read(/{w(data)}/personal/**)", deny)
++        self.assertIn(f"Read(/{w(data)}/notes.txt)", deny)
++        self.assertIn(f"Read(/{w(data)}/work/.credentials.json)", deny)
++        self.assertTrue(covering(deny, data / "personal" / ".credentials.json"))
++
++        session = h["link"] / ".claude" / "projects" / "-tmp-old-session"
++        (session / "cfg" / "projects").mkdir(parents=True)
++        deny_read, deny = seed(session / "cfg")
++        for home in (h["link"], h["real"]):
++            folder = home / ".claude" / "projects" / "-tmp-old-session"
++            with self.subTest(layout="in a projects folder", folder=str(folder)):
++                self.assertEqual(covering(deny, folder / "cfg" / self._LEAF_OUTPUT), [])
++                self.assertNotIn(f"Read(/{w(folder)}/**)", deny)
++                self.assertIn(f"Read(/{w(folder)}/f00d.jsonl)", deny)
++
++    def test_seed_denies_a_dir_holding_a_config_dir_whole_when_it_cannot_be_listed(
++            self) -> None:
++        # (b) Fail closed: a directory that holds a config dir but cannot be listed (here
++        # `profiles` at mode 0311, passable but not listable) has entries the policy cannot
++        # name, so the Read tool is denied all of it, the inner dir's saved outputs with it.
++        # The inner dir's own rules are still written. Root lists it anyway.
++        if os.geteuid() == 0:
++            self.skipTest("root lists a directory whatever its mode")
++        h = self._fake_host()
++        profiles = self._profiles(h)
++        self._exempt("cargo xtask fdb-conformance")
++        work = h["link"] / ".claude" / "profiles" / "work"
++        profiles.chmod(0o311)
++        try:
++            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(work)}):
++                deny = self._deny_rules(self._capture_sandbox_settings()["content"])
++        finally:
++            profiles.chmod(0o755)
++        for home in (h["link"], h["real"]):
++            self.assertIn(f"Read(/{self._as_written(home / '.claude' / 'profiles')}/**)", deny)
++        self.assertIn(f"Read(/{self._as_written(work)}/.credentials.json)", deny)
++
++    def test_seed_keeps_the_active_profile_clear_of_a_rule_written_for_a_sibling(
++            self) -> None:
++        # (b) Claude Code matches a Read rule as a pattern, case aside (2.1.322: gitignore
++        # rules, matched case-insensitively), so a rule written for a SIBLING of the active
++        # config dir can match the active one: `prod@us`, a name read off the disk and so
++        # written `prod?us`, matches `prod-us`, and so does `PROD-US`. Denied whole, the sibling
++        # would refuse the leaf the outputs it saves under `prod-us/projects`. It is denied
++        # entry by entry instead, so its login and its sessions stay denied. Red on round 3's
++        # code, which compared the sibling's path, not the rule written for it.
++        h = self._fake_host()
++        profiles = h["real"] / ".claude" / "profiles"
++        (profiles / "prod-us" / "projects" / "-tmp-old-prod").mkdir(parents=True)
++        (profiles / "prod-us" / ".credentials.json").write_text("{}\n")
++        self._exempt("cargo xtask fdb-conformance")
++        active = h["link"] / ".claude" / "profiles" / "prod-us"
++        for sibling, written in (("prod@us", "prod?us"), ("PROD-US", "PROD-US")):
++            with self.subTest(sibling=sibling):
++                if (profiles / sibling).exists():
++                    self.skipTest("a case-blind filesystem: `PROD-US` is `prod-us` there")
++                (profiles / sibling / "projects" / "-tmp-old-other").mkdir(parents=True)
++                (profiles / sibling / ".credentials.json").write_text("{}\n")
++                try:
++                    with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(active)}):
++                        deny = self._deny_rules(self._capture_sandbox_settings()["content"])
++                finally:
++                    shutil.rmtree(profiles / sibling)
++                for spelling in (active, profiles / "prod-us"):
++                    self.assertEqual(self._covering(deny, spelling / self._LEAF_OUTPUT), [])
++                for home in (h["link"], h["real"]):
++                    other = f"{self._as_written(home / '.claude' / 'profiles')}/{written}"
++                    self.assertNotIn(f"Read(/{other}/**)", deny)
++                    self.assertIn(f"Read(/{other}/.credentials.json)", deny)
++                    self.assertIn(f"Read(/{other}/projects/-tmp-old-other/**)", deny)
++
++    def test_seed_keeps_a_config_dir_clear_of_a_rule_applied_through_a_link(self) -> None:
++        # (b) Claude Code applies each Read rule twice: as written, and as its "physical twin",
++        # the part before its first wildcard resolved through symlinks (2.1.322). Here `$HOME`
++        # is a link and `$CLAUDE_CONFIG_DIR` names the real path, so a rule written for
++        # `<link>/.claude/profiles` is applied to `<real home>/.claude/profiles` too, which
++        # holds the active config dir. That entry is denied entry by entry by the link as well,
++        # so the other profile and the file beside it stay denied. Red on round 3's code, which
++        # wrote `Read(//<link>/.claude/profiles/**)`.
++        h = self._fake_host()
++        self._profiles(h)
++        self._exempt("cargo xtask fdb-conformance")
++        work = h["real"] / ".claude" / "profiles" / "work"
++        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(work)}):
++            deny = self._deny_rules(self._capture_sandbox_settings()["content"])
++        for spelling in (work, h["link"] / ".claude" / "profiles" / "work"):
++            with self.subTest(inner=str(spelling)):
++                self.assertEqual(self._covering(deny, spelling / self._LEAF_OUTPUT), [])
++        for home in (h["link"], h["real"]):
++            outer = self._as_written(home / ".claude" / "profiles")
++            with self.subTest(outer=outer):
++                self.assertNotIn(f"Read(/{outer}/**)", deny)
++                self.assertIn(f"Read(/{outer}/personal/**)", deny)
++                self.assertIn(f"Read(/{outer}/notes.txt)", deny)
++        self.assertIn(f"Read(/{self._as_written(work)}/.credentials.json)", deny)
++
++    def test_seed_denies_whole_what_reaches_a_config_dir_but_cannot_be_opened_up(
++            self) -> None:
++        # (b) Fail closed: a path whose rule would reach the active config dir's `projects`
++        # but that has no entries to deny one by one — a FILE `prod@us` (written `prod?us`)
++        # beside an active `prod-us`; a `$GH_CONFIG_DIR` holding `$CLAUDE_CONFIG_DIR`, neither
++        # made yet — is denied whole, the leaf's own saved outputs with it. A credential
++        # location that does not exist is still listed. The second is red on round 3's code,
++        # which wrote no Read rule at all for a missing directory that held a config dir.
++        h = self._fake_host()
++        profiles = h["real"] / ".claude" / "profiles"
++        (profiles / "prod-us" / "projects").mkdir(parents=True)
++        (profiles / "prod@us").write_text("not a directory\n")
++        active = h["link"] / ".claude" / "profiles" / "prod-us"
++        gh = h["base"] / "gh"
++        self._exempt("cargo xtask fdb-conformance")
++        for case, env in (("a file", {"CLAUDE_CONFIG_DIR": str(active)}),
++                          ("missing", {"CLAUDE_CONFIG_DIR": str(gh / "claude"),
++                                       "GH_CONFIG_DIR": str(gh)})):
++            with self.subTest(case=case), mock.patch.dict(os.environ, env):
++                content = self._capture_sandbox_settings()["content"]
++                deny_read, deny = self._deny_read(content), self._deny_rules(content)
++                if case == "a file":
++                    for home in (h["link"], h["real"]):
++                        other = f"{self._as_written(home / '.claude' / 'profiles')}/prod?us"
++                        self.assertIn(f"Read(/{other})", deny)
++                else:
++                    self.assertFalse(gh.exists())
++                    self.assertIn(self._as_written(gh), deny_read)
++                    self.assertIn(f"Read(/{self._as_written(gh)}/**)", deny)
++
++    # How long a seed may take before a test calls it hung. One takes milliseconds here.
++    _SEED_SECONDS = 10
++
++    def _seed_in_bounded_time(self) -> dict:
++        """The seeded policy (:meth:`_capture_sandbox_settings`), failing the test when the
++        seed runs past :data:`_SEED_SECONDS` instead of hanging the suite (where the platform
++        has SIGALRM and this is the main thread; elsewhere it just runs). The alarm's
++        exception is no `Exception` at all, so the seed's own fallback, which takes any
++        `Exception`, cannot swallow it."""
++
++        class Hung(BaseException):
++            pass
++
++        def hung(signum, frame):
++            raise Hung
++
++        try:
++            previous = signal.signal(signal.SIGALRM, hung)
++        except (AttributeError, ValueError):     # no SIGALRM here, or not the main thread
++            return self._capture_sandbox_settings()["content"]
++        signal.alarm(self._SEED_SECONDS)
++        try:
++            return self._capture_sandbox_settings()["content"]
++        except Hung:
++            self.fail(f"the seed was still running after {self._SEED_SECONDS}s")
++        finally:
++            signal.alarm(0)
++            signal.signal(signal.SIGALRM, previous)
++
++    def test_seed_stops_at_a_link_back_to_a_config_dir(self) -> None:
++        # (b) A link inside a config dir that leads back to a config dir — `~/.claude/alias-0`
++        # to `~/.claude` by its real path, `alias-1` to it as `.`, and one in
++        # `$CLAUDE_CONFIG_DIR` to `~/.claude` by the symlinked home — IS that config dir,
++        # known by where it resolves. It gets no rule of its own: the config dir's own rules
++        # deny what it holds, and Claude Code checks a path it reads in its resolved spelling
++        # too. So the seed is written, the logins stay denied, and the leaf can still read its
++        # own saved outputs. Red on round 4's code, which walked the config dir again through
++        # each link, without end once there were two.
++        h = self._fake_host()
++        claude = h["real"] / ".claude"
++        (claude / "alias-0").symlink_to(claude, target_is_directory=True)
++        (claude / "alias-1").symlink_to(".", target_is_directory=True)
++        (h["config"] / "home-claude").symlink_to(h["link"] / ".claude",
++                                                 target_is_directory=True)
++        self._exempt("cargo xtask fdb-conformance")
++        deny = self._deny_rules(self._seed_in_bounded_time())
++        for config in (h["link"] / ".claude", claude, h["config"]):
++            with self.subTest(config=str(config)):
++                self.assertIn(f"Read(/{self._as_written(config)}/.credentials.json)", deny)
++                self.assertEqual(self._covering(deny, config / self._LEAF_OUTPUT), [])
++        for link in (claude / "alias-0", claude / "alias-1", h["link"] / ".claude" / "alias-0",
++                     h["config"] / "home-claude"):
++            with self.subTest(link=str(link)):
++                self.assertEqual([r for r in deny if f"{self._as_written(link)}/" in r], [])
++                # What it holds is denied where it resolves, which the Read tool checks too.
++                self.assertTrue(self._covering(
++                    deny, Path(os.path.realpath(link / ".credentials.json"))))
++                self.assertTrue(self._covering(
++                    deny, Path(os.path.realpath(link / "projects" / "-tmp-old-session"
++                                                / "f00d.jsonl"))))
++
++    def test_seed_stops_at_a_link_back_to_a_directory_it_is_opening_up(self) -> None:
++        # (b) The same for a link back to a directory the policy is opening up entry by entry
++        # rather than to a config dir: `profiles` (it holds the active config dir) linked from
++        # inside itself, a `projects` linked from inside itself, and a `$GH_CONFIG_DIR` that
++        # holds `$CLAUDE_CONFIG_DIR` linked from inside itself. No rule of its own, the seed is
++        # written, and what each leads to stays denied under its own name. Red on round 4's
++        # code, which walked each directory again through each link.
++        h = self._fake_host()
++        profiles = self._profiles(h)
++        (profiles / "up-0").symlink_to(".", target_is_directory=True)
++        (profiles / "up-1").symlink_to(profiles, target_is_directory=True)
++        projects = h["real"] / ".claude" / "projects"
++        (projects / "loop-0").symlink_to(".", target_is_directory=True)
++        (projects / "loop-1").symlink_to(projects, target_is_directory=True)
++        gh = h["base"] / "gh"
++        (gh / "claude" / "projects").mkdir(parents=True)
++        (gh / "hosts.yml").write_text("not a token\n")
++        (gh / "loop-0").symlink_to(".", target_is_directory=True)
++        (gh / "loop-1").symlink_to(gh, target_is_directory=True)
++        self._exempt("cargo xtask fdb-conformance")
++        work = h["link"] / ".claude" / "profiles" / "work"
++        for case, config in (("profiles", work), ("gh", gh / "claude")):
++            with self.subTest(case=case), mock.patch.dict(os.environ, {
++                    "CLAUDE_CONFIG_DIR": str(config), "GH_CONFIG_DIR": str(gh)}):
++                deny = self._deny_rules(self._seed_in_bounded_time())
++                self.assertEqual(
++                    [r for r in deny if "/up-" in r or "/loop-" in r], [])
++                self.assertEqual(self._covering(deny, config / self._LEAF_OUTPUT), [])
++                self.assertTrue(self._covering(deny, projects / "-tmp-old-session" / "f00d.jsonl"))
++                if case == "profiles":
++                    for home in (h["link"], h["real"]):
++                        outer = self._as_written(home / ".claude" / "profiles")
++                        self.assertIn(f"Read(/{outer}/personal/**)", deny)
++                        self.assertNotIn(f"Read(/{outer}/**)", deny)
++                else:
++                    self.assertIn(f"Read(/{self._as_written(gh)}/hosts.yml)", deny)
++                    self.assertNotIn(f"Read(/{self._as_written(gh)}/**)", deny)
++
++    def test_seed_writes_no_rule_for_a_link_in_a_config_dir_to_root_or_to_a_home(self) -> None:
++        # (b) A link in a config dir to `/` (`~/.claude/r`), or from a `$CLAUDE_CONFIG_DIR`
++        # outside the home to the home (`h`), gets no Read rule and is not denied where it
++        # points. Claude Code applies a rule again with its path resolved, so a rule for
++        # `~/.claude/r` is a rule for `/`: it would refuse the leaf every file, and a walk into
++        # it would deny the whole tree, or the whole home, entry by entry. What such a link
++        # leads to is denied under its own names, and the Read tool checks a path in its
++        # resolved spelling too. Red on round 5's code, which read a rule for `/` as reaching
++        # nothing: it kept `Read(//…/.claude/r/**)`, put `/` in `denyRead`, and walked `h`.
++        h = self._fake_host()
++        claude = h["real"] / ".claude"
++        (claude / "r").symlink_to("/", target_is_directory=True)
++        (h["config"] / "h").symlink_to(h["link"], target_is_directory=True)
++        (h["real"] / ".ssh").mkdir()
++        self._exempt("cargo xtask fdb-conformance")
++        err = io.StringIO()
++        with redirect_stderr(err):
++            content = self._seed_in_bounded_time()
++        deny_read, deny = self._deny_read(content), self._deny_rules(content)
++        for link in (h["link"] / ".claude" / "r", claude / "r", h["config"] / "h"):
++            written = self._as_written(link)
++            with self.subTest(link=str(link)):
++                self.assertEqual([r for r in deny if f"{written}/" in r or f"{written})" in r],
++                                 [])
++                self.assertIn(f"{link} links to", err.getvalue())
++        for target in ("/", h["real"], h["link"]):
++            with self.subTest(target=str(target)):
++                self.assertNotIn(self._as_written(target), deny_read)
++        for path in self._ordinary(h):
++            with self.subTest(ordinary=str(path)):
++                self.assertEqual(self._covering(deny, path), [])
++        for config in (h["link"] / ".claude", claude, h["config"]):
++            with self.subTest(config=str(config)):
++                self.assertIn(self._as_written(config), deny_read)
++                self.assertIn(f"Read(/{self._as_written(config)}/.credentials.json)", deny)
++                self.assertEqual(self._covering(deny, config / self._LEAF_OUTPUT), [])
++        # What each link leads to stays denied where it resolves, which the Read tool checks.
++        through_r = claude / "r" / str(claude).lstrip("/")
++        for path in (through_r / ".credentials.json",
++                     through_r / "projects" / "-tmp-old-session" / "f00d.jsonl",
++                     h["config"] / "h" / ".ssh" / "id_ed25519",
++                     h["config"] / "h" / ".claude" / ".credentials.json"):
++            with self.subTest(through=str(path)):
++                self.assertTrue(self._covering(deny, Path(os.path.realpath(path))))
++
++    def test_seed_writes_a_character_above_u_ffff_in_a_name_as_two_wildcards(self) -> None:
++        # (b) Claude Code matches its Read rules as JavaScript strings (2.1.322: `?` becomes
++        # `[^/]`, no `u` flag), so a `?` stands for one UTF-16 code unit, and a character above
++        # U+FFFF — an emoji — is two. A name read off the disk writes such a character `??`:
++        # `🔑keys` is `??keys`, which the CLI matches; `?keys` is a character short, and the
++        # Read tool could open the entry. Red on round 4's code, which wrote one `?` for it.
++        h = self._fake_host()
++        claude = h["real"] / ".claude"
++        (claude / "🔑keys").mkdir()
++        (claude / "🔑keys" / "k.txt").write_text("not a key\n")
++        (claude / "notes-🎉.txt").write_text("x\n")
++        (claude / "projects" / "-tmp-🚀").mkdir()
++        (claude / "projects" / "-tmp-🚀" / "c0de.jsonl").write_text("{}\n")
++        self._exempt("cargo xtask fdb-conformance")
++        deny = self._deny_rules(self._capture_sandbox_settings()["content"])
++        for home in (h["link"], h["real"]):
++            config = self._as_written(home / ".claude")
++            with self.subTest(home=str(home)):
++                self.assertIn(f"Read(/{config}/??keys/**)", deny)
++                self.assertIn(f"Read(/{config}/notes-??.txt)", deny)
++                self.assertIn(f"Read(/{config}/projects/-tmp-??/**)", deny)
++                for path in (home / ".claude" / "🔑keys" / "k.txt",
++                             home / ".claude" / "notes-🎉.txt",
++                             home / ".claude" / "projects" / "-tmp-🚀" / "subagents"):
++                    self.assertTrue(self._covering(deny, path), path)
++
++    def test_seed_counts_a_character_above_u_ffff_as_the_cli_does_for_a_sibling(self) -> None:
++        # (b) …and the check that keeps the active config dir's `projects` clear of a rule
++        # written for a SIBLING counts the same way. Beside an active `profiles/😀a`, a sibling
++        # `🔑a` is written `??a`, which Claude Code matches against `😀a` too. Denied whole,
++        # the sibling would refuse the leaf its own saved outputs; it is denied entry by entry
++        # instead, its login and its sessions with it. Red on round 4's code.
++        h = self._fake_host()
++        profiles = h["real"] / ".claude" / "profiles"
++        (profiles / "😀a" / "projects").mkdir(parents=True)
++        (profiles / "🔑a" / "projects" / "-tmp-old-other").mkdir(parents=True)
++        (profiles / "🔑a" / ".credentials.json").write_text("{}\n")
++        self._exempt("cargo xtask fdb-conformance")
++        active = h["link"] / ".claude" / "profiles" / "😀a"
++        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(active)}):
++            deny = self._deny_rules(self._capture_sandbox_settings()["content"])
++        for spelling in (active, profiles / "😀a"):
++            with self.subTest(active=str(spelling)):
++                self.assertEqual(self._covering(deny, spelling / self._LEAF_OUTPUT), [])
++        for home in (h["link"], h["real"]):
++            other = f"{self._as_written(home / '.claude' / 'profiles')}/??a"
++            with self.subTest(sibling=other):
++                self.assertNotIn(f"Read(/{other}/**)", deny)
++                self.assertIn(f"Read(/{other}/.credentials.json)", deny)
++                self.assertIn(f"Read(/{other}/projects/-tmp-old-other/**)", deny)
++                self.assertTrue(self._covering(
++                    deny, home / ".claude" / "profiles" / "🔑a" / ".credentials.json"))
++
++    def test_seed_denies_the_password_database_home_when_home_is_unusable_or_differs(
++            self) -> None:
++        # (b) Home spelling: when `$HOME` is empty, `/`, relative, or another directory than
++        # the password database's, that home is denied too.
++        h = self._fake_host()
++        self._exempt("cargo xtask fdb-conformance")
++        elsewhere = h["base"] / "elsewhere"
++        elsewhere.mkdir()
++        for home in ("", "/", "relative/home", str(elsewhere)):
++            with self.subTest(HOME=home), mock.patch.dict(os.environ, {"HOME": home}):
++                content = self._capture_sandbox_settings()["content"]
++                deny_read = self._deny_read(content)
++                self._assert_denied(content, h["real"] / ".ssh", True)
++                self._assert_denied(content, h["real"] / ".config" / "gh", True)
++                self.assertIn(self._as_written(h["real"] / ".claude"), deny_read)
++                self.assertTrue(all(os.path.isabs(p) for p in deny_read))
++                if home == str(elsewhere):
++                    self._assert_denied(content, elsewhere / ".ssh", True)
++
++    def test_seed_unsets_the_credential_variables_and_masks_nothing(self) -> None:
++        # (c) Each named variable has a `mode: "deny"` entry. (d) Nothing anywhere in the
++        # file is masked, and no `tlsTerminate` is written: a masked token still leaves with
++        # the leaf's traffic.
++        self._fake_host(GH_TOKEN="canary-not-a-secret")
++        self._exempt("cargo xtask fdb-conformance")
++        self._project_settings({"sandbox": {"network": {"allowedDomains": ["github.com"]}}})
++        content = self._capture_sandbox_settings()["content"]
++        entries = self._env_entries(content)
++        self.assertLessEqual(set(self._DENIED_VARS),
++                             {e["name"] for e in entries if e.get("mode") == "deny"})
++        found: list = []
++
++        def walk(node) -> None:
++            if isinstance(node, dict):
++                found.extend(k for k in node if k == "tlsTerminate")
++                found.extend(["mask"] if node.get("mode") == "mask" else [])
++                for value in node.values():
++                    walk(value)
++            elif isinstance(node, list):
++                for value in node:
++                    walk(value)
++
++        walk(content)
++        self.assertEqual(found, [])
++        self.assertNotIn("canary-not-a-secret", json.dumps(content))
++
++    def test_network_only_seed_carries_the_same_deny(self) -> None:
++        # (j) Only a network grant, no exemption: the seed is written as today and carries
++        # the same deny blocks. It still turns nothing on and adds no `--setting-sources`
++        # on this code (#936 changes that) — the deny rides beside, it decides nothing.
++        h = self._fake_host()
++        self.cfg.reviewer = LeafConfig(mode="stub", family="claude")
++        self._project_settings({"sandbox": {"network": {"allowedDomains": ["github.com"]}}})
++        seen = self._capture_sandbox_settings()
++        content = seen["content"]
++        self.assertEqual(self._grants(content),
++                         {"sandbox": {"network": {"allowedDomains": ["github.com"]}}})
++        self._assert_denied(content, h["link"] / ".config" / "gh", True)
++        self._assert_denied(content, h["real"] / ".ssh", True)
++        self.assertIn(self._as_written(h["config"]), self._deny_read(content))
++        self.assertIn("Read(//proc/**)", self._deny_rules(content))
++        self.assertLessEqual(set(self._DENIED_VARS),
++                             {e["name"] for e in self._env_entries(content)})
++        self.assertNotIn("enabled", content["sandbox"])
++        self.assertNotIn("--setting-sources", seen["extra_argv"])
++
++    def test_grants_still_merge_beside_the_deny(self) -> None:
++        # (f) `excludedCommands` and the network grants land exactly as before, beside the
++        # deny blocks; nothing granted still writes no file at all.
++        self._fake_host()
++        self._exempt("cargo xtask fdb-conformance")
++        self._project_settings({"sandbox": {"network": {
++            "allowLocalBinding": True, "allowedDomains": ["api.github.com"]}}})
++        seen = self._capture_sandbox_settings()
++        self.assertEqual(self._grants(seen["content"]), {"sandbox": {
++            "network": {"allowLocalBinding": True, "allowedDomains": ["api.github.com"]},
++            "enabled": True,
++            "excludedCommands": ["cargo xtask fdb-conformance"],
++            "allowUnsandboxedCommands": False,
++            "failIfUnavailable": True}})
++        self.assertIn("filesystem", seen["content"]["sandbox"])
++        self.assertEqual(seen["extra_argv"][seen["extra_argv"].index("--setting-sources") + 1],
++                         "project")
++        self.cfg.leaf_unsandboxed_commands = []
++        (self.cfg.root / ".claude" / "settings.json").unlink()
++        self.assertFalse(self._capture_sandbox_settings()["exists"])
+ 
+     def test_never_seeds_excluded_commands_or_the_whole_sandbox_block(self) -> None:
+         # PR #268 review (codex): docs 05 tells a project to use `sandbox.excludedCommands`
+@@ -600,12 +1571,12 @@ class AdvisoryReviewResilience(unittest.TestCase):
+             "network": {"allowLocalBinding": True, "allowedDomains": ["api.github.com"]},
+         }})
+         seen = self._capture_sandbox_settings()
+-        self.assertEqual(seen["content"], {"sandbox": {"network": {
++        self.assertEqual(self._grants(seen["content"]), {"sandbox": {"network": {
+             "allowLocalBinding": True, "allowedDomains": ["api.github.com"]}}})
+         # the load-bearing exclusions
+         self.assertNotIn("excludedCommands", seen["content"]["sandbox"])
+         self.assertNotIn("enabled", seen["content"]["sandbox"])
+-        self.assertNotIn("permissions", seen["content"])
++        self.assertNotIn("permissions", self._grants(seen["content"]))
+ 
+     def test_network_grant_is_seeded_for_the_prior_art_check(self) -> None:
+         # #277: the reviewer's prior-art check needs the closed/rejected-PR corpus via
+@@ -628,7 +1599,8 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self._project_settings({"sandbox": {"network": {
+             "allowLocalBinding": True, "allowedDomains": []}}})
+         seen = self._capture_sandbox_settings()
+-        self.assertEqual(seen["content"], {"sandbox": {"network": {"allowLocalBinding": True}}})
++        self.assertEqual(self._grants(seen["content"]),
++                         {"sandbox": {"network": {"allowLocalBinding": True}}})
+ 
+     def test_denied_domains_are_carried(self) -> None:
+         self._project_settings({"sandbox": {"network": {"deniedDomains": ["evil.example"]}}})
+@@ -685,7 +1657,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self._exempt("cargo xtask fdb-conformance")
+         self.assertFalse((self.cfg.root / ".claude" / "settings.json").is_file())
+         seen = self._capture_sandbox_settings()
+-        self.assertEqual(seen["content"], {"sandbox": {
++        self.assertEqual(self._grants(seen["content"]), {"sandbox": {
+             "enabled": True,
+             "excludedCommands": ["cargo xtask fdb-conformance"],
+             "allowUnsandboxedCommands": False,
+@@ -715,7 +1687,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self._exempt("cargo xtask tikv-conformance")
+         self._project_settings({"permissions": {"allow": ["Read"]}})
+         seen = self._capture_sandbox_settings()
+-        self.assertEqual(seen["content"], {"sandbox": {
++        self.assertEqual(self._grants(seen["content"]), {"sandbox": {
+             "enabled": True,
+             "excludedCommands": ["cargo xtask tikv-conformance"],
+             "allowUnsandboxedCommands": False,
+@@ -780,6 +1752,28 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self.assertNotIn("--setting-sources", seen["extra_argv"])   # …so don't drop the ambient
+         self.assertIn("did NOT take effect", buf.getvalue())
+ 
++    def test_a_seed_that_fails_while_building_the_deny_takes_the_same_fallback(self) -> None:
++        # (f) Building the credential deny (#935) walks the operator's home and config dirs,
++        # so more than the write can fail, and not only with an OSError: a RecursionError
++        # from a deep walk, say. That is a failed seed like a failed write — nothing on disk,
++        # `--setting-sources` withheld, the operator's ambient sandbox kept, and the Check goes
++        # on. Red on round 5's code, which caught only OSError, so the error ended the Check.
++        self._fake_host()
++        self._exempt("cargo xtask fdb-conformance")
++        buf = io.StringIO()
++        # `create=True`: the red leg runs this against code with no deny builder at all.
++        with mock.patch.object(leaves, "_entries", create=True,
++                               side_effect=RecursionError("maximum recursion depth exceeded")), \
++                redirect_stderr(buf):
++            try:
++                seen = self._capture_sandbox_settings()
++            except RecursionError:
++                self.fail("a failure while building the deny escaped the seed: the Check ended")
++        self.assertFalse(seen["exists"])
++        self.assertNotIn("--setting-sources", seen["extra_argv"])
++        self.assertIn("RecursionError", buf.getvalue())
++        self.assertIn("did NOT take effect", buf.getvalue())
++
+     def test_an_exempted_leaf_actually_has_a_sandbox_to_be_bounded_by(self) -> None:
+         """PR #290 review (codex). Without this key the whole feature was worse than useless.
+ 
+@@ -965,6 +1959,7 @@ class AdvisoryReviewResilience(unittest.TestCase):
+     def test_advisory_sandbox_seeds_settings_too(self) -> None:
+         # The advisory leaves hit the same bind wall as the main reviewer (#261 names
+         # advisory explicitly), so they get the same policy.
++        self._fake_host()            # the seed now lists credential locations (#935)
+         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
+         (self.d / "patch.diff").write_text("x\n", encoding="utf-8")
+         (self.d / "check-gates.json").write_text("{}\n", encoding="utf-8")
+@@ -984,6 +1979,9 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         finally:
+             leaves._invoke = orig
+         self.assertIs(seen["content"]["sandbox"]["network"]["allowLocalBinding"], True)
++        # …and the advisory leaf's seed carries the same credential deny (#935).
++        self._assert_denied(seen["content"], self._host["real"] / ".ssh", True)
++        self.assertIn("Read(//proc/**)", self._deny_rules(seen["content"]))
+ 
+ 
+ class AdvisoryReviewers(unittest.TestCase):
+diff --git a/template/tests/test_plan_advisory.py b/template/tests/test_plan_advisory.py
+index c197f02..4323a63 100644
+--- a/template/tests/test_plan_advisory.py
++++ b/template/tests/test_plan_advisory.py
+@@ -13,6 +13,7 @@ import contextlib
+ import io
+ import json
+ import os
++import re
+ import shutil
+ import sys
+ import tempfile
+@@ -31,6 +32,13 @@ _REVIEWER = {
+ 
+ _FIXTURES = Path(__file__).resolve().parent / "fixtures"
+ 
++
++def _as_written(path: Path | str) -> str:
++    """``path`` as a #935 credential rule writes it: each glob character (`* ? [ ] { } \\`)
++    as `?`, every other character as it is — the identity on an ordinary temp dir."""
++    return re.sub(r"[][*?{}\\]", "?", str(path))
++
++
+ # A stand-in `claude` for issue #526: a Python interpreter in the leaf's own argv that
+ # replays PINNED vendor bytes — what the real CLI printed on a host whose sandbox could not
+ # start (tests/fixtures/README.md) — so each run goes through the production spawn, stream
+@@ -355,7 +363,9 @@ class PlanAdvisory(unittest.TestCase):
+                 mock.patch.object(leaves, "_invoke_leaf_resilient", side_effect=fake), \
+                 contextlib.redirect_stderr(io.StringIO()):
+             leaves.run_plan_advisory(d, cfg)
+-        self.assertEqual(seen["settings"]["sandbox"],
++        boundary = {k: v for k, v in seen["settings"]["sandbox"].items()
++                    if k not in ("filesystem", "credentials")}    # #935's deny, pinned below
++        self.assertEqual(boundary,
+                          {"enabled": True, "allowUnsandboxedCommands": False,
+                           "failIfUnavailable": True})             # the boundary, unchanged
+         permissions = seen["settings"].get("permissions", {})
+@@ -364,6 +374,132 @@ class PlanAdvisory(unittest.TestCase):
+         self.assertEqual(set(permissions), {"deny"})              # a deny grants nothing
+         self.assertIn(str(target), seen["extra"])                 # still granted to read
+ 
++    def _plan_seed(self, iid: str, *, fail_write: bool = False,
++                   fail_build: bool = False) -> dict:
++        """Run a claude plan reviewer against a FAKE host and return its seeded policy and
++        argv. The environment is cleared (PATH kept for `git`): `HOME` is a symlink to the
++        real home dir (two spellings), the password database says the real one, and
++        `CLAUDE_CONFIG_DIR` is a second config dir with another session's folder. Nothing of
++        the CI host's own home or variables reaches the seed. ``fail_write`` fails the seed's
++        write with an OSError; ``fail_build`` fails the deny's walk of a config dir with a
++        RecursionError (`create=True`: the red leg runs it against code with no walk)."""
++        base = self.tmp.resolve() / f"host-{iid}"
++        real = base / "home"
++        (real / ".claude" / "projects" / "-tmp-old-session").mkdir(parents=True)
++        link = base / "home-link"
++        link.symlink_to(real, target_is_directory=True)
++        config = base / "claude-config"
++        config.mkdir()
++        reviewer = {"id": "claude-lens", "mode": "command", "family": "claude",
++                    "argv": ["claude"]}
++        cfg = _cfg(self.tmp, plan_advisory=[reviewer])
++        d = _brief(cfg, iid)
++        target = self.tmp / f"pinned-{iid}"
++        target.mkdir()
++        seen: dict = {"real": real, "link": link, "config": config, "target": target}
++
++        @contextlib.contextmanager
++        def pinned(_d, _cfg):
++            yield target
++
++        def fake(leaf, cwd, prompt, **kw):
++            seen["extra"] = list(kw.get("extra_argv") or [])
++            f = Path(cwd) / ".claude" / "settings.json"
++            seen["settings"] = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
++            return None
++
++        real_write = Path.write_text
++
++        def enospc(path, *a, **k):          # only the SEED's write fails
++            if path.name == "settings.json":
++                raise OSError("ENOSPC")
++            return real_write(path, *a, **k)
++
++        err = io.StringIO()
++        with mock.patch.dict(os.environ, {"PATH": os.environ.get("PATH", ""),
++                                          "HOME": str(link), "CLAUDE_CONFIG_DIR": str(config),
++                                          "GH_CONFIG_DIR": str(base / "gh")}, clear=True), \
++                mock.patch("pwd.getpwuid", return_value=mock.Mock(pw_dir=str(real))), \
++                mock.patch.object(leaves, "_pinned_plan_target", pinned), \
++                mock.patch.object(leaves, "_invoke_leaf_resilient", side_effect=fake), \
++                (mock.patch.object(Path, "write_text", enospc) if fail_write
++                 else contextlib.nullcontext()), \
++                (mock.patch.object(leaves, "_entries", create=True, side_effect=RecursionError(
++                    "maximum recursion depth exceeded")) if fail_build
++                 else contextlib.nullcontext()), \
++                contextlib.redirect_stderr(err):
++            leaves.run_plan_advisory(d, cfg)
++        seen["stderr"] = err.getvalue()
++        seen["bundle"] = d
++        return seen
++
++    def test_the_plan_seed_denies_the_operators_credentials(self) -> None:
++        # #935 (b)/(c)/(d): the plan seed carries the same credential deny as a Check seed —
++        # each location in `denyRead` and as a Read deny, both spellings; the Claude config
++        # dirs whole to the commands and entry by entry to the Read tool; a `Read(//proc/**)`
++        # rule; the credential variables unset; nothing masked. Its `Edit` denies stay.
++        # Red before #935: the plan seed held only the boundary and the `Edit` denies.
++        seen = self._plan_seed("PLANDENY")
++        policy = seen["settings"]
++        # `.get`, so a seed with no deny fails on the assertion naming the rule, not a KeyError
++        deny_read = policy["sandbox"].get("filesystem", {}).get("denyRead", [])
++        deny = policy.get("permissions", {}).get("deny", [])
++        for home in (seen["link"], seen["real"]):
++            for rel, is_dir in ((".ssh", True), (".config/gh", True), (".claude.json", False),
++                                (".aws", True), (".netrc", False), (".kube", True)):
++                path = _as_written(home / rel)
++                self.assertIn(path, deny_read)
++                self.assertIn(f"Read(/{path}/**)" if is_dir else f"Read(/{path})", deny)
++        gh = _as_written(self.tmp.resolve() / "host-PLANDENY" / "gh")
++        self.assertIn(gh, deny_read)                              # $GH_CONFIG_DIR
++        self.assertIn(f"Read(/{gh}/**)", deny)
++        for given in (seen["link"] / ".claude", seen["real"] / ".claude", seen["config"]):
++            config = _as_written(given)
++            self.assertIn(config, deny_read)
++            self.assertNotIn(f"Read(/{config}/**)", deny)
++            self.assertIn(f"Read(/{config}/.credentials.json)", deny)
++            self.assertNotIn(f"Read(/{config}/projects/**)", deny)
++        self.assertIn(
++            f"Read(/{_as_written(seen['real'] / '.claude')}/projects/-tmp-old-session/**)", deny)
++        self.assertIn("Read(//proc/**)", deny)
++        names = {e["name"] for e in policy["sandbox"].get("credentials", {}).get("envVars", [])
++                 if e.get("mode") == "deny"}
++        for name in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC_API_KEY", "SSH_AUTH_SOCK",
++                     "AWS_SECRET_ACCESS_KEY", "AZURE_PASSWORD"):
++            self.assertIn(name, names)
++        self.assertNotIn('"mask"', json.dumps(policy))
++        self.assertNotIn("tlsTerminate", json.dumps(policy))
++        for read_only in (seen["target"], seen["bundle"]):         # (f) the Edit denies stay
++            self.assertIn(f"Edit(/{read_only.resolve()}/**)", deny)
++        self.assertEqual({k: policy["sandbox"][k] for k in
++                          ("enabled", "allowUnsandboxedCommands", "failIfUnavailable")},
++                         {"enabled": True, "allowUnsandboxedCommands": False,
++                          "failIfUnavailable": True})
++        self.assertIn("--setting-sources", seen["extra"])
++
++    def test_a_failed_plan_seed_still_takes_its_fallback(self) -> None:
++        # (f) A seed that cannot be written withholds the confinement flag, as before: the
++        # leaf keeps the operator's ambient sandbox and the warning says so.
++        seen = self._plan_seed("PLANFAIL", fail_write=True)
++        self.assertIsNone(seen["settings"])
++        self.assertNotIn("--setting-sources", seen["extra"])
++        self.assertIn("could not seed the plan-review sandbox", seen["stderr"])
++
++    def test_a_plan_seed_that_fails_while_building_the_deny_takes_the_same_fallback(
++            self) -> None:
++        # (f) …and so does a failure while BUILDING the deny that is not an OSError — a
++        # RecursionError from a deep walk, say: the docstring's "a failed seed like any other".
++        # The flag is withheld and the Plan beat goes on. Red on round 5's code, which caught
++        # only OSError, so the error ended the plan review.
++        try:
++            seen = self._plan_seed("PLANBUILD", fail_build=True)
++        except RecursionError:
++            self.fail("a failure while building the deny escaped the plan seed")
++        self.assertIsNone(seen["settings"])
++        self.assertNotIn("--setting-sources", seen["extra"])
++        self.assertIn("could not seed the plan-review sandbox", seen["stderr"])
++        self.assertIn("RecursionError", seen["stderr"])
++
+     def test_the_bash_fallback_is_in_the_prompt_the_model_reads(self) -> None:
+         # #526: the fallback, its trigger and the disclosure are prompt TEXT — a
+         # condition kept in a Python comment is invisible to the model — and a healthy

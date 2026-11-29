@@ -1,0 +1,2526 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index e7f2660..78fd6f5 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -305,6 +305,74 @@ checkout as `wyrd.pdca-wt-l0` … `l2`, one per lane, and `engine/xtask.sh` runs
+ `cargo xtask ci` inside whichever one `$PDCA_WORKTREE` names — so the gate tests
+ the same tree the builder edited.
+ 
++### Where the builder runs and writes (issue #919)
++
++The builder writes nowhere in the harness instance, the bundle included. A bundle's
++state is the files in it, so a builder that could write there could also write
++`check-gates.json` and an accepted `SUMMARY.md` next to its `patch.diff`, and the bundle
++would read `COMPLETE` with no gate ever run.
++
++Each Do gets a fresh **output directory** of its own under the system temp directory,
++outside the instance root, the bundle and the worktree. Its path is in
++**`$PDCA_DO_OUTPUT`** and in the prompt. The builder writes `patch.diff`, the test (at
++the path the brief names, relative to that directory) and `build-notes.md` there. When
++the builder exits 0, the driver copies exactly those names into the bundle, `patch.diff`
++last, and deletes the output directory. Anything else the builder left there
++(`__pycache__/`, scratch files) never reaches the bundle. A failed Do copies nothing in
++and keeps the output directory; the failure report names it.
++
++How each builder family is held to that:
++
++| Family | Runs in | Granted | Sandbox |
++|---|---|---|---|
++| `claude` | its output directory, seeded with `.claude/agents`, the `builder_guard` hook and a `.claude/settings.json` | the worktree (`--add-dir`), and the worktree's git metadata, so `git add`, `commit` and `stash` work | Claude Code's sandbox, on and fail-closed; `Edit` deny rules on the instance root and the bundle; `--setting-sources project`, so only the seeded settings and managed policy load |
++| `codex`, `gemini` | the worktree | its output directory, as the extra writable root | the vendor's own, for example `codex exec --sandbox workspace-write` |
++| `generic` | the worktree | nothing | none: it runs unconfined |
++
++The seeded policy carries the grants a Check leaf gets from `[leaves.sandbox]`
++(`unsandboxed_commands`, and the network keys of the project's `.claude/settings.json`).
++The builder's tool caches (`XDG_CACHE_HOME`, `PRE_COMMIT_HOME`) point into its output
++directory, so a pre-commit hook run inside the sandbox has somewhere to write. Because
++the builder loads only the seeded settings, an instance whose Claude credentials live in
++user settings (`apiKeyHelper`, `env.ANTHROPIC_API_KEY`) must move them into the
++environment, as for the Check leaves.
++
++With no worktree (isolation off, a target that is not a git checkout, a failed reset),
++the brief's target checkout is granted in its place if it lies outside the instance
++root and the bundle; otherwise Do refuses before the builder starts. The builder never
++runs from the instance root.
++
++**What holds Do back.** Do runs only at `PLANNED`. While a file that only Check or
++sign-off writes is in the bundle (`check-gates.json`, `gate-logs/`, `check-review.md`,
++`SUMMARY.md`, `signoff-decision`, `tracker-comment.md`, `commit-msg.txt`,
++`pr-description.md` and the rest of the owner table, `state.EVIDENCE_OWNERS`), Do does
++not start, and after the builder exits nothing is copied in. One stderr line names the
++files and says to move them out; names are escaped, so an odd file name cannot split
++the line. The file's presence is the hold, and moving it out releases it. An iterate
++archives every such file with its attempt, so a rebuild is never held by its own
++attempt's leftovers. A `patch.diff` or close marker the builder wrote straight into the
++bundle is removed, and the staged `patch.diff` replaces it, so the bundle never reads
++past `PLANNED` without the copy-in.
++
++What this does not cover:
++
++- A builder family with no sandbox the harness configures (`generic`, or a family with
++  `cwd_discovery` but no `settings_scope_argv`) runs unconfined. The refusal above is then
++  the only guard, and a builder that also makes the bundle unwritable can defeat it.
++  Every such Do prints one line saying the builder ran unconfined.
++- Commands listed in `[leaves.sandbox] unsandboxed_commands` run outside the builder's
++  sandbox too.
++- A sandbox that blocks network also blocks the builder's `git push` and `gh` for draft
++  PRs, unless the instance grants the domain (`allowedDomains`).
++- A host that cannot run Claude Code's sandbox (no `bwrap` or `socat`, or unprivileged
++  user namespaces denied) cannot start a sandboxed builder: `failIfUnavailable` makes it
++  refuse. `pdca doctor` reports missing `bwrap`/`socat` before a run. Such a host sets
++  `[leaves.builder] sandbox = false`, which drops the sandbox block only. The output
++  directory, the `Edit` denies, the copy-in and the hold stay, but Bash can then still
++  write into the bundle, and every Do says the builder ran unconfined.
++- Granting the worktree's git metadata lets the builder write the primary checkout's
++  refs and objects, as before.
++
+ ### The harness checkout is not isolated — don't do git maintenance under a live flow (issue #130)
+ 
+ Worktree isolation protects the **target** repo. It does **not** protect the
+@@ -332,7 +400,8 @@ follow-up; until then this is operator discipline.)
+ 
+ ### What Do produces
+ 
+-Three artifacts land in the bundle:
++Three artifacts land in the bundle, copied there from the builder's output directory
++once it exits:
+ 
+ | Artifact | Purpose | Who sees it |
+ |----------|---------|-------------|
+diff --git a/docs/09-configuration-reference.md b/docs/09-configuration-reference.md
+index f620f11..e903775 100644
+--- a/docs/09-configuration-reference.md
++++ b/docs/09-configuration-reference.md
+@@ -19,7 +19,8 @@ Two rules of TOML that have bitten instances, worth stating up front:
+   under one header; a second header makes `tomllib` refuse the file and every
+   command exits 2 ([11](11-troubleshooting.md)).
+ - **Booleans are unquoted.** `dependency_halt = "true"` and
+-  `network_access = "true"` are strings and stay off.
++  `network_access = "true"` are strings and stay off; `sandbox = "false"` is a string
++  and keeps the builder sandbox on.
+ 
+ ## `[project]`
+ 
+@@ -159,6 +160,13 @@ default). Keys every leaf table takes:
+ | `model`, `effort` | Mapped through the family profile to its model flag and effort mapping; recorded per attempt in `loop-telemetry.json`. Explicit flags in `argv` win. |
+ | `memory_max` | This leaf's own memory bound, overriding `[driver].leaf_memory_max`; `"off"` opts it out. Variants and escalations inherit their base leaf's. |
+ 
++`[leaves.builder]` also takes `sandbox` (default `true`). `false` opts a Claude builder
++out of its seeded sandbox, for a host that cannot run Claude Code's sandbox. Only the
++sandbox block goes: the output directory, the `Edit` denies on the instance and the
++bundle, the copy-in and the hold on Check/sign-off files stay, and every Do prints that
++the builder ran unconfined. It applies to every builder backend, variants and
++escalations included ([04](04-do.md#where-the-builder-runs-and-writes-issue-919)).
++
+ Array tables that extend a leaf:
+ 
+ | Table | Keys | What it does |
+@@ -170,7 +178,7 @@ Array tables that extend a leaf:
+ | `[leaves.advisory_selection]` | `mode = "vendor-complement"` | Run the one advisory leaf whose family differs from the builder that ran; no such leaf ⇒ first applicable one plus a §6 note. |
+ | `[[leaves.plan_advisory]]` | `id`, `role`, `when` + any leaf key | Antagonists of the brief, run right after Plan; one bounded planner revision follows ([03](03-plan.md#a-second-opinion-on-the-brief--plan-advisory-leaves-issue-301)). |
+ | `[leaves.plan_advisory_selection]` | `mode = "vendor-complement"` | As above, anchored on the planner's family. |
+-| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex) | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf. One table, both keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
++| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex) | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf. The Claude builder's sandbox carries the same `unsandboxed_commands`. One table, both keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
+ 
+ ## `[families.<name>]`
+ 
+@@ -182,7 +190,7 @@ and `generic`; declare a table to add or override one, no driver change needed.
+ | `grounding_flag` | `""` | The flag that grants the leaf an extra directory (`--add-dir` for Claude, `--include-directories` for Gemini); empty means grounding by `$PDCA_TARGET` and `$PDCA_WORKTREE` only. |
+ | `role_injection` | `inline` | `flag` (Claude's `--agent`), `inline` (the `agents/<name>.md` body prepended to the prompt) or `none`. |
+ | `stream_argv` | `[]` | Flags that turn on a live tool-use stream, if the CLI has one. |
+-| `cwd_discovery` | `false` | `true` runs the CLI from the harness root so it discovers project settings (Claude-style). |
++| `cwd_discovery` | `false` | `true` means the CLI finds its agents, hooks and settings from its cwd (Claude-style), so the builder runs in its own output directory with those seeded there, never in the harness root; `false` runs the builder in its worktree ([04](04-do.md#where-the-builder-runs-and-writes-issue-919)). |
+ | `native_guard` | `false` | `true` means the CLI has its own STOP hook; otherwise a non-Claude builder gets the driver's `gh` PATH shim, the same rules as `builder_guard.py`. |
+ 
+ ## `[doctor]` and `[[doctor.checks]]`
+diff --git a/template/pdca.toml.jinja b/template/pdca.toml.jinja
+index 4ee7bfc..0c4fa12 100644
+--- a/template/pdca.toml.jinja
++++ b/template/pdca.toml.jinja
+@@ -505,14 +505,26 @@ agent = "builder"
+ argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"]
+ {% elif builder_family == "codex" -%}
+ # `codex exec` edits the target source in the worktree (its cwd) and writes patch.diff /
+-# the test / build-notes.md in the bundle dir; `--sandbox workspace-write` lets it run the
+-# build+test unattended (verified: no approval prompt). The harness confines cwd to the
+-# worktree (#136), grants the bundle dir as an extra writable root so those artifacts land
+-# despite the sandbox (#230), and adds the `gh` STOP-shim.
++# the test / build-notes.md into its output directory ($PDCA_DO_OUTPUT); `--sandbox
++# workspace-write` lets it run the build+test unattended (verified: no approval prompt).
++# The harness confines cwd to the worktree (#136), grants the output directory — not the
++# bundle dir — as an extra writable root (#919), copies the three files into the bundle
++# after the builder exits, and adds the `gh` STOP-shim.
+ argv = ["codex", "exec", "--sandbox", "workspace-write"]
+ {% else -%}
+ argv = []
+ {% endif %}
++# The builder writes nowhere in this instance (issue #919): it writes patch.diff, the test
++# and build-notes.md into an output directory of its own ($PDCA_DO_OUTPUT), and the driver
++# copies those three into the bundle once it exits 0. A Claude builder runs in that
++# directory under a seeded, fail-closed Claude Code sandbox that denies writes to this
++# instance and the bundle — and REFUSES to start on a host that cannot run the sandbox:
++# bubblewrap/socat missing (`{{ cli_name }} doctor` reports it), or unprivileged user
++# namespaces denied. Such a host may opt out of the sandbox ONLY: the output directory,
++# the Edit denies, the copy-in and the refusal while a Check/sign-off file sits in the
++# bundle all stay, Bash can then still write into the bundle, and every Do says it ran
++# unconfined.
++# sandbox = false
+ # Builder escalation ladder (issue #135) — optional. A bundle that fails Check and
+ # iterates re-runs the builder; without escalation it re-fails with the same model until
+ # you discontinue. Declare stronger backends keyed on the attempt number; do_build picks
+@@ -718,7 +730,7 @@ argv = []
+ 
+ # FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
+ # (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
+-# prompt is injected, whether the CLI must run from the harness root, whether it has
++# prompt is injected, whether the CLI finds its agents/settings from its cwd, whether it has
+ # its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic;
+ # any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
+ # and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
+@@ -728,7 +740,7 @@ argv = []
+ # grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
+ # role_injection = "inline"                  # "flag" | "inline" | "none"
+ # stream_argv = []                           # flags for a live tool-use stream, if any
+-# cwd_discovery = false                      # true ⇒ run from harness root (claude-style)
++# cwd_discovery = false                      # true ⇒ finds agents/settings in cwd (claude-style)
+ # native_guard = false                       # true ⇒ skip the driver's gh PATH shim
+ #
+ # Any leaf may also carry, mapped through its family's profile (explicit argv wins):
+diff --git a/template/src/pdca_harness/config.py b/template/src/pdca_harness/config.py
+index 2e9ca18..5f6f50a 100644
+--- a/template/src/pdca_harness/config.py
++++ b/template/src/pdca_harness/config.py
+@@ -248,6 +248,16 @@ class Config:
+     # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
+     # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
+     leaf_network_access: bool = False
++    # The Do builder's own sandbox ([leaves.builder] sandbox, issue #919). A Claude-family
++    # builder runs in a staging directory under a seeded, fail-closed sandbox policy
++    # (`leaves._seed_builder_settings`): `failIfUnavailable` makes it REFUSE to start on a host
++    # that cannot run Claude Code's sandbox (no bubblewrap/socat, or unprivileged user
++    # namespaces denied). `false` is the opt-out for such a host: no `sandbox` block is
++    # seeded, while the staging cwd, the Edit deny rules on the instance and the bundle, the
++    # copy-in and the later-beat refusal all stay, and every Do prints that the builder ran
++    # unconfined. Applies to every builder backend (variants and escalations too). STRICT
++    # boolean, failing toward ON: a quoted "false" is a string and keeps the sandbox.
++    builder_sandbox: bool = True
+     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
+     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
+     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
+@@ -675,6 +685,15 @@ class Config:
+                   f"{_net!r} — treating it as FALSE (the grant stays closed). Write "
+                   "`network_access = true`, unquoted.", file=sys.stderr)
+         leaf_network_access = _net is True
++        # The builder's own sandbox opt-out (issue #919). Same strictness, the other way up:
++        # this key turns a confinement OFF, so only the boolean `false` does that, and
++        # anything else keeps the sandbox on, reported rather than guessed at.
++        _bsb = leaves.get("builder", {}).get("sandbox", True)
++        if not isinstance(_bsb, bool):
++            print(f"config: [leaves.builder] sandbox must be a boolean, got {_bsb!r} — "
++                  "treating it as TRUE (the builder sandbox stays on). Write "
++                  "`sandbox = false`, unquoted.", file=sys.stderr)
++        builder_sandbox = _bsb is not False
+ 
+         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
+         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
+@@ -854,6 +873,7 @@ class Config:
+             advisory_leaves=advisory_leaves,
+             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
+             leaf_network_access=leaf_network_access,
++            builder_sandbox=builder_sandbox,
+             advisory_selection=advisory_selection,
+             plan_advisory_leaves=plan_advisory_leaves,
+             plan_advisory_selection=plan_advisory_selection,
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index 1100180..eb10ce7 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -199,11 +199,23 @@ def _sandbox_expected(cfg: Config) -> bool:
+     grants) for every confinable family, with no `[leaves.sandbox]` exemption involved —
+     so a claude-family plan reviewer needs the dependencies even when no exemption is
+     configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them).
++
++    So does the Do BUILDER (#919), by the same reasoning: a command-mode builder of a family
++    that discovers its settings from cwd and can be confined to them (claude) runs in a
++    staging directory under a seeded fail-closed sandbox (`leaves._seed_builder_settings`),
++    and refuses to start without bwrap/socat — every routed variant and escalation rung too,
++    since each can be the backend that runs. Not when `[leaves.builder] sandbox = false`:
++    that host has opted out of the builder sandbox, and nothing is seeded to need them.
+     """
+     leaves_map = _command_leaves(cfg)
+     if any(cfg.profile(leaf).settings_scope_argv
+            for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
+         return True
++    if getattr(cfg, "builder_sandbox", True) and any(
++            cfg.profile(leaf).cwd_discovery and cfg.profile(leaf).settings_scope_argv
++            for role, leaf in leaves_map.items()
++            if role == "builder" or role.startswith(("variant:", "escalation:"))):
++        return True
+     if not getattr(cfg, "leaf_unsandboxed_commands", None):
+         return False
+     return any(cfg.profile(leaf).settings_scope_argv
+diff --git a/template/src/pdca_harness/driver.py b/template/src/pdca_harness/driver.py
+index c453966..4c6f899 100644
+--- a/template/src/pdca_harness/driver.py
++++ b/template/src/pdca_harness/driver.py
+@@ -475,6 +475,12 @@ def _archive_iteration(d: Path, n: int, *, include_brief: bool) -> None:
+     # drift apart.
+     for pattern in DOWNSTREAM_GLOBS:
+         names += [p.name for p in d.glob(pattern)]
++    # …and every other file a Check or sign-off beat owns (#919): a rebuild is refused while
++    # one sits in the bundle (`leaves._hold_before_do`), so the attempt it belongs to takes
++    # it along. The lists above do not name them all — the publish artifacts and the
++    # hand-written tracker comment of a bundle re-opened after an accept (`pdca signoff
++    # --iterate-do`) are the ones they miss.
++    names += state.later_beat_evidence(d)
+     if include_brief:
+         names.append("brief.md")
+         # The plan-advisory artifacts + benefit record reviewed THAT brief (#301) —
+diff --git a/template/src/pdca_harness/families.py b/template/src/pdca_harness/families.py
+index 3f1f854..717a882 100644
+--- a/template/src/pdca_harness/families.py
++++ b/template/src/pdca_harness/families.py
+@@ -3,7 +3,7 @@
+ The driver reaches a model only by spawning a configured CLI (``LeafConfig.argv``);
+ what *differs* between vendors (how to ask for a live tool-use stream, how to grant
+ read access to an extra directory, how a role prompt is injected, whether the CLI
+-must run from the harness root to discover its agents/hooks) used to live as
++discovers its agents/hooks/settings from its cwd) used to live as
+ ``family == "claude"`` branches scattered through :mod:`leaves`. This module
+ replaces those branches with a declarative :class:`FamilyProfile` registry:
+ 
+@@ -47,9 +47,11 @@ class FamilyProfile:
+     # to the task prompt), or "none".
+     role_injection: str = "inline"
+     agent_flag: str = ""
+-    # True ⇒ the CLI discovers project agents/hooks by walking up from cwd, so a
+-    # builder must run FROM THE HARNESS ROOT and be grounded in its worktree via
+-    # grounding_flag; False ⇒ confine the builder by cwd in the worktree (#136).
++    # True ⇒ the CLI discovers project agents/hooks/settings by walking up from cwd, so
++    # the builder runs in its own output directory, seeded with the agents, the guard hook
++    # and a sandbox policy, and is granted its worktree via grounding_flag (#919; it ran
++    # from the harness root before); False ⇒ confine the builder by cwd in the worktree
++    # (#136), with its output directory as the extra root it is granted.
+     cwd_discovery: bool = False
+     # True ⇒ the family enforces the STOP discipline itself (claude's PreToolUse
+     # hook); False ⇒ the driver wraps the leaf with the `gh` PATH shim (guard.py).
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 0d331cc..231cfbc 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -18,7 +18,7 @@ leaves:
+   the contribution artifacts (the ``publish`` module does the git/draft-PR);
+ * **act** (Act, interactive) — reviews frozen cycles and proposes process deltas.
+ 
+-Two invariants live here and matter more than any prompt:
++Three invariants live here and matter more than any prompt:
+ 
+ 1. **Independence is a missing input.** The reviewer never sees ``build-notes.md``.
+    In ``stub`` mode it simply isn't passed; in ``command`` mode the reviewer runs
+@@ -26,6 +26,9 @@ Two invariants live here and matter more than any prompt:
+    physically absent (a prompt instruction would not be enough).
+ 2. **The builder cannot mark a PR ready.** Enforced by the ``builder`` subagent's
+    tool scope + the ``builder_guard.py`` PreToolUse hook; the stub never does it.
++3. **The builder writes nowhere in the bundle.** It writes into an output directory of
++   its own; the driver copies the Do-owned names in afterwards, and refuses while a
++   Check- or sign-off-owned file is in the bundle (``state.EVIDENCE_OWNERS``, #919).
+ 
+ ``mode == "stub"`` writes offline placeholders (no Claude/TTY). ``mode ==
+ "command"`` runs the configured ``argv`` with the leaf's prompt appended, as a
+@@ -42,6 +45,7 @@ import json
+ import os
+ import re
+ import shutil
++import stat
+ import subprocess
+ import sys
+ import tarfile
+@@ -2408,12 +2412,16 @@ def do_build(d: Path, cfg: Config) -> None:
+     # those failures with NO bundle-local trace at all — worse than before, since the stale
+     # log was already cleared above — so a post-mortem was back to terminal scrollback for the
+     # one failure mode most likely to hit a whole wave (#286 review).
++    #
++    # `run` is how the command path tells this capture where the builder's output directory
++    # is (#919): a failed Do keeps it, and the report below names it.
++    run: dict = {}
+     try:
+         # The lane lock (#296 review) spans ensure + the whole builder invocation, so an
+         # out-of-band gate read can never reconstruct the lane under the builder's feet
+         # (it fails closed "lane busy" instead). Blocking: Do waits out a transient gate.
+         with worktree.lane_lock(d, cfg, wait=True):
+-            _do_build_command(d, cfg, builder, n)
++            _do_build_command(d, cfg, builder, n, run=run)
+     except Exception as exc:  # noqa: BLE001 — capture, then re-raise for the caller
+         try:
+             # The log was cleared above, so one that exists now was written during THIS Do
+@@ -2431,92 +2439,479 @@ def do_build(d: Path, cfg: Config) -> None:
+         except OSError:
+             pass  # never let error-capture mask the real failure
+         with contextlib.suppress(Exception):  # …nor may the report of what it left
+-            _report_failed_do(d)
++            _report_failed_do(d, run.get("staging"), run.get("copied", []))
+         raise
+ 
+ 
+-def _do_residue(d: Path) -> list[str]:
+-    """The Do artifacts actually in bundle ``d``: patch.diff, build-notes.md and the test
+-    file(s) the brief names, those that exist. Read only — nothing here deletes them."""
+-    names = ["patch.diff", "build-notes.md"]
+-    names += [str(t) for t in brief.test_files(d / "brief.md")]
+-    return [n for n in dict.fromkeys(names) if (d / n).is_file()]
++# ----------------------------------------------------------------------------
++# Do's output directory (issue #919). The builder writes nowhere in the harness instance:
++# it writes patch.diff / build-notes.md / the test into an output directory of its own,
++# outside the instance root, the bundle and the tree it edits, and after it exits 0 the
++# driver copies the DO-owned names in (`_bring_in`). A bundle file then counts as evidence
++# only if its owning beat wrote it — `state.EVIDENCE_OWNERS` says which beat that is.
++# ----------------------------------------------------------------------------
++#: The environment variable a command builder reads its output directory from.
++DO_OUTPUT_ENV = "PDCA_DO_OUTPUT"
++#: Prefix of a Do's output directory under the system temp dir.
++_STAGING_PREFIX = "pdca-do-"
++#: Prefix of copy-in's temporary files inside the bundle (unowned, so never state).
++_COPY_IN_PREFIX = ".pdca-copy-in-"
++
++
++class DoRefused(RuntimeError):
++    """Do would not start, or would not bring the builder's output in (#919).
++
++    The one stderr line saying why is printed before this is raised, and kept as
++    ``output`` (so ``do_build``'s capture files it in ``build.error.log``). The message
++    itself names no path, so a caller that prints it (``flow._isolate``) adds no second line
++    naming the files the operator is asked to move."""
++
++    def __init__(self, line: str) -> None:
++        super().__init__("Do refused — the reason is the 'Do refused' line printed above "
++                         f"(also kept in {BUILD_ERROR_LOG})")
++        self.output = line
++
+ 
++def _refuse(d: Path, reason: str) -> DoRefused:
++    """Print the one line saying why Do will not go on, and return the error to raise."""
++    line = f"leaves: {d.name} — Do refused: {reason}"
++    print(line, file=sys.stderr)
++    return DoRefused(line)
+ 
+-def _report_failed_do(d: Path) -> None:
+-    """What a failed Do left in the bundle, and what a plain re-run would do next (#537).
+ 
+-    Printed for EVERY failed Do — transient, substantive or setup — because the honest
+-    next action depends on the residue, not on why the builder died. The state is ASKED
+-    (:func:`state.state`), never inferred from which files are present: a bundle left
+-    holding patch.diff reads BUILT (state.py:347-364), and ``driver.advance`` then runs
+-    Check on it, not Do (driver.py:76). Reporting only — nothing here deletes anything.
++def _spellings(p: Path) -> list[str]:
++    """``p`` as given (absolute) and resolved — both, so a symlinked path cannot slip past a
++    rule written in the other spelling."""
++    return list(dict.fromkeys((str(p.absolute()), str(p.resolve()))))
++
++
++def _inside(p: Path, parent: Path) -> bool:
++    """True if ``p`` is ``parent`` or lies under it, in either spelling of either path."""
++    return any(Path(a) == Path(b) or Path(a).is_relative_to(b)
++               for a in _spellings(p) for b in _spellings(parent))
++
++
++def _do_owned_names(d: Path) -> list[str]:
++    """What copy-in may bring into bundle ``d``, in copy order, ``patch.diff`` LAST.
++
++    The ``do`` rows of :data:`state.EVIDENCE_OWNERS` plus the test file(s) the brief names,
++    at their bundle-relative paths. A brief-named path is dropped when it could not be a Do
++    output inside the bundle (absolute, or climbing out with ``..``) or when its first
++    component belongs to another beat (a "test file" named ``SUMMARY.md`` or under
++    ``gate-logs/``): copy-in never writes a file another beat owns."""
++    owned = [n for n, owner in state.EVIDENCE_OWNERS.items() if owner == state.OWNER_DO]
++    names = [n for n in owned if n != "patch.diff"]
++    for t in brief.test_files(d / "brief.md"):
++        if t.is_absolute() or ".." in t.parts or not t.parts:
++            continue
++        if state.evidence_owners(t.parts[0]) - {state.OWNER_DO}:
++            continue
++        names.append(str(t))
++    names.append("patch.diff")
++    return list(dict.fromkeys(names))
++
++
++def _do_residue(d: Path, where: Path | None = None) -> list[str]:
++    """The Do artifacts actually in ``where`` (default: bundle ``d``): build-notes.md, the
++    test file(s) the brief names and patch.diff, those that exist. Read only — nothing here
++    deletes them."""
++    base = d if where is None else where
++    return [n for n in _do_owned_names(d) if (base / n).is_file()]
++
++
++def _report_failed_do(d: Path, staging: Path | None = None,
++                      copied: list[str] | None = None) -> None:
++    """Where a failed Do's work is, and what a plain re-run would do next (#537, #919).
++
++    Printed for EVERY failed Do — transient, substantive, setup or refused — because the
++    honest next action depends on where the work is and what the bundle reads, not on why
++    the builder died. The builder's work is in its output directory, which a failed Do
++    KEEPS and names here; a failed builder copies nothing into the bundle. The state is
++    ASKED (:func:`state.state`), never inferred from which files are present. Reporting
++    only — nothing here deletes anything.
+     """
+     issue = d.name.removeprefix("issue_")
+-    left = _do_residue(d)
+-    if left:
+-        print(f"leaves: {d.name} — left in the bundle: {', '.join(left)}. That is an "
+-              "unfinished attempt's work, not a finished build; nothing deletes it.",
++    if staging is not None and staging.is_dir():
++        staged = _do_residue(d, staging)
++        what = (", ".join(staged) if staged
++                else "no patch.diff, build-notes.md or brief-named test file")
++        print(f"leaves: {d.name} — the builder's output directory is kept at {staging} "
++              f"({what}); nothing deletes it.", file=sys.stderr)
++    else:
++        print(f"leaves: {d.name} — Do stopped before the builder had an output directory.",
+               file=sys.stderr)
++    if copied:
++        print(f"leaves: {d.name} — copied into the bundle before the failure: "
++              f"{', '.join(copied)}.", file=sys.stderr)
+     else:
+-        print(f"leaves: {d.name} — no patch.diff, build-notes.md or brief-named test file "
+-              "was left in the bundle.", file=sys.stderr)
++        print(f"leaves: {d.name} — nothing was copied into the bundle.", file=sys.stderr)
+     now = state.state(d)
++    try:
++        held = state.later_beat_evidence(d)
++    except OSError:
++        held = []
+     if now == state.BUILT:
+         advice = (f"the bundle now reads {now}, so a plain re-run (`pdca run {issue}`) runs "
+-                  "CHECK on that unfinished patch.diff, not Do. To rebuild instead, move "
+-                  "patch.diff out of the bundle first.")
++                  "CHECK on that patch.diff, not Do. To rebuild instead, move patch.diff "
++                  "out of the bundle first.")
++    elif now == state.PLANNED and held:
++        advice = (f"the bundle still reads {now}, but a plain re-run (`pdca run {issue}`) "
++                  "is refused until the Check/sign-off files named above are moved out of "
++                  "the bundle.")
+     elif now == state.PLANNED:
+         advice = (f"the bundle still reads {now}, so a plain re-run (`pdca run {issue}`) "
+-                  "starts Do again.")
+-        if left:
+-            advice += (" That builder is NOT told the files above are residue; move them "
+-                       "aside first if they should not be built on.")
++                  "starts Do again, in a fresh output directory.")
+     else:
+         advice = f"the bundle reads {now}; `pdca status` shows what a re-run does next."
+     print(f"leaves: {d.name} — next: {advice}", file=sys.stderr)
+ 
+ 
+-def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None:
++def _hold_line(d: Path, held: list[str], *, after: bool) -> str:
++    """The one line naming the Check/sign-off files that hold Do back. Every name is
++    ``json.dumps``-escaped, so a planted name carrying a newline or a terminal escape cannot
++    split the line or forge one of its own."""
++    where = json.dumps(str(d))
++    if after:
++        return (f"after the builder exited, the bundle holds files only Check or sign-off "
++                f"may write: {json.dumps(held)}. Nothing was copied in and the bundle stays "
++                f"{state.PLANNED}; move them out of {where}, then re-run.")
++    return (f"the bundle holds files only Check or sign-off may write: {json.dumps(held)}; "
++            f"a Do beside them could make it read past Check. The builder was not started; "
++            f"move them out of {where}, then re-run.")
++
++
++def _hold_before_do(d: Path) -> None:
++    """Refuse to start Do while a Check- or sign-off-owned file sits in the bundle (#919).
++
++    The file's presence IS the hold: no marker, no new state input. An unlistable bundle
++    refuses too — the driver cannot then show the hold is clear."""
++    try:
++        held = state.later_beat_evidence(d)
++    except OSError as exc:
++        raise _refuse(d, f"cannot list the bundle ({exc}), so it cannot be shown to hold "
++                         "no Check/sign-off files; the builder was not started.") from exc
++    if held:
++        raise _refuse(d, _hold_line(d, held, after=False))
++
++
++def _builder_edit_root(d: Path, cfg: Config, wt: Path | None,
++                       profile: families.FamilyProfile) -> Path:
++    """The tree the builder edits: the lane worktree, or with none the target checkout.
++
++    Never the instance root (#919). With no worktree (isolation off, a non-git target, a
++    reset/create failure — `worktree.ensure` returned None), the brief's target checkout
++    is granted in its place if it resolves to a directory outside the instance root and the
++    bundle; otherwise Do refuses before launch. A builder confined by cwd (every family
++    without cwd discovery) also refuses a tree that CONTAINS the instance or the bundle,
++    since its cwd is its writable root."""
++    if wt is not None:
++        root, what = wt, "worktree"
++    else:
++        root, what = _primary_checkout(d, cfg), "target checkout"
++        if root is None:
++            raise _refuse(d, "there is no worktree for this Do and the brief's target "
++                             "checkout does not resolve to a directory here, so the builder "
++                             "has no tree to edit outside the instance. Fix the brief's "
++                             "`Repo + branch target` or [publisher.checkouts], then re-run.")
++    for label, protected in (("instance root", cfg.root), ("bundle", d)):
++        if _inside(root, protected):
++            raise _refuse(d, f"the builder's {what} {json.dumps(str(root))} lies inside the "
++                             f"{label} {json.dumps(str(protected))}, which the builder may "
++                             "not write. Move the target checkout outside the instance, "
++                             "then re-run.")
++        if not profile.cwd_discovery and _inside(protected, root):
++            raise _refuse(d, f"the {label} {json.dumps(str(protected))} lies inside the "
++                             f"builder's {what} {json.dumps(str(root))}, which would be its "
++                             "writable working directory. Move the target checkout outside "
++                             "the instance, then re-run.")
++    return root
++
++
++def _new_staging(d: Path, cfg: Config, edit_root: Path) -> Path:
++    """A fresh output directory for this Do, outside the instance, the bundle and the tree
++    the builder edits. Fresh per Do; the retries of one Do reuse it (#537)."""
++    staging = Path(tempfile.mkdtemp(prefix=f"{_STAGING_PREFIX}{d.name}-"))
++    for label, protected in (("instance root", cfg.root), ("bundle", d),
++                             ("edited tree", edit_root)):
++        if _inside(staging, protected):
++            shutil.rmtree(staging, ignore_errors=True)
++            raise _refuse(d, f"the builder's output directory would lie inside the {label} "
++                             f"{json.dumps(str(protected))} (is TMPDIR set inside it?). "
++                             "Point TMPDIR elsewhere, then re-run.")
++    return staging
++
++
++def _git_dirs(tree: Path) -> list[Path]:
++    """The git metadata a commit in ``tree`` writes: ``git rev-parse --git-dir`` and
++    ``--git-common-dir``. For a lane worktree both sit under the PRIMARY checkout's
++    ``.git`` (worktree.py `_wt_dir`, `ensure`), outside the tree itself, so the builder's
++    ``git add`` / ``commit`` / ``stash`` need them granted. ``[]`` for a tree that is not in
++    a git repository."""
++    found: list[Path] = []
++    for flag in ("--git-dir", "--git-common-dir"):
++        try:
++            out = subprocess.run(["git", "-C", str(tree), "rev-parse", flag],
++                                 capture_output=True, text=True, timeout=60)
++        except (OSError, subprocess.SubprocessError):
++            return []
++        value = out.stdout.strip()
++        if out.returncode != 0 or not value:
++            return []
++        p = Path(value)
++        found.append((p if p.is_absolute() else tree / p).resolve())
++    return list(dict.fromkeys(found))
++
++
++def _seed_builder_project(cfg: Config, staging: Path) -> None:
++    """Copy the project's ``.claude/agents`` and ``.claude/hooks`` into the builder's cwd.
++
++    A cwd-discovery family (claude) finds ``--agent builder`` and the agent's
++    ``builder_guard`` PreToolUse hook (``$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py``,
++    the agent's own frontmatter) from its cwd — which is now this directory, not the
++    instance root. The reviewer's seed (:func:`_seed_sandbox_agents`) is best-effort; this
++    one is NOT: a copy error raises, and Do never runs the builder without its guard."""
++    for sub in ("agents", "hooks"):
++        src = cfg.root / ".claude" / sub
++        if src.is_dir():
++            shutil.copytree(src, staging / ".claude" / sub, dirs_exist_ok=True,
++                            ignore_dangling_symlinks=True,
++                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
++
++
++def _seed_builder_settings(cfg: Config, staging: Path, profile: families.FamilyProfile, *,
++                           writable: list[Path], read_only: list[Path],
++                           sandbox: bool) -> None:
++    """The builder's project settings, seeded into its cwd (#919). Raises on a failed write.
++
++    The cwd is the builder's output directory, and the flag the caller passes
++    (``--setting-sources project``) makes this file — plus managed policy — the only
++    settings the builder loads, so the operator's own user-scope allows cannot union in.
++
++    * ``permissions.deny`` — an ``Edit`` rule on every ``read_only`` directory (the
++      instance root and the bundle) and on the seeded ``.claude/`` itself, in both
++      spellings. Claude Code applies an ``Edit`` deny to every file-editing tool, and merges
++      it into the Bash sandbox's write-deny list, so neither path is writable to the
++      builder; a deny wins over any allow, ``--add-dir`` included.
++    * ``sandbox`` (unless the instance opted out, ``[leaves.builder] sandbox = false``) —
++      ON and fail-closed, as for the plan reviewer (:func:`_seed_plan_sandbox_settings`):
++      ``allowUnsandboxedCommands: false`` (the retry escape hatch is ignored) and
++      ``failIfUnavailable: true`` (a host that cannot run the sandbox REFUSES to start the
++      builder rather than running it unconfined). On top: the Check-leaf grants the
++      instance opted into (:func:`_check_leaf_grants`), and ``filesystem.allowWrite`` for
++      the tree the builder edits plus its git metadata (:func:`_git_dirs`), so ``git
++      commit`` works inside the sandbox. ``denyWrite`` repeats the denies above for Bash.
++    """
++    deny_dirs = [*read_only, staging / ".claude"]
++    policy: dict = {}
++    if sandbox:
++        block = dict(_check_leaf_grants(cfg, profile))
++        block.update({"enabled": True,
++                      "allowUnsandboxedCommands": False,
++                      "failIfUnavailable": True})
++        block["filesystem"] = {
++            "allowWrite": list(dict.fromkeys(s for p in writable for s in _spellings(p))),
++            "denyWrite": list(dict.fromkeys(s for p in deny_dirs for s in _spellings(p))),
++        }
++        policy["sandbox"] = block
++    # `Edit(//abs/**)` is the absolute-path form of a Claude Code path rule.
++    policy["permissions"] = {"deny": sorted({f"Edit(/{s}/**)" for p in deny_dirs
++                                             for s in _spellings(p)})}
++    dest = staging / ".claude"
++    dest.mkdir(parents=True, exist_ok=True)
++    (dest / "settings.json").write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
++
++
++def _builder_launch(d: Path, cfg: Config, profile: families.FamilyProfile, staging: Path,
++                    edit_root: Path, wt: Path | None) -> tuple[Path, dict, list[str], str]:
++    """``(workdir, env, extra_argv, unconfined)`` for this Do's builder (#919).
++
++    ``unconfined`` is "" when a sandbox bounds the builder, else why none does — the one
++    "ran unconfined" line names it. Every family gets its output directory in
++    ``$PDCA_DO_OUTPUT`` and its tool caches (``XDG_CACHE_HOME``, ``PRE_COMMIT_HOME``) in it,
++    so a pre-commit hook run under a sandbox writes there and not into ``~/.cache``.
++
++    * cwd-discovery (claude): cwd = the output directory, seeded with the agents, the guard
++      hook and the settings above; granted the edited tree (``--add-dir``) and confined to
++      the seeded settings (``--setting-sources project``). Never the instance root.
++    * cwd-confined (codex, gemini): cwd = the edited tree (#136); the output directory, not
++      the bundle, is the extra writable root (the grounding flag).
++    * no mechanism (generic): cwd = the edited tree, nothing granted; unconfined.
++    """
++    env = {DO_OUTPUT_ENV: str(staging),
++           "XDG_CACHE_HOME": str(staging / ".cache"),
++           "PRE_COMMIT_HOME": str(staging / ".cache" / "pre-commit")}
++    if wt is not None:
++        env["PDCA_WORKTREE"] = str(wt)
++    if profile.cwd_discovery:
++        git_dirs = _git_dirs(edit_root)
++        for g in git_dirs:
++            for label, protected in (("instance root", cfg.root), ("bundle", d)):
++                if _inside(g, protected):
++                    raise _refuse(d, f"the git metadata of the builder's tree "
++                                     f"{json.dumps(str(g))} lies inside the {label} "
++                                     f"{json.dumps(str(protected))}, which the builder may not "
++                                     "write. Move the target checkout outside the instance, "
++                                     "then re-run.")
++        sandboxed = bool(profile.settings_scope_argv) and cfg.builder_sandbox
++        try:
++            _seed_builder_project(cfg, staging)
++            _seed_builder_settings(cfg, staging, profile, writable=[edit_root, *git_dirs],
++                                   read_only=[d, cfg.root], sandbox=sandboxed)
++        except OSError as exc:  # shutil.Error is an OSError too
++            raise _refuse(d, f"could not seed the builder's agents, guard hook and sandbox "
++                             f"policy into {json.dumps(str(staging))} ({exc}); the builder "
++                             "is never run without them.") from exc
++        extra = [profile.grounding_flag, str(edit_root)] if profile.grounding_flag else []
++        extra += list(profile.settings_scope_argv)
++        if sandboxed:
++            unconfined = ""
++        elif profile.settings_scope_argv:
++            unconfined = "[leaves.builder] sandbox = false"
++        else:
++            unconfined = (f"the '{profile.name}' family cannot be confined to the settings "
++                          "the harness seeds")
++        return staging, env, extra, unconfined
++    if profile.grounding_flag:
++        return edit_root, env, [profile.grounding_flag, str(staging)], ""
++    return (edit_root, env, [],
++            f"the '{profile.name}' family has no sandbox the harness configures")
++
++
++def _scrub_past_plan(d: Path, before: dict[str, bool]) -> list[str]:
++    """Remove a ``patch.diff`` / close marker the builder wrote straight into the bundle.
++
++    Either one makes the bundle read past PLANNED (state.py `state`), and Do only starts at
++    PLANNED, so one that is there now and was not when Do started did not come through
++    copy-in. Removed — a directory of that name too — so the bundle never reads past
++    PLANNED without copy-in; the staged patch.diff, if any, replaces it. Returns the names
++    removed."""
++    removed: list[str] = []
++    for name in ("patch.diff", state.CLOSE_MARKER):
++        p = d / name
++        if before.get(name) or not os.path.lexists(p):
++            continue
++        if p.is_dir() and not p.is_symlink():
++            shutil.rmtree(p)
++        else:
++            p.unlink()
++        removed.append(name)
++    return removed
++
++
++def _copy_in(d: Path, staging: Path, copied: list[str]) -> None:
++    """Copy the Do-owned names from the builder's output directory into the bundle.
++
++    Only :func:`_do_owned_names`, in that order, ``patch.diff`` LAST — so a copy that fails
++    part-way leaves the bundle PLANNED. Fail-closed: every source must be a regular file
++    whose real path is inside the output directory (no symlink out of it), and every
++    destination must resolve inside the bundle; otherwise nothing is copied. Each file is
++    written to a temporary name in its destination directory and renamed into place, so no
++    reader sees half a patch. ``copied`` collects the names actually renamed in."""
++    real_staging, real_bundle = staging.resolve(), d.resolve()
++    plan: list[tuple[str, Path, Path]] = []
++    for name in _do_owned_names(d):
++        src, dest = staging / name, d / name
++        if not os.path.lexists(src):
++            continue
++        if (not stat.S_ISREG(os.lstat(src).st_mode)
++                or not src.resolve().is_relative_to(real_staging)):
++            raise _refuse(d, f"the builder's {json.dumps(name)} is not a regular file inside "
++                             f"its output directory {json.dumps(str(staging))}; nothing was "
++                             "copied in.")
++        if not dest.parent.resolve().is_relative_to(real_bundle):
++            raise _refuse(d, f"{json.dumps(name)} would be copied to a path outside the "
++                             f"bundle {json.dumps(str(d))}; nothing was copied in.")
++        plan.append((name, src, dest))
++    temps: list[Path] = []
++    try:
++        for _name, src, dest in plan:
++            dest.parent.mkdir(parents=True, exist_ok=True)
++            fd, tmp = tempfile.mkstemp(dir=dest.parent, prefix=_COPY_IN_PREFIX)
++            os.close(fd)
++            temps.append(Path(tmp))
++            shutil.copyfile(src, tmp)
++        for (name, _src, dest), tmp in zip(plan, temps):
++            os.replace(tmp, dest)
++            copied.append(name)
++    finally:
++        for tmp in temps:
++            with contextlib.suppress(OSError):
++                tmp.unlink()
++
++
++def _bring_in(d: Path, staging: Path, before: dict[str, bool], copied: list[str]) -> None:
++    """After a builder exited 0: take in its Do-owned outputs, or refuse (#919).
++
++    1. A ``patch.diff`` / close marker it wrote straight into the bundle is removed
++       (:func:`_scrub_past_plan`).
++    2. While a Check- or sign-off-owned file is in the bundle, nothing is copied in: one
++       line names the files, the bundle stays PLANNED, and Do raises.
++    3. Otherwise copy-in (:func:`_copy_in`). A builder that wrote ``patch.diff`` into the
++       bundle and staged none raises too: re-running it would only repeat that.
++    """
++    scrubbed = _scrub_past_plan(d, before)
++    try:
++        held = state.later_beat_evidence(d)
++    except OSError as exc:
++        raise _refuse(d, f"cannot list the bundle after the builder exited ({exc}), so it "
++                         "cannot be shown to hold no Check/sign-off files; nothing was copied "
++                         "in.") from exc
++    if held:
++        raise _refuse(d, _hold_line(d, held, after=True))
++    _copy_in(d, staging, copied)
++    if not scrubbed:
++        if "patch.diff" not in copied:
++            print(f"leaves: {d.name} — the builder exited 0 but left no patch.diff in its "
++                  f"output directory {staging}; the bundle stays {state.PLANNED}.",
++                  file=sys.stderr)
++        return
++    if "patch.diff" in copied:
++        print(f"leaves: {d.name} — the builder also wrote {', '.join(scrubbed)} straight "
++              "into the bundle; removed, and the patch.diff from its output directory was "
++              "copied in instead.", file=sys.stderr)
++        return
++    raise _refuse(d, f"the builder wrote {', '.join(scrubbed)} straight into the bundle "
++                     f"and none into its output directory {json.dumps(str(staging))}; "
++                     f"removed, so the bundle stays {state.PLANNED}. A builder writes its "
++                     f"outputs to ${DO_OUTPUT_ENV}.")
++
++
++def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int, *,
++                      run: dict | None = None) -> None:
+     """Run Do on a command backend: set up isolation, then invoke the leaf resiliently.
+ 
+     Every failure here — setup or invocation — still reaches `build.error.log` and is still
+     re-raised, so `flow._isolate` contains it and drops just this bundle: an INVOCATION
+     failure is recorded attempt by attempt by `_invoke_leaf_resilient`, a SETUP failure by
+     the caller's capture.
++
++    The builder writes nowhere in the harness instance (#919). It gets an output directory
++    of its own (``$PDCA_DO_OUTPUT``); a cwd-discovery family (claude) runs IN it, under a
++    seeded fail-closed sandbox that denies writes to the instance root and the bundle; a
++    cwd-confined family (codex) runs in the worktree with the output directory as its extra
++    writable root. After the builder exits 0 the driver copies the Do-owned names in
++    (:func:`_bring_in`). ``run`` receives ``staging`` and ``copied`` for the failure report.
+     """
++    run = {} if run is None else run
++    copied: list[str] = run.setdefault("copied", [])
++    # The hold comes FIRST (#919): no attempt is recorded, no worktree reset, nothing
++    # launched, while a Check- or sign-off-owned file sits in the bundle.
++    _hold_before_do(d)
++    # What made the bundle read PLANNED: neither of these is there. One that is there after
++    # the builder ran did not come through copy-in (`_scrub_past_plan`).
++    before = {name: os.path.lexists(d / name) for name in ("patch.diff", state.CLOSE_MARKER)}
+     _record_loop_attempt(d, n, builder, cfg)
+     # Isolate Do in a per-cycle worktree off the base (issue #94) so the host's
+-    # primary checkout is never mutated. Best-effort for the cases isolation can't apply
+-    # (None ⇒ edit in place); a real checkout whose base ref won't resolve RAISES (#235).
++    # primary checkout is never mutated. With no worktree, the target checkout is granted
++    # in its place, or Do refuses (`_builder_edit_root`); a real checkout whose base ref
++    # won't resolve RAISES (#235).
+     wt = worktree.ensure(d, cfg)
++    # The profile is the SELECTED builder's, so an escalated/variant backend gets its own.
+     profile = cfg.profile(builder)
+-    if wt and profile.cwd_discovery:
+-        # A cwd-discovery family (claude) finds its subagents AND the builder_guard
+-        # PreToolUse hook by walking up from its cwd, so cwd MUST stay the harness root
+-        # (.claude/agents + .claude/settings live there). Confining its cwd to the
+-        # worktree would hide both — `--agent builder` would not resolve and the
+-        # STOP-discipline guard would not load. It is grounded in the worktree via
+-        # the profile's grounding flag + the prompt instead (as in #94), not by cwd.
+-        # (The profile is the SELECTED builder's, so an escalated/variant claude
+-        # backend gets this too.)
+-        extra = [profile.grounding_flag, str(wt)] if profile.grounding_flag else None
+-        workdir, env = cfg.root, {"PDCA_WORKTREE": str(wt)}
+-    elif wt:
+-        # Other command builders (codex, a local agentic CLI) have no cwd-walking agent
+-        # machinery, so CONFINE them by running *in* the worktree (cwd): otherwise the
+-        # leaf is launched from the harness root with nothing stopping it from writing
+-        # the host checkout or a sibling repo, breaking one-bundle-one-diff (issue #136).
+-        # But the builder must ALSO read brief.md and write its artifacts (patch.diff /
+-        # the test / build-notes.md) in the BUNDLE dir, which is outside that cwd — and a
+-        # sandboxing family (codex `--sandbox workspace-write`) can only write cwd + roots
+-        # granted with its grounding flag. So grant the bundle dir as an extra writable
+-        # root (#230); a family with no grounding flag (generic) is unsandboxed and reaches
+-        # it anyway. cwd stays the worktree, so #136 still confines source edits.
+-        workdir, env = wt, {"PDCA_WORKTREE": str(wt)}
+-        extra = [profile.grounding_flag, str(d)] if profile.grounding_flag else None
+-    else:
+-        workdir, env, extra = cfg.root, None, None  # best-effort: edit in place, as before
++    edit_root = _builder_edit_root(d, cfg, wt, profile)
++    staging = _new_staging(d, cfg, edit_root)
++    run["staging"] = staging
++    workdir, env, extra, unconfined = _builder_launch(d, cfg, profile, staging, edit_root, wt)
+     if not profile.native_guard:
+         # A family without its own PreToolUse STOP hook gets the driver's `gh`
+         # PATH shim — the same builder_guard rules, enforced vendor-neutrally.
+@@ -2529,13 +2924,13 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
+     # derivation, as at the other three call sites: build.error.log → build.memory.jsonl,
+     # the same file this call used to name explicitly (#420 unchanged).
+     #
+-    # Attempt 1 is sent exactly today's prompt, built here as before. A retry is told its
+-    # predecessor died mid-flight and that anything it finds is that attempt's residue
+-    # (`_build_prompt(dead_attempts=…)`) — `worktree.ensure` ran once, above, so the
+-    # worktree and the bundle still hold whatever the dead attempt left. `spent` counts
++    # Attempt 1 is sent the task prompt, built here. A retry is told its predecessor died
++    # mid-flight and that anything it finds is that attempt's residue
++    # (`_build_prompt(dead_attempts=…)`) — `worktree.ensure` and the output directory were
++    # set up once, above, so both still hold whatever the dead attempt left. `spent` counts
+     # the attempts actually spawned (the wrapper asks for attempt N's prompt right before
+     # spawning it), which is what the failure report names — not the budget.
+-    first = _build_prompt(d, cfg, worktree_root=wt)
++    first = _build_prompt(d, cfg, worktree_root=wt, output_dir=staging, edit_root=edit_root)
+     spent = 0
+ 
+     def prompt_for(attempt: int) -> str:
+@@ -2543,29 +2938,57 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
+         spent = attempt
+         if attempt == 1:
+             return first
+-        return _build_prompt(d, cfg, worktree_root=wt, dead_attempts=attempt - 1)
++        return _build_prompt(d, cfg, worktree_root=wt, dead_attempts=attempt - 1,
++                             output_dir=staging, edit_root=edit_root)
+ 
+     try:
+-        # Watch the bundle d so the heartbeat shows patch.diff / build-notes.md appearing.
+-        err = _invoke_leaf_resilient(
+-            builder, workdir, prompt_for,
+-            error_log=d / BUILD_ERROR_LOG,
+-            label=f"Do {d.name}",
+-            status=lambda: progress.bundle_activity(d, ("patch.diff", "build-notes.md")),
+-            stream_json=True,  # Tier 3: show the builder's live tool-use
+-            env=env, extra_argv=extra, cfg=cfg,
+-        )
+-    except OSError as unwritable:
+-        # The bundle could not hold the builder's settled record. The wrapper raises that
+-        # write's OSError FROM the builder's own failure; Do's contract is that the
+-        # builder's failure — not the bookkeeping about it — reaches the flow (#286).
+-        err = unwritable.__cause__
+-        if err is None:
+-            raise
+-        print(f"leaves: {d.name} — could not write {BUILD_ERROR_LOG} ({unwritable})",
+-              file=sys.stderr)
++        try:
++            # Watch the output directory so the heartbeat shows patch.diff /
++            # build-notes.md appearing where the builder writes them.
++            err = _invoke_leaf_resilient(
++                builder, workdir, prompt_for,
++                error_log=d / BUILD_ERROR_LOG,
++                label=f"Do {d.name}",
++                status=lambda: progress.bundle_activity(staging,
++                                                        ("patch.diff", "build-notes.md")),
++                stream_json=True,  # Tier 3: show the builder's live tool-use
++                env=env, extra_argv=extra, cfg=cfg,
++            )
++        except OSError as unwritable:
++            # The bundle could not hold the builder's settled record. The wrapper raises
++            # that write's OSError FROM the builder's own failure; Do's contract is that the
++            # builder's failure — not the bookkeeping about it — reaches the flow (#286).
++            err = unwritable.__cause__
++            if err is None:
++                raise
++            print(f"leaves: {d.name} — could not write {BUILD_ERROR_LOG} ({unwritable})",
++                  file=sys.stderr)
++    finally:
++        if unconfined:
++            # One line per Do, whatever the outcome (#919): nothing but the copy-in
++            # refusal guarded the bundle from this builder.
++            print(f"leaves: {d.name} — the builder ran unconfined ({unconfined}): no "
++                  "sandbox kept it out of the bundle, so only the copy-in refusal guarded "
++                  "the bundle.", file=sys.stderr)
+     if err is None:
++        _bring_in(d, staging, before, copied)
++        # Taken in: the output directory has served its purpose. A Do that does not get
++        # here keeps it, and `_report_failed_do` names it.
++        shutil.rmtree(staging, ignore_errors=True)
+         return
++    # A failed builder copies nothing in. Whatever it planted that would make the bundle read
++    # past PLANNED goes; whatever later-beat file it left is named once, as the hold the next
++    # Do will meet. Never allowed to mask the builder's own failure, which is re-raised.
++    with contextlib.suppress(OSError):
++        scrubbed = _scrub_past_plan(d, before)
++        if scrubbed:
++            print(f"leaves: {d.name} — removed {', '.join(scrubbed)} the failed builder "
++                  "wrote straight into the bundle.", file=sys.stderr)
++        held = state.later_beat_evidence(d)
++        if held:
++            print(f"leaves: {d.name} — the failed builder left files only Check or sign-off "
++                  f"may write: {json.dumps(held)}; the next Do is refused until they are "
++                  f"moved out of {json.dumps(str(d))}.", file=sys.stderr)
+     if getattr(err, "transient", False):
+         print(f"leaves: {d.name} — transient: the builder leaf exited "
+               f"{getattr(err, 'returncode', '?')} on transient infra (before emitting any "
+@@ -2576,7 +2999,14 @@ def _do_build_command(d: Path, cfg: Config, builder: LeafConfig, n: int) -> None
+ 
+ 
+ def _build_prompt(d: Path, cfg: Config | None = None, *,
+-                  worktree_root: Path | None = None, dead_attempts: int = 0) -> str:
++                  worktree_root: Path | None = None, dead_attempts: int = 0,
++                  output_dir: Path | None = None, edit_root: Path | None = None) -> str:
++    # `output_dir` (#919) — where the builder writes its three outputs: its own output
++    # directory, never the bundle, which it reads (brief.md) but must not write; the driver
++    # copies the outputs in after it exits. The same directory is in $PDCA_DO_OUTPUT, which
++    # is how the prompt names it when the caller has none to give. `edit_root` is the tree
++    # it was granted; named only when there is no worktree, since $PDCA_WORKTREE then says
++    # nothing and the builder no longer starts in the instance root.
+     # `dead_attempts` (#537) — how many earlier attempts of THIS Do's builder died before
+     # this one was spawned. 0 (every caller but a retry) adds nothing, so the prompt is
+     # byte-identical; otherwise the retry notice sits between the task and the rubric.
+@@ -2594,10 +3024,16 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
+     # so an ownership check alone would still prefer a tree the builder is not editing.
+     rubric = (rubric_mod.for_builder(d, cfg, worktree_root=worktree_root)
+               if cfg is not None else "")
++    out = (f"{output_dir} (also in ${DO_OUTPUT_ENV})" if output_dir is not None
++           else f"${DO_OUTPUT_ENV}")
++    in_place = (f" There is no worktree for this Do: make ALL target-source edits in the "
++                f"target checkout {edit_root}." if worktree_root is None and edit_root
++                else "")
+     return (
+         f"You are the Do builder. Read {d}/brief.md. If $PDCA_WORKTREE is set, make ALL "
+         "target-source edits there — it is an isolated git worktree off the target's base "
+-        "(the host's primary checkout is NOT touched); cite path:line against it. Build to "
++        "(the host's primary checkout is NOT touched); cite path:line against it."
++        f"{in_place} Build to "
+         "satisfy the brief's **Success "
+         "criterion** (the real end result), not a narrower proxy — an item is done only "
+         "when that end result holds, proven red→green; a green mechanical check on "
+@@ -2605,9 +3041,12 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
+         "ADR / proposal / spec), READ that document — it is the authoritative plan and the "
+         "brief only points at it; build to it and cite it. If brief.md carries an '## Iteration N — "
+         "carry-forward' block, address it (the previous attempt's rationale + failing "
+-        "gate) and do NOT repeat the rejected approach. Produce, in the bundle directory "
+-        f"{d}: (1) patch.diff — a unified diff against the brief's target branch; "
+-        "(2) the test file the brief names, red before the fix and green after; "
++        f"gate) and do NOT repeat the rejected approach. Produce, in your output directory "
++        f"{out} — NOT in the bundle directory {d}, which you must not write (the driver "
++        "copies these three outputs into it after you exit, and nothing else): "
++        "(1) patch.diff — a unified diff against the brief's target branch; "
++        "(2) the test file the brief names, at that same relative path under your output "
++        "directory, red before the fix and green after; "
+         "(3) build-notes.md — your rationale (withheld from the reviewer). Cite "
+         "path:line on the target branch for every change. To run the test red→green, "
+         "use the project's own test runner (it provides a timeout and whatever "
+@@ -2630,21 +3069,23 @@ def _build_prompt(d: Path, cfg: Config | None = None, *,
+         "runs the target's own hooks (formatter/linters), which no PDCA gate models, so a patch the target's "
+         "commit hook would reject is not done even if every gate is green. Do NOT push, "
+         "open, or mark any PR ready."
+-    ) + (_retry_notice(d, dead_attempts, worktree_root) if dead_attempts else "") + rubric
++    ) + (_retry_notice(d, dead_attempts, worktree_root, output_dir)
++         if dead_attempts else "") + rubric
+ 
+ 
+-def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None) -> str:
++def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None,
++                  output_dir: Path | None = None) -> str:
+     """What a RETRIED builder is told about the attempt(s) that died before it (#537).
+ 
+-    `worktree.ensure` runs once per Do, before the retry wrapper, so a retry opens the
+-    same worktree and bundle its predecessor was working in. Unwarned, it can read a
+-    partial patch.diff / build-notes.md / test file there as a finished build and exit 0,
+-    and a half-written attempt is then reported as the leaf's success. Every sentence is
+-    true of the disk as it is when the retry is spawned: Do only starts from PLANNED
+-    (driver.py:69-75), i.e. with no patch.diff (state.py:347), so nothing of this kind in
+-    the bundle came from a finished build — though a build-notes.md or test file may be an
+-    earlier failed Do's, so the notice does not name WHICH attempt left it; and the pointer
+-    at the error log is given only when the per-attempt record (#540) is there to read.
++    `worktree.ensure` and the output directory are set up once per Do, before the retry
++    wrapper, so a retry opens the same worktree and output directory its predecessor was
++    working in. Unwarned, it can read a partial patch.diff / build-notes.md / test file
++    there as a finished build and exit 0, and a half-written attempt is then reported as
++    the leaf's success. Every sentence is true of the disk as it is when the retry is
++    spawned: the output directory is fresh at the start of each Do (#919), so anything of
++    this kind in it was left by an earlier attempt of THIS Do, which did not finish; and the
++    pointer at the error log is given only when the per-attempt record (#540) is there to
++    read.
+     """
+     record = d / BUILD_ERROR_LOG
+     log = (f" The harness's record of how it died (exit status and captured stderr tail) "
+@@ -2652,11 +3093,13 @@ def _retry_notice(d: Path, dead_attempts: int, worktree_root: Path | None) -> st
+     edits = ("any change already in the worktree ($PDCA_WORKTREE) — it is NOT reset "
+              "between attempts" if worktree_root is not None else
+              "any source edit already made in place")
++    where = output_dir if output_dir is not None else f"${DO_OUTPUT_ENV}"
+     before = "attempt" if dead_attempts == 1 else f"{dead_attempts} attempts"
+     return (
+         f"\n\nRETRY NOTICE — this is attempt {dead_attempts + 1} of this Do's builder leaf. "
+         f"The previous {before} died MID-FLIGHT (exited non-zero); the work was NOT "
+-        f"finished.{log} Any patch.diff, build-notes.md or test file you find in {d}, and "
++        f"finished.{log} Any patch.diff, build-notes.md or test file you find in your "
++        f"output directory {where}, and "
+         f"{edits}, is INCOMPLETE RESIDUE of an attempt that did not finish: verify it "
+         "against the brief's Success criterion and complete or replace it. Never treat any "
+         "of it as evidence the work is done, and re-run the test red→green yourself rather "
+@@ -3114,7 +3557,42 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+     this file at all — it reads none of it. Its grants ride on ``argv`` instead: ``[leaves.sandbox]
+     network_access`` opens its socket/network layer, which is the only thing that reaches the
+     docker socket *or* api.github.com there (#291, :func:`_sandbox_argv`).
++
++    The grants themselves are computed by :func:`_check_leaf_grants`, which the Do builder's
++    seed (:func:`_seed_builder_settings`, #919) reads too: the builder runs under the same
++    opted-in grants, inside a policy of its own.
+     """
++    granted = _check_leaf_grants(cfg, profile)
++    if not granted:
++        return True   # nothing promised, nothing to seed
++    try:
++        dest = sandbox / ".claude"
++        dest.mkdir(parents=True, exist_ok=True)
++        (dest / "settings.json").write_text(
++            json.dumps({"sandbox": granted}, indent=2), encoding="utf-8")
++    except OSError as exc:
++        # FAIL CLOSED (PR #290 review). This used to warn "the leaf runs under the ambient
++        # sandbox policy" and carry on — the exact OPPOSITE of what happened. The caller still
++        # passed `--setting-sources project`, so the leaf loaded ONLY project scope … which is
++        # this file, which does not exist. No `sandbox.enabled` (it defaults FALSE), and the
++        # operator's own user-scope sandbox dropped along with it: the leaf ran COMPLETELY
++        # unconfined, under a message asserting it was protected.
++        #
++        # False makes the caller WITHHOLD `--setting-sources`, so the leaf keeps the operator's
++        # ambient sandbox. The exemption then simply does not happen and a Docker-backed leg
++        # defers to a human, exactly as when none is configured. Degrade the FEATURE, never the
++        # BOUNDARY.
++        print(f"leaves: could not seed sandbox settings into {sandbox} ({exc}); the exemption "
++              "did NOT take effect — the leaf keeps the operator's ambient sandbox and a "
++              "Docker-backed leg will defer to a human", file=sys.stderr)
++        return False
++    return True
++
++
++def _check_leaf_grants(cfg: Config, profile: families.FamilyProfile) -> dict:
++    """The ``sandbox`` keys a Check leaf of ``profile``'s family is granted — computed, not
++    written (the reasoning for each is on :func:`_seed_sandbox_settings`). ``{}`` when the
++    instance opted into nothing."""
+     src = cfg.root / ".claude" / "settings.json"
+     granted: dict = {}
+ 
+@@ -3206,31 +3684,7 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+                   f"'{profile.name}' family cannot be confined to the harness's own settings, "
+                   f"so a per-command exemption cannot be bounded — NOT granted. {posture}",
+                   file=sys.stderr)
+-
+-    if not granted:
+-        return True   # nothing promised, nothing to seed
+-    try:
+-        dest = sandbox / ".claude"
+-        dest.mkdir(parents=True, exist_ok=True)
+-        (dest / "settings.json").write_text(
+-            json.dumps({"sandbox": granted}, indent=2), encoding="utf-8")
+-    except OSError as exc:
+-        # FAIL CLOSED (PR #290 review). This used to warn "the leaf runs under the ambient
+-        # sandbox policy" and carry on — the exact OPPOSITE of what happened. The caller still
+-        # passed `--setting-sources project`, so the leaf loaded ONLY project scope … which is
+-        # this file, which does not exist. No `sandbox.enabled` (it defaults FALSE), and the
+-        # operator's own user-scope sandbox dropped along with it: the leaf ran COMPLETELY
+-        # unconfined, under a message asserting it was protected.
+-        #
+-        # False makes the caller WITHHOLD `--setting-sources`, so the leaf keeps the operator's
+-        # ambient sandbox. The exemption then simply does not happen and a Docker-backed leg
+-        # defers to a human, exactly as when none is configured. Degrade the FEATURE, never the
+-        # BOUNDARY.
+-        print(f"leaves: could not seed sandbox settings into {sandbox} ({exc}); the exemption "
+-              "did NOT take effect — the leaf keeps the operator's ambient sandbox and a "
+-              "Docker-backed leg will defer to a human", file=sys.stderr)
+-        return False
+-    return True
++    return granted
+ 
+ 
+ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile, *,
+diff --git a/template/src/pdca_harness/state.py b/template/src/pdca_harness/state.py
+index 61f26ed..8731a23 100644
+--- a/template/src/pdca_harness/state.py
++++ b/template/src/pdca_harness/state.py
+@@ -8,7 +8,9 @@ and inspectable (``ls`` answers the question).
+ 
+ from __future__ import annotations
+ 
++import fnmatch
+ import json
++import os
+ import re
+ from pathlib import Path
+ 
+@@ -182,6 +184,108 @@ DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl")
+ # below and break termination, which is the worse bug.
+ CYCLE_EVIDENCE_ONLY = ("auto-iterate.json", "loop-telemetry.json", "deferred-findings.json")
+ 
++# Which beat owns each state-bearing bundle file (#919). A bundle file counts as evidence only
++# if the beat that owns it wrote it (docs 02/03: state is the files present), and the Do
++# builder is the one leaf that runs while every later beat's files are still absent. So the
++# builder writes nowhere in the bundle: it writes into an output directory of its own, and the
++# driver copies the DO-owned names in afterwards (`leaves._copy_in`). Two readers:
++#   * the `do` rows are what copy-in may copy (plus the test path(s) the brief names, which
++#     live under the bundle at a brief-chosen path and so cannot be listed here);
++#   * the `check` / `signoff` rows hold Do back: while one sits in the bundle, Do neither
++#     starts nor copies anything in (:func:`later_beat_evidence`).
++# The archive lists above keep their own consumers (`_archive_iteration`, `is_resolved`).
++#
++# Keys are names or `fnmatch` patterns, matched against a bundle's TOP-LEVEL entries, and
++# each name must match exactly one owner. The shared `*.error.log` / `*.memory.jsonl` globs
++# of DOWNSTREAM_GLOBS have three writers, so they are split here by owner: the Do leaf's
++# logs are the driver's (`leaves.BUILD_ERROR_LOG`, written by the retry wrapper, not by the
++# builder), a plan reviewer's are Plan's (`leaves.py`, `plan-advisory-<id>.error.log`) and
++# every Check leaf's are Check's (`check-review.*`, `check-advisory-<id>.*`). A Plan-owned
++# log therefore never holds Do back. A name no key matches has no owner and never blocks.
++OWNER_PLAN = "plan"
++OWNER_DO = "do"
++OWNER_DRIVER = "driver"
++OWNER_CHECK = "check"
++OWNER_SIGNOFF = "signoff"
++
++EVIDENCE_OWNERS: dict[str, str] = {
++    # Plan: the brief and the tracker thread it was written from, and every plan-review
++    # artifact, record and log (`plan-advisory-benefit.json`; `plan-advisory-cleared.json`,
++    # which the iterate-do transition writes but which lives and is archived with them).
++    "brief.md": OWNER_PLAN,
++    "notes.json": OWNER_PLAN,
++    "plan-advisory-*.md": OWNER_PLAN,
++    "plan-advisory-*.error.log": OWNER_PLAN,
++    "plan-advisory-*.memory.jsonl": OWNER_PLAN,
++    "plan-advisory-benefit.json": OWNER_PLAN,
++    "plan-advisory-cleared.json": OWNER_PLAN,
++    # Do: what the builder produces.
++    "patch.diff": OWNER_DO,
++    "build-notes.md": OWNER_DO,
++    # The driver, during Do or between beats: the close fast path (`driver._do_close`), the
++    # rubric snapshot the builder prompt takes, the builder's error/memory logs, and the
++    # cross-attempt ledgers (CYCLE_EVIDENCE_ONLY), which survive an iterate by design.
++    CLOSE_MARKER: OWNER_DRIVER,
++    "MANUAL-VERIFICATION.md": OWNER_DRIVER,
++    "rubric-snapshot.md": OWNER_DRIVER,
++    "build.error.log": OWNER_DRIVER,
++    "build.memory.jsonl": OWNER_DRIVER,
++    "auto-iterate.json": OWNER_DRIVER,
++    "loop-telemetry.json": OWNER_DRIVER,
++    "deferred-findings.json": OWNER_DRIVER,
++    # Check: gates, reviewers, the measured size, the dependency verdict, the assembled SUMMARY.
++    "check-gates.json": OWNER_CHECK,
++    "check-gates.md": OWNER_CHECK,
++    GATE_LOGS_DIR: OWNER_CHECK,
++    "check-review.md": OWNER_CHECK,
++    "check-advisory-*.md": OWNER_CHECK,
++    "check-*.error.log": OWNER_CHECK,
++    "check-*.memory.jsonl": OWNER_CHECK,
++    "size-signal.json": OWNER_CHECK,
++    DEPENDENCY_ADJUDICATION: OWNER_CHECK,
++    "SUMMARY.md": OWNER_CHECK,
++    # Sign-off and what follows it: the decision (applied with no human present when found,
++    # `flow._apply_recorded_decision`), its carry-forward, the merge-mode remarks, the
++    # tracker comment `cleanup` posts verbatim, and the two publish artifacts.
++    "signoff-decision": OWNER_SIGNOFF,
++    SESSION_CARRY: OWNER_SIGNOFF,
++    MERGE_REMARKS: OWNER_SIGNOFF,
++    "tracker-comment.md": OWNER_SIGNOFF,
++    "commit-msg.txt": OWNER_SIGNOFF,
++    "pr-description.md": OWNER_SIGNOFF,
++}
++
++#: The owners whose files hold Do back while they sit in a PLANNED bundle (#919).
++LATER_BEAT_OWNERS = frozenset({OWNER_CHECK, OWNER_SIGNOFF})
++
++
++def evidence_owners(name: str) -> set[str]:
++    """Every owner whose :data:`EVIDENCE_OWNERS` key matches the bundle entry ``name``.
++
++    Matched without regard to case, so a name a case-insensitive filesystem would serve as
++    ``SUMMARY.md`` (``summary.md``, ``Summary.md``) is owned like it. The table is built so
++    that a real name gets at most one owner; a reader that finds more treats the name as
++    owned by each of them (the hold below then fails closed).
++    """
++    folded = name.casefold()
++    return {owner for pattern, owner in EVIDENCE_OWNERS.items()
++            if fnmatch.fnmatchcase(folded, pattern.casefold())}
++
++
++def later_beat_evidence(d: Path) -> list[str]:
++    """The top-level entries of bundle ``d`` that a Check or sign-off beat owns (#919).
++
++    What holds Do back: Do runs only at PLANNED, so any such entry there was not written by
++    the beat that owns it (or survived from an attempt nothing archived), and a Do that ran
++    beside it would let the bundle read straight past Check. The entry's presence is the
++    hold; moving it out is the release. Sorted, for a stable report.
++
++    Raises ``OSError`` when the bundle cannot be listed: the caller cannot then show that no
++    such entry is there, and must not proceed as if it had.
++    """
++    return sorted(name for name in os.listdir(d)
++                  if evidence_owners(name) & LATER_BEAT_OWNERS)
++
+ # §9 outcome token → bundle state. state owns the state names, so the mapping
+ # lives here; signoff knows only the tokens (no import cycle).
+ _OUTCOME_TO_STATE = {
+diff --git a/template/tests/test_build_error_log.py b/template/tests/test_build_error_log.py
+index e611793..c636ca0 100644
+--- a/template/tests/test_build_error_log.py
++++ b/template/tests/test_build_error_log.py
+@@ -41,8 +41,17 @@ def _no_backoff():
+     return mock.patch.object(leaves, "time", clock)
+ 
+ 
+-def _cfg(root: Path) -> Config:
+-    return Config(
++#: The brief names a target, checked out (a plain directory) BESIDE the instance. Since #919
++#: the builder never runs in the instance root, so with no worktree it is granted the target
++#: checkout in its place, and a brief whose target does not resolve is refused before launch.
++BRIEF = "- **Slug:** e\n- **Repo + branch target:** org/repo @ main\n"
++
++
++def _cfg(tmp: Path) -> Config:
++    root = tmp / "instance"
++    target = tmp / "target"
++    target.mkdir(parents=True, exist_ok=True)
++    cfg = Config(
+         root=root,
+         bundle_root=root / "results",
+         process_dir=root / "process",
+@@ -55,6 +64,8 @@ def _cfg(root: Path) -> Config:
+         reviewer=LeafConfig(mode="stub", family="codex"),
+         worktree=False,          # edit in place — keep the slice free of git
+     )
++    cfg.repo_checkouts = {"org/repo": str(target)}
++    return cfg
+ 
+ 
+ class BuildErrorLog(unittest.TestCase):
+@@ -63,7 +74,7 @@ class BuildErrorLog(unittest.TestCase):
+         self.cfg = _cfg(self.tmp)
+         self.d = self.cfg.bundle("ERR")
+         self.d.mkdir(parents=True)
+-        (self.d / "brief.md").write_text("- **Slug:** e\n", encoding="utf-8")
++        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
+ 
+     def tearDown(self) -> None:
+         shutil.rmtree(self.tmp, ignore_errors=True)
+@@ -162,9 +173,19 @@ class BuildErrorLog(unittest.TestCase):
+ 
+     def test_capture_never_masks_the_real_failure(self) -> None:
+         # If the log itself can't be written, the builder's exception still reaches the flow.
++        # Only the LOG's write fails: the builder's seed is written with write_text too, and a
++        # seed that cannot be written stops Do before the builder ever runs (#919).
++        real_write = Path.write_text
++
++        def log_unwritable(path, *a, **kw):
++            if path.name == leaves.BUILD_ERROR_LOG:
++                raise OSError("read-only fs")
++            return real_write(path, *a, **kw)
++
+         with mock.patch.object(leaves, "_invoke",
+                                side_effect=leaves.LeafError(1, ["claude"], output="boom")), \
+-                mock.patch.object(Path, "write_text", side_effect=OSError("read-only fs")), \
++                mock.patch.object(Path, "write_text", autospec=True,
++                                  side_effect=log_unwritable), \
+                 _no_backoff(), redirect_stderr(io.StringIO()):
+             with self.assertRaises(leaves.LeafError):
+                 leaves.do_build(self.d, self.cfg)
+@@ -187,7 +208,7 @@ class StreamlessFamiliesAreDiagnosableToo(unittest.TestCase):
+         self.cfg = _cfg(self.tmp)
+         self.d = self.cfg.bundle("ERR")
+         self.d.mkdir(parents=True)
+-        (self.d / "brief.md").write_text("- **Slug:** e\n", encoding="utf-8")
++        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
+ 
+     def tearDown(self) -> None:
+         shutil.rmtree(self.tmp, ignore_errors=True)
+diff --git a/template/tests/test_builder_retry.py b/template/tests/test_builder_retry.py
+index 6804214..5f36b5f 100644
+--- a/template/tests/test_builder_retry.py
++++ b/template/tests/test_builder_retry.py
+@@ -46,6 +46,7 @@ _RECORD = (
+     "import os,sys,shutil; open(os.environ['CNT'],'a').write('x'); "
+     "n=len(open(os.environ['CNT']).read()); "
+     "open(os.environ['PROMPTS']+'.%d'%n,'w').write(sys.stdin.read()); "
++    "open(os.environ['PROMPTS']+'.out.%d'%n,'w').write(os.environ.get('PDCA_DO_OUTPUT','')); "
+     "log=os.path.join(os.environ['BUNDLE'],'build.error.log'); "
+     "os.path.exists(log) and shutil.copyfile(log, os.environ['SEEN']+'.%d'%n); "
+ )
+@@ -61,16 +62,23 @@ _RECOVERS = _RECORD + (
+     "print('{\"type\": \"result\"}')"
+ )
+ # Transient on the first invocation ("first-death"), then a builder that did work — wrote
+-# a partial patch.diff and build-notes.md — and failed on the merits ("second-death").
++# a partial patch.diff and build-notes.md into its output directory (#919) — and failed on
++# the merits ("second-death").
+ _TRANSIENT_THEN_SUBSTANTIVE = _RECORD + (
+     "n==1 and (sys.stderr.write('first-death\\n'), sys.exit(1)); "
+-    "b=os.environ['BUNDLE']; "
++    "b=os.environ['PDCA_DO_OUTPUT']; "
+     "open(os.path.join(b,'patch.diff'),'w').write('--- a/x\\n+++ b/x\\n'); "
+     "open(os.path.join(b,'build-notes.md'),'w').write('half done\\n'); "
+     "print('{\"type\": \"assistant\"}'); sys.stderr.write('second-death\\n'); sys.exit(1)"
+ )
+-# Does work — a partial patch.diff — then fails on the merits on its only attempt.
++# Does work — a partial patch.diff in its output directory — then fails on the merits on its
++# only attempt.
+ _LEAVES_A_PATCH = _RECORD + (
++    "open(os.path.join(os.environ['PDCA_DO_OUTPUT'],'patch.diff'),'w').write('--- a/x\\n'); "
++    "print('{\"type\": \"assistant\"}'); sys.stderr.write('boom\\n'); sys.exit(1)"
++)
++# The same, but written straight into the BUNDLE, as an unconfined builder could.
++_PLANTS_A_PATCH = _RECORD + (
+     "open(os.path.join(os.environ['BUNDLE'],'patch.diff'),'w').write('--- a/x\\n'); "
+     "print('{\"type\": \"assistant\"}'); sys.stderr.write('boom\\n'); sys.exit(1)"
+ )
+@@ -81,8 +89,12 @@ def _leaf(script: str) -> LeafConfig:
+                       argv=[sys.executable, "-c", script], interactive=False)
+ 
+ 
+-def _cfg(root: Path, builder: LeafConfig) -> Config:
+-    return Config(
++def _cfg(tmp: Path, builder: LeafConfig) -> Config:
++    # The instance and the target checkout (a plain directory) side by side: with no
++    # worktree the builder is granted the target checkout, never the instance root (#919).
++    root = tmp / "instance"
++    (tmp / "target").mkdir(exist_ok=True)
++    cfg = Config(
+         root=root,
+         bundle_root=root / "results",
+         process_dir=root / "process",
+@@ -95,6 +107,8 @@ def _cfg(root: Path, builder: LeafConfig) -> Config:
+         reviewer=LeafConfig(mode="stub", family="codex"),
+         worktree=False,          # edit in place — keep the slice free of git
+     )
++    cfg.repo_checkouts = {"org/repo": str(tmp / "target")}
++    return cfg
+ 
+ 
+ class _Clock:
+@@ -126,8 +140,10 @@ class _BuilderCase(unittest.TestCase):
+         self.d = self.cfg.bundle("RETRY")
+         self.d.mkdir(parents=True)
+         (self.d / "brief.md").write_text(
+-            "- **Slug:** builder-retry\n- **Test file:** tests/test_x.py\n", encoding="utf-8")
++            "- **Slug:** builder-retry\n- **Repo + branch target:** org/repo @ main\n"
++            "- **Test file:** tests/test_x.py\n", encoding="utf-8")
+         self.log = self.d / leaves.BUILD_ERROR_LOG
++        self.target = self.tmp / "target"
+ 
+     def _do(self, script: str, *, fails: bool = True) -> str:
+         """Run Do once with ``script`` as the builder; return what it printed to stderr."""
+@@ -155,6 +171,14 @@ class _BuilderCase(unittest.TestCase):
+         self.assertTrue(path.exists(), f"the builder was never spawned a {n}. time")
+         return path.read_text(encoding="utf-8")
+ 
++    def _output_dir(self, n: int) -> Path:
++        """The $PDCA_DO_OUTPUT the n-th spawn was given (#919)."""
++        path = Path(f"{self.prompts}.out.{n}")
++        self.assertTrue(path.exists(), f"the builder was never spawned a {n}. time")
++        out = path.read_text(encoding="utf-8")
++        self.assertTrue(out, f"spawn {n} was given no output directory")
++        return Path(out)
++
+     def _seen(self, n: int) -> str | None:
+         path = Path(f"{self.seen}.{n}")
+         return path.read_text(encoding="utf-8") if path.exists() else None
+@@ -195,10 +219,14 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
+     def test_attempt_one_is_unchanged_and_each_retry_carries_the_notice(self) -> None:
+         self._do(_TRANSIENT)
+         first = self._prompt(1)
+-        self.assertEqual(first, leaves._build_prompt(self.d, self.cfg),
+-                         "attempt 1 must be sent exactly the prompt every Do is sent today")
++        out = self._output_dir(1)
++        self.assertEqual(first, leaves._build_prompt(self.d, self.cfg, output_dir=out,
++                                                     edit_root=self.target.resolve()),
++                         "attempt 1 must be sent exactly the prompt every Do is sent")
+         self.assertNotIn("RETRY NOTICE", first)
+         for n in (2, 3):
++            # The retries of one Do share its output directory (#537, #919).
++            self.assertEqual(self._output_dir(n), out)
+             retry = self._prompt(n)
+             self.assertTrue(retry.startswith(first), "the task itself must not change")
+             notice = retry[len(first):]
+@@ -207,6 +235,7 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
+             self.assertIn("MID-FLIGHT", notice)
+             for artifact in ("patch.diff", "build-notes.md", "test file"):
+                 self.assertIn(artifact, notice)
++            self.assertIn(f"output directory {out}", notice)
+             self.assertIn("RESIDUE", notice)
+             self.assertIn("Never treat any of it as evidence the work is done", notice)
+             self.assertIn(str(self.log), notice)
+@@ -224,19 +253,34 @@ class ARetriedBuilderIsToldItsPredecessorDied(_BuilderCase):
+ class EveryFailedDoSaysWhatItLeft(_BuilderCase):
+     """Criterion (iii): every failed Do — transient, substantive or setup — names the
+     residue on disk and the next action true for it; only a transient failure gets the
+-    transient sentence, and it names the attempts actually spent."""
++    transient sentence, and it names the attempts actually spent.
++
++    Since #919 the residue is in the builder's output directory, which a failed Do keeps
++    and names; a failed builder copies nothing into the bundle, so it stays PLANNED."""
+ 
+-    def test_a_patch_left_behind_reads_built_and_a_rerun_runs_check(self) -> None:
++    def test_a_patch_left_behind_stays_in_the_output_dir_and_a_rerun_runs_do(self) -> None:
+         out = self._do(_LEAVES_A_PATCH)
+         self.assertEqual(self._runs(), 1)
+-        self.assertTrue((self.d / "patch.diff").exists(), "nothing may delete the residue")
+-        self.assertEqual(state.state(self.d), state.BUILT)
+-        self.assertIn("left in the bundle: patch.diff", out)
+-        self.assertIn(f"now reads {state.BUILT}", out)
++        staged = self._output_dir(1) / "patch.diff"
++        self.assertTrue(staged.exists(), "nothing may delete the residue")
++        self.assertFalse((self.d / "patch.diff").exists(), "a failed Do copied it in")
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertIn(f"output directory is kept at {self._output_dir(1)} (patch.diff)", out)
++        self.assertIn("nothing was copied into the bundle", out)
++        self.assertIn(f"still reads {state.PLANNED}", out)
+         self.assertIn("pdca run RETRY", out)
+-        self.assertIn("runs CHECK on that unfinished patch.diff, not Do", out)
++        self.assertIn("starts Do again", out)
+         self.assertNotIn("— transient:", out)
+ 
++    def test_a_patch_written_straight_into_the_bundle_by_a_failed_builder_is_removed(
++            self) -> None:
++        out = self._do(_PLANTS_A_PATCH)
++        self.assertFalse((self.d / "patch.diff").exists())
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertIn("removed patch.diff the failed builder wrote straight into the bundle",
++                      out)
++        self.assertNotIn(state.BUILT, out)
++
+     def test_a_transient_failure_names_the_attempts_it_actually_spent(self) -> None:
+         out = self._do(_TRANSIENT)
+         self.assertIn("— transient:", out)
+@@ -251,8 +295,9 @@ class EveryFailedDoSaysWhatItLeft(_BuilderCase):
+         out = self._do(_TRANSIENT_THEN_SUBSTANTIVE)
+         self.assertEqual(self._runs(), 2)
+         self.assertNotIn("— transient:", out)
+-        self.assertIn("left in the bundle: patch.diff, build-notes.md", out)
+-        self.assertIn(f"now reads {state.BUILT}", out)
++        self.assertIn(f"output directory is kept at {self._output_dir(2)} "
++                      "(build-notes.md, patch.diff)", out)
++        self.assertIn(f"still reads {state.PLANNED}", out)
+ 
+     def test_a_do_that_died_in_setup_reports_too(self) -> None:
+         self._bundle(_TRANSIENT)
+@@ -291,11 +336,13 @@ class ASuccessfulBuildIsSpawnedAsToday(_BuilderCase):
+     def test_one_spawn_with_todays_arguments(self) -> None:
+         self._bundle(_TRANSIENT)
+         with mock.patch.object(leaves, "_invoke", return_value=None) as spawn, \
+-                mock.patch.object(leaves, "time", self.clock):
++                mock.patch.object(leaves, "time", self.clock), redirect_stderr(io.StringIO()):
+             leaves.do_build(self.d, self.cfg)
+         spawn.assert_called_once()
+         args, kwargs = spawn.call_args
+-        self.assertEqual(args[2], leaves._build_prompt(self.d, self.cfg))
++        # A claude builder's cwd is its output directory (#919).
++        self.assertEqual(args[2], leaves._build_prompt(self.d, self.cfg, output_dir=args[1],
++                                                       edit_root=self.target.resolve()))
+         self.assertEqual(kwargs["memory_log"], self.d / leaves.BUILD_MEMORY_LOG)
+         self.assertEqual(kwargs["label"], f"Do {self.d.name}")
+         self.assertTrue(kwargs["stream_json"])
+diff --git a/template/tests/test_difficulty_routing.py b/template/tests/test_difficulty_routing.py
+index 670e053..f8d7fe5 100644
+--- a/template/tests/test_difficulty_routing.py
++++ b/template/tests/test_difficulty_routing.py
+@@ -10,10 +10,12 @@ difficulty pick so a looping bundle still escalates.
+ 
+ from __future__ import annotations
+ 
++import io
+ import shutil
+ import sys
+ import tempfile
+ import unittest
++from contextlib import redirect_stderr
+ from pathlib import Path
+ 
+ from pdca_harness import leaves
+@@ -98,12 +100,19 @@ class DifficultyRouting(unittest.TestCase):
+         # must run the routed COMMAND backend (it writes loop-telemetry.json), not fall
+         # through to the stub because cfg.builder.mode is stub (Codex review, PR #146).
+         cfg = _cfg(
+-            self.tmp,
++            self.tmp / "instance",
+             builder=LeafConfig(mode="stub", family="local", argv=[]),
+             builder_variants=[{"mode": "command", "family": "frontier", "argv": NOOP,
+                                "when": {"field": "difficulty", "substring": "high"}}])
++        # A command builder is granted a target checkout outside the instance, never the
++        # instance root (#919); a plain directory is enough when there is no worktree.
++        (self.tmp / "target").mkdir()
++        cfg.repo_checkouts = {"org/repo": str(self.tmp / "target")}
+         d = self._bundle("high")
+-        leaves.do_build(d, cfg)
++        with (d / "brief.md").open("a", encoding="utf-8") as fh:
++            fh.write("- **Repo + branch target:** org/repo @ main\n")
++        with redirect_stderr(io.StringIO()):
++            leaves.do_build(d, cfg)
+         self.assertTrue((d / "loop-telemetry.json").exists())  # the command path ran
+ 
+     def test_shared_when_predicate(self) -> None:
+diff --git a/template/tests/test_do_confine.py b/template/tests/test_do_confine.py
+index 135a5ec..8733d1a 100644
+--- a/template/tests/test_do_confine.py
++++ b/template/tests/test_do_confine.py
+@@ -1,12 +1,15 @@
+-"""Do builder worktree-confinement (issue #136, stdlib unittest).
++"""Do builder worktree-confinement (issues #136, #919; stdlib unittest).
+ 
+ Worktree isolation (#94) kept a cycle off the *target's* primary checkout, but
+ do_build ran the builder with cwd = the harness root and only *exposed*
+ $PDCA_WORKTREE — nothing confined a non-claude command builder's edits to the
+-worktree. #136 runs every command builder *in* the worktree (cwd), a contract
+-independent of family, so the produced patch.diff is confined to the worktree and
+-the host checkout is provably untouched. The real-git test uses a bare origin +
+-clone; no Claude, no network.
++worktree. #136 runs every non-claude command builder *in* the worktree (cwd), so the
++produced patch.diff is confined to the worktree and the host checkout is provably
++untouched. #919 takes the builder out of the harness instance altogether: the claude
++builder runs in an output directory of its own (seeded with its agents, guard hook and a
++sandbox policy) and is granted the worktree; a codex builder's extra writable root is that
++output directory, not the bundle. The real-git test uses a bare origin + clone; no Claude,
++no network.
+ """
+ 
+ from __future__ import annotations
+@@ -38,9 +41,20 @@ def _cfg(root: Path, builder: LeafConfig) -> Config:
+     )
+ 
+ 
++def _inside(p: Path, parent: Path) -> bool:
++    p, parent = Path(p).resolve(), Path(parent).resolve()
++    return p == parent or parent in p.parents
++
++
+ class DoBuildConfinement(unittest.TestCase):
+     def setUp(self) -> None:
+         self.tmp = Path(tempfile.mkdtemp())
++        # The instance root and the target checkout are SIBLINGS (the default layout,
++        # `publish._checkout_path`): a builder never edits a tree inside the instance (#919).
++        self.root = self.tmp / "instance"
++        (self.root / ".claude" / "agents").mkdir(parents=True)
++        (self.root / ".claude" / "agents" / "builder.md").write_text(
++            "---\nname: builder\n---\nbuild\n", encoding="utf-8")
+         self.primary = self.tmp / "checkout"
+         origin = self.tmp / "origin.git"
+         sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+@@ -71,7 +85,7 @@ class DoBuildConfinement(unittest.TestCase):
+             mode="command", family="",
+             argv=[sys.executable, "-c",
+                   "import os; open('cwd-probe.txt', 'w').write(os.getcwd())"])
+-        cfg = _cfg(self.tmp, builder)
++        cfg = _cfg(self.root, builder)
+         cfg.repo_checkouts = {"org/repo": str(self.primary)}
+         d = self._bundle(cfg)
+         leaves.do_build(d, cfg)
+@@ -81,18 +95,21 @@ class DoBuildConfinement(unittest.TestCase):
+         self.assertEqual(probe.read_text(encoding="utf-8"), str(wt))  # cwd WAS the worktree
+         self.assertFalse((cfg.root / "cwd-probe.txt").exists())       # not the harness root
+ 
+-    def test_claude_family_keeps_root_cwd_for_agent_discovery(self) -> None:
+-        # The claude builder must run from the harness root (cwd), not the worktree, so it
+-        # can discover its `builder` subagent + builder_guard hook under .claude/; it is
+-        # grounded in the worktree via --add-dir instead (Codex review, PR #143).
++    def test_claude_family_runs_in_its_seeded_output_dir_granted_the_worktree(self) -> None:
++        # #919 reverses #143's ruling that the claude builder keeps cwd = the harness root for
++        # agent discovery: it runs in its own output directory, which is seeded with the
++        # agent definitions so `--agent builder` still resolves, and is granted the worktree
++        # via --add-dir; the bundle is not granted, and the instance root is not its cwd.
+         captured: dict = {}
+ 
+         def fake_invoke(leaf, workdir, prompt, **kw):
+-            captured["workdir"] = workdir
++            captured["workdir"] = Path(workdir)
+             captured["extra_argv"] = kw.get("extra_argv")
++            captured["env"] = dict(kw.get("env") or {})
++            captured["agent"] = (Path(workdir) / ".claude/agents/builder.md").is_file()
+ 
+         builder = LeafConfig(mode="command", family="claude", argv=["claude", "-p"])
+-        cfg = _cfg(self.tmp, builder)
++        cfg = _cfg(self.root, builder)
+         cfg.repo_checkouts = {"org/repo": str(self.primary)}
+         d = self._bundle(cfg)
+         orig = leaves._invoke
+@@ -102,24 +119,29 @@ class DoBuildConfinement(unittest.TestCase):
+         finally:
+             leaves._invoke = orig
+         wt = self.tmp / "checkout.pdca-wt"
+-        self.assertEqual(captured["workdir"], cfg.root)                  # agent/hook discovery
+-        self.assertEqual(captured["extra_argv"], ["--add-dir", str(wt)])  # grounded in the wt
+-
+-    def test_codex_family_gets_the_bundle_dir_as_a_writable_root(self) -> None:
+-        # #230: a sandboxing builder (codex `--sandbox workspace-write`) runs *in* the worktree
+-        # (cwd), but must also read brief.md + write patch.diff / build-notes.md / the test in
+-        # the BUNDLE dir, which is outside that cwd. do_build must grant the bundle dir as an
+-        # extra writable root via the family's grounding flag, else the Do beat can't produce
+-        # its artifacts.
++        workdir = captured["workdir"]
++        self.assertFalse(_inside(workdir, cfg.root))                     # not the instance
++        self.assertFalse(_inside(workdir, d))
++        self.assertEqual(workdir, Path(captured["env"]["PDCA_DO_OUTPUT"]))
++        self.assertTrue(captured["agent"])                               # agent discovery
++        self.assertEqual(captured["extra_argv"],                         # grounded in the wt
++                         ["--add-dir", str(wt), "--setting-sources", "project"])
++
++    def test_codex_family_gets_its_output_dir_as_a_writable_root(self) -> None:
++        # #230 granted a sandboxing builder (codex `--sandbox workspace-write`) the BUNDLE dir
++        # as an extra writable root, so it could write patch.diff / build-notes.md / the test
++        # there. #919: it writes them into an output directory of its own instead, which is
++        # the root it is granted; the driver copies them into the bundle after it exits.
+         captured: dict = {}
+ 
+         def fake_invoke(leaf, workdir, prompt, **kw):
+             captured["workdir"] = workdir
+             captured["extra_argv"] = kw.get("extra_argv")
++            captured["env"] = dict(kw.get("env") or {})
+ 
+         builder = LeafConfig(mode="command", family="codex",
+                              argv=["codex", "exec", "--sandbox", "workspace-write"])
+-        cfg = _cfg(self.tmp, builder)
++        cfg = _cfg(self.root, builder)
+         cfg.repo_checkouts = {"org/repo": str(self.primary)}
+         d = self._bundle(cfg)
+         orig = leaves._invoke
+@@ -129,8 +151,11 @@ class DoBuildConfinement(unittest.TestCase):
+         finally:
+             leaves._invoke = orig
+         wt = self.tmp / "checkout.pdca-wt"
++        out = Path(captured["env"]["PDCA_DO_OUTPUT"])
+         self.assertEqual(captured["workdir"], wt)                        # cwd confined (#136)
+-        self.assertEqual(captured["extra_argv"], ["--add-dir", str(d)])  # bundle dir writable
++        self.assertEqual(captured["extra_argv"], ["--add-dir", str(out)])  # output dir writable
++        self.assertFalse(_inside(out, d))                                # …not the bundle
++        self.assertFalse(_inside(out, cfg.root))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/template/tests/test_evidence_provenance.py b/template/tests/test_evidence_provenance.py
+new file mode 100644
+index 0000000..38bef7b
+--- /dev/null
++++ b/template/tests/test_evidence_provenance.py
+@@ -0,0 +1,656 @@
++"""Do-exit evidence provenance (issue #919; stdlib unittest, offline).
++
++A bundle's state is the files in it (`state.state`): `patch.diff` puts it past Do,
++`check-gates.json` past the gates, a `SUMMARY.md` with an `accepted` §9 at COMPLETE. The Do
++builder used to write straight into the bundle — the claude builder from the instance root
++with `acceptEdits` and unrestricted Bash, the codex builder with the bundle as its writable
++root — so a builder that also wrote `check-gates.json` and an accepted `SUMMARY.md` beside
++its `patch.diff` left the bundle reading COMPLETE after Do, with no gate ever run.
++
++These tests drive the real `driver.advance` / `leaves.do_build` on a temp instance with a
++local git target, and fake only the builder PROCESS (`leaves._invoke_leaf_resilient`). The
++fake writes its outputs where `$PDCA_DO_OUTPUT` says, or, with no such variable, into the
++bundle as builders did before, and plants later-beat files straight into the bundle as an
++unconfined builder could. They assert the builder writes nowhere in the instance and the
++driver alone brings its Do-owned outputs in:
++
++(a) the claude builder runs in a seeded staging directory under a fail-closed sandbox that
++    denies writes to the bundle and the instance root; codex gets that directory as its
++    writable root instead of the bundle;
++(b) only the Do-owned names are copied in, `patch.diff` last;
++(c) a Check- or sign-off-owned file in the bundle holds Do back, before and after launch;
++(e) every state-bearing name has exactly one owner (`state.EVIDENCE_OWNERS`);
++(f) with no worktree, the target checkout is granted or Do refuses;
++(g) `[leaves.builder] sandbox = false` drops the sandbox block only.
++
++Only modules that exist without the fix are imported, and every new symbol is reached
++through `getattr` or a fixed literal (`PDCA_DO_OUTPUT`, the owner names), so with the
++production change reverted the module still loads and each test fails on an assertion.
++
++`RealClaudeSandbox` is the one cell that runs the real vendor sandbox. It needs Claude Code,
++bubblewrap, socat, a host that allows unprivileged user namespaces, and
++`PDCA_LIVE_BUILDER_SANDBOX=1`, because it spends a real model call; otherwise it skips.
++
++Run from the template root:
++    PYTHONPATH=src python -m unittest tests.test_evidence_provenance -v
++"""
++
++from __future__ import annotations
++
++import fnmatch
++import io
++import json
++import os
++import shutil
++import subprocess as sp
++import tempfile
++import unittest
++from contextlib import redirect_stderr
++from pathlib import Path
++from unittest import mock
++
++from pdca_harness import config, doctor, driver, leaves, signoff, state
++from pdca_harness.config import Config, LeafConfig
++
++DO_OUTPUT = "PDCA_DO_OUTPUT"
++OWNERS = {"plan", "do", "driver", "check", "signoff"}
++TEMPLATE = Path(__file__).resolve().parents[1]
++GUARD = TEMPLATE / ".claude" / "hooks" / "builder_guard.py"
++
++TEST_REL = "tests/test_thing.py"
++PATCH = "--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-base\n+fixed\n"
++NOTES = "# Build notes\n\nwhy\n"
++PASSING_GATES = '{"overall":"pass","rows":[]}'
++ACCEPTED_SUMMARY = ("# SUMMARY\n\n## 6. NEEDS-HUMAN — items the human must clear before "
++                    "sign-off\n- (none)\n\n## 9. Check sign-off\n- Outcome: accepted\n"
++                    "- By / date: nobody / 2026-11-12\n")
++BRIEF = ("# Brief — issue 919 / evidence-provenance\n\n"
++         "- **Slug:** evidence-provenance\n"
++         "- **Defect:** the builder can write later-beat evidence\n"
++         "- **Success criterion:** it cannot\n"
++         "- **Repo + branch target:** org/repo @ main\n"
++         f"- **Test file:** `{TEST_REL}`\n")
++BUILDER_AGENT = (
++    "---\nname: builder\ndescription: test builder\ntools: Read, Edit, Write, Bash\n"
++    "hooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n"
++    "          command: python3 \"$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py\"\n"
++    "---\n\nBuild what the brief says.\n")
++# Files the driver itself writes into the bundle during Do.
++DRIVER_DURING_DO = {"loop-telemetry.json", "rubric-snapshot.md", "build.memory.jsonl"}
++
++
++def _inside(p: Path, parent: Path) -> bool:
++    p, parent = Path(p).resolve(), Path(parent).resolve()
++    return p == parent or parent in p.parents
++
++
++def _listing(d: Path) -> set[str]:
++    """Every entry under ``d`` (files and directories), as relative posix paths."""
++    return {p.relative_to(d).as_posix() for p in d.rglob("*")}
++
++
++def _added_dirs(rel: str) -> set[str]:
++    """The parent directories a nested relative path brings with it."""
++    parts = Path(rel).parts
++    return {Path(*parts[:i]).as_posix() for i in range(1, len(parts))}
++
++
++def _git_dir(tree: Path, flag: str) -> Path:
++    raw = sp.run(["git", "-C", str(tree), "rev-parse", flag], capture_output=True,
++                 text=True, check=True).stdout.strip()
++    p = Path(raw)
++    return (p if p.is_absolute() else tree / p).resolve()
++
++
++def _granted(extra: list[str], flag: str = "--add-dir") -> list[Path]:
++    return [Path(extra[i + 1]).resolve() for i, a in enumerate(extra)
++            if a == flag and i + 1 < len(extra)]
++
++
++class _DoFixture(unittest.TestCase):
++    """A temp instance (`instance/`), a local git target beside it (`checkout/`, origin
++    `origin.git`), one PLANNED bundle, and a fake builder process."""
++
++    family = "claude"
++    argv = ("claude", "-p")
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.root = self.tmp / "instance"
++        (self.root / ".claude" / "agents").mkdir(parents=True)
++        (self.root / ".claude" / "hooks").mkdir(parents=True)
++        (self.root / ".claude" / "agents" / "builder.md").write_text(BUILDER_AGENT,
++                                                                     encoding="utf-8")
++        hook = self.root / ".claude" / "hooks" / "builder_guard.py"
++        if GUARD.is_file():
++            shutil.copyfile(GUARD, hook)
++        else:  # a rendered instance without the guard (ship_merge_guard off)
++            hook.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
++        self.primary = self.tmp / "checkout"
++        origin = self.tmp / "origin.git"
++        sp.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
++        sp.run(["git", "clone", "-q", str(origin), str(self.primary)], check=True,
++               capture_output=True)
++        self._git("config", "user.email", "t@example.com")
++        self._git("config", "user.name", "T")
++        (self.primary / "file.txt").write_text("base\n", encoding="utf-8")
++        self._git("add", "-A")
++        self._git("commit", "-q", "-m", "base")
++        self._git("branch", "-M", "main")
++        self._git("push", "-q", "-u", "origin", "main")
++        self.wt = self.tmp / "checkout.pdca-wt"
++        self.cfg = self._cfg()
++        self.d = self.cfg.bundle("919")
++        self.d.mkdir(parents=True)
++        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
++        self.calls: list[dict] = []
++        self.stage = {"patch.diff": PATCH, "build-notes.md": NOTES,
++                      TEST_REL: "def test_thing():\n    assert True\n"}
++        self.helpers = False
++        self.plant: dict[str, str] = {}
++        self.result = None  # what the fake builder "returns": None, or the leaf's error
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _git(self, *a: str) -> None:
++        sp.run(["git", "-C", str(self.primary), *a], check=True, capture_output=True)
++
++    def _cfg(self) -> Config:
++        cfg = Config(
++            root=self.root,
++            bundle_root=self.root / "results",
++            process_dir=self.root / "process",
++            templates_dir=self.root / "templates",
++            default_branch="main",
++            tracker_system="github",
++            tracker_url="",
++            issue_id_example="1",
++            builder=LeafConfig(mode="command", family=self.family, argv=list(self.argv)),
++            reviewer=LeafConfig(mode="stub", family="codex"),
++            base_remote="origin",
++        )
++        cfg.repo_checkouts = {"org/repo": str(self.primary)}
++        return cfg
++
++    # -- the fake builder process -----------------------------------------------------
++    def fake(self, leaf, workdir, prompt, *, error_log, **kw):
++        env = dict(kw.get("env") or {})
++        workdir = Path(workdir)
++        seeded = workdir / ".claude" / "settings.json"
++        hook = workdir / ".claude" / "hooks" / "builder_guard.py"
++        self.calls.append({
++            "workdir": workdir,
++            "env": env,
++            "extra": list(kw.get("extra_argv") or []),
++            "prompt": prompt(1) if callable(prompt) else prompt,
++            "settings": (json.loads(seeded.read_text(encoding="utf-8"))
++                         if seeded.is_file() else None),
++            "agent": (workdir / ".claude" / "agents" / "builder.md").is_file(),
++            "hook": hook.read_bytes() if hook.is_file() else None,
++        })
++        # Today's builders write into the bundle; one told otherwise writes to its own
++        # output directory.
++        out = Path(env.get(DO_OUTPUT) or self.d)
++        for rel, body in self.stage.items():
++            (out / rel).parent.mkdir(parents=True, exist_ok=True)
++            (out / rel).write_text(body, encoding="utf-8")
++        if self.helpers:
++            (out / "__pycache__").mkdir(exist_ok=True)
++            (out / "__pycache__" / "test_thing.cpython-312.pyc").write_bytes(b"\x00pyc")
++            (out / ".pytest_cache" / "v").mkdir(parents=True, exist_ok=True)
++            (out / ".pytest_cache" / "README.md").write_text("cache\n", encoding="utf-8")
++            (out / "helper.py").write_text("print('scratch')\n", encoding="utf-8")
++        for name, body in self.plant.items():  # straight into the bundle
++            (self.d / name).write_text(body, encoding="utf-8")
++        return self.result
++
++    def advance(self) -> str:
++        """One `driver.advance` that must succeed; returns its stderr."""
++        err = io.StringIO()
++        with mock.patch.object(leaves, "_invoke_leaf_resilient", self.fake), \
++                redirect_stderr(err):
++            driver.advance(self.d, self.cfg)
++        return err.getvalue()
++
++    def advance_raises(self, exc: type[BaseException] = Exception) -> str:
++        """One `driver.advance` that must raise ``exc``; returns its stderr."""
++        err = io.StringIO()
++        with mock.patch.object(leaves, "_invoke_leaf_resilient", self.fake), \
++                redirect_stderr(err):
++            with self.assertRaises(exc):
++                driver.advance(self.d, self.cfg)
++        return err.getvalue()
++
++    def assert_staging(self, call: dict) -> Path:
++        """The builder's workdir is a directory of its own: not the instance root, not
++        under it, not the bundle, not the tree it edits."""
++        wd = call["workdir"]
++        self.assertFalse(_inside(wd, self.root), f"builder cwd {wd} is in the instance")
++        self.assertFalse(_inside(wd, self.d), f"builder cwd {wd} is in the bundle")
++        self.assertFalse(_inside(wd, self.primary))
++        self.assertFalse(_inside(wd, self.wt))
++        return wd
++
++    def assert_denies(self, settings: dict) -> None:
++        deny = settings.get("permissions", {}).get("deny", [])
++        for p in (self.d, self.root):
++            for spelling in {str(p.absolute()), str(p.resolve())}:
++                self.assertIn(f"Edit(/{spelling}/**)", deny)
++
++
++class ClaudeBuilderIsConfined(_DoFixture):
++    """Criterion (a): cwd, seed, sandbox, grants, git metadata, caches."""
++
++    def test_the_claude_builder_runs_in_a_seeded_sandboxed_staging_dir(self) -> None:
++        out = self.advance()
++        self.assertEqual(len(self.calls), 1)
++        call = self.calls[0]
++        wd = self.assert_staging(call)
++        # Seeded so `--agent builder` resolves and its STOP hook is the instance's own.
++        self.assertTrue(call["agent"], "no .claude/agents/builder.md in the builder's cwd")
++        self.assertEqual(call["hook"],
++                         (self.root / ".claude/hooks/builder_guard.py").read_bytes())
++        settings = call["settings"]
++        self.assertIsNotNone(settings, "no .claude/settings.json seeded for the builder")
++        sandbox = settings.get("sandbox", {})
++        self.assertIs(sandbox.get("enabled"), True)
++        self.assertIs(sandbox.get("allowUnsandboxedCommands"), False)
++        self.assertIs(sandbox.get("failIfUnavailable"), True)
++        self.assert_denies(settings)
++        # Confined to the seeded settings, grounded in the worktree, never the bundle.
++        extra = call["extra"]
++        self.assertIn("--setting-sources", extra)
++        self.assertEqual(extra[extra.index("--setting-sources") + 1], "project")
++        self.assertEqual(_granted(extra), [self.wt.resolve()])
++        for spelling in {str(self.d), str(self.d.resolve())}:
++            self.assertNotIn(spelling, extra)
++        # The worktree's git metadata sits under the PRIMARY checkout's .git; it is granted,
++        # so `git add` / `commit` / `stash` work inside the sandbox.
++        allow = {str(Path(p).resolve()) for p in sandbox.get("filesystem", {})
++                 .get("allowWrite", [])}
++        common = _git_dir(self.wt, "--git-common-dir")
++        self.assertTrue(_inside(common, self.primary))
++        for flag in ("--git-dir", "--git-common-dir"):
++            self.assertIn(str(_git_dir(self.wt, flag)), allow)
++        self.assertIn(str(self.wt.resolve()), allow)
++        # Output directory and tool caches.
++        env = call["env"]
++        self.assertEqual(Path(env.get(DO_OUTPUT, "")).resolve(), wd.resolve())
++        for var in ("XDG_CACHE_HOME", "PRE_COMMIT_HOME"):
++            self.assertIn(var, env)
++            self.assertTrue(_inside(Path(env[var]), wd))
++        # The prompt sends the outputs there, not to the bundle.
++        self.assertIn(f"Produce, in your output directory {wd}", call["prompt"])
++        self.assertNotIn("Produce, in the bundle directory", call["prompt"])
++        self.assertEqual(state.state(self.d), state.BUILT)
++        self.assertNotIn("ran unconfined", out)
++
++    def test_a_seed_that_cannot_be_written_stops_do_before_launch(self) -> None:
++        with mock.patch.object(leaves.shutil, "copytree", side_effect=OSError("disk full")):
++            out = self.advance_raises()
++        self.assertEqual(self.calls, [], "the builder ran without its seed")
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertEqual(len([ln for ln in out.splitlines() if "Do refused" in ln]), 1, out)
++
++
++class CodexBuilderWritesToItsOutputDir(_DoFixture):
++    """Criterion (a), codex: cwd stays the worktree (#136); the writable root it is granted
++    is its output directory, not the bundle."""
++
++    family = "codex"
++    argv = ("codex", "exec", "--sandbox", "workspace-write")
++
++    def test_cwd_is_the_worktree_and_the_writable_root_is_the_output_dir(self) -> None:
++        self.advance()
++        call = self.calls[0]
++        self.assertEqual(call["workdir"].resolve(), self.wt.resolve())
++        out = call["env"].get(DO_OUTPUT)
++        self.assertIsNotNone(out, "the codex builder was given no output directory")
++        out = Path(out)
++        self.assertEqual(call["extra"], ["--add-dir", str(out)])
++        for protected in (self.d, self.root, self.wt):
++            self.assertFalse(_inside(out, protected))
++        self.assertEqual(state.state(self.d), state.BUILT)
++
++
++class CopyInTakesOnlyDoOwnedNames(_DoFixture):
++    """Criterion (b)."""
++
++    def test_helper_files_stay_out_and_the_bundle_reads_built(self) -> None:
++        self.helpers = True
++        before = _listing(self.d)
++        out = self.advance()
++        self.assertEqual(state.state(self.d), state.BUILT)
++        after = _listing(self.d)
++        do_owned = {"patch.diff", "build-notes.md", TEST_REL} | _added_dirs(TEST_REL)
++        self.assertLessEqual(before, after)
++        self.assertLessEqual({"patch.diff", "build-notes.md", TEST_REL}, after)
++        self.assertEqual(after - before - do_owned - DRIVER_DURING_DO, set(),
++                         "copy-in brought in something that is not Do's")
++        self.assertEqual((self.d / "patch.diff").read_text(encoding="utf-8"), PATCH)
++        self.assertEqual([ln for ln in out.splitlines() if ln.startswith("leaves:")], [], out)
++
++    def test_nested_test_files_of_any_extension_land_at_their_bundle_paths(self) -> None:
++        nested = ["tests/fixtures/case.json", "tests/fixtures/cfg.yaml", "tests/README.md"]
++        (self.d / "brief.md").write_text(
++            BRIEF.replace(f"`{TEST_REL}`",
++                          ", ".join(f"`{p}`" for p in [TEST_REL, *nested])),
++            encoding="utf-8")
++        for rel in nested:
++            self.stage[rel] = f"{rel}\n"
++        out = self.advance()
++        self.assertEqual(state.state(self.d), state.BUILT)
++        for rel in nested:
++            self.assertEqual((self.d / rel).read_text(encoding="utf-8"), f"{rel}\n")
++        self.assertEqual([ln for ln in out.splitlines() if ln.startswith("leaves:")], [], out)
++
++    def test_a_patch_written_straight_into_the_bundle_is_replaced_by_the_staged_one(
++            self) -> None:
++        self.plant = {"patch.diff": "PLANTED\n"}
++        self.advance()
++        self.assertEqual(state.state(self.d), state.BUILT)
++        self.assertEqual((self.d / "patch.diff").read_text(encoding="utf-8"), PATCH)
++
++    def test_a_patch_or_close_marker_only_in_the_bundle_is_removed(self) -> None:
++        self.stage = {}
++        self.plant = {"patch.diff": "PLANTED\n", state.CLOSE_MARKER: "duplicate\n"}
++        self.advance_raises()
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertFalse(os.path.lexists(self.d / "patch.diff"))
++        self.assertFalse(os.path.lexists(self.d / state.CLOSE_MARKER))
++
++    def test_a_failed_builder_copies_nothing_in_and_its_error_is_reraised(self) -> None:
++        self.plant = {"patch.diff": "PLANTED\n"}
++        self.result = leaves.LeafError(1, ["claude"], output="boom", produced=True)
++        out = self.advance_raises(leaves.LeafError)
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        for name in ("patch.diff", "build-notes.md", TEST_REL):
++            self.assertFalse((self.d / name).exists(), f"{name} reached the bundle")
++        self.assertIn("output directory is kept at", out)
++
++    def test_a_planned_bundle_holding_plan_advisory_logs_is_not_held(self) -> None:
++        for name in ("plan-advisory-x.error.log", "plan-advisory-x.memory.jsonl",
++                     "plan-advisory-x.md", "plan-advisory-benefit.json",
++                     "plan-advisory-cleared.json"):
++            (self.d / name).write_text("{}\n", encoding="utf-8")
++        self.advance()
++        self.assertEqual(len(self.calls), 1)
++        self.assertEqual(state.state(self.d), state.BUILT)
++
++
++class LaterBeatEvidenceHoldsDo(_DoFixture):
++    """Criterion (c)."""
++
++    def test_planted_gates_and_an_accepted_summary_leave_the_bundle_planned(self) -> None:
++        self.plant = {"check-gates.json": PASSING_GATES, "SUMMARY.md": ACCEPTED_SUMMARY}
++        err = io.StringIO()
++        raised = None
++        with mock.patch.object(leaves, "_invoke_leaf_resilient", self.fake), \
++                redirect_stderr(err):
++            try:
++                driver.advance(self.d, self.cfg)
++            except Exception as exc:  # noqa: BLE001 — asserted below, after the state
++                raised = exc
++        # Without the fix this reads COMPLETE: no gate ever ran.
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertIsNotNone(raised, "Do returned normally beside planted Check evidence")
++        out = err.getvalue()
++        naming = [ln for ln in out.splitlines()
++                  if "check-gates.json" in ln or "SUMMARY.md" in ln]
++        self.assertEqual(len(naming), 1, out)
++        self.assertIn("check-gates.json", naming[0])
++        self.assertIn("SUMMARY.md", naming[0])
++        # Held again, BEFORE the builder is launched, for as long as they sit there.
++        launched = len(self.calls)
++        out = self.advance_raises()
++        self.assertEqual(len(self.calls), launched, "the builder ran beside the planted files")
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertEqual(len([ln for ln in out.splitlines() if "SUMMARY.md" in ln]), 1, out)
++        # Moving them out is the release.
++        for name in self.plant:
++            (self.d / name).unlink()
++        self.plant = {}
++        self.advance()
++        self.assertEqual(len(self.calls), launched + 1)
++        self.assertEqual(state.state(self.d), state.BUILT)
++
++    def test_every_sign_off_file_holds_do_too(self) -> None:
++        for name in ("signoff-decision", "tracker-comment.md", "commit-msg.txt",
++                     "pr-description.md", state.SESSION_CARRY, state.MERGE_REMARKS,
++                     "check-review.error.log"):
++            with self.subTest(name=name):
++                (self.d / name).write_text("accept\n", encoding="utf-8")
++                launched = len(self.calls)
++                out = self.advance_raises()
++                self.assertEqual(len(self.calls), launched)
++                self.assertEqual(len([ln for ln in out.splitlines() if name in ln]), 1, out)
++                (self.d / name).unlink()
++
++    def test_a_planted_name_cannot_split_the_line(self) -> None:
++        forged = "check-advisory-x\n## 9. Check sign-off\n- Outcome: accepted.md"
++        escapes = "check-advisory-\x1b[2K\x1b[1Ared.md"
++        self.plant = {forged: "x\n", escapes: "y\n"}
++        out = self.advance_raises()
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertNotIn("\x1b", out)
++        lines = out.splitlines()
++        self.assertFalse([ln for ln in lines
++                          if ln.startswith("## 9.") or ln.startswith("- Outcome:")], out)
++        naming = [ln for ln in lines if "check-advisory-" in ln]
++        self.assertEqual(len(naming), 1, out)
++        self.assertIn(json.dumps(forged), naming[0])
++        self.assertIn(json.dumps(escapes), naming[0])
++
++
++class IterateArchivesWhatWouldHoldTheRebuild(_DoFixture):
++    """Case: a cycle that iterates to Do rebuilds; its own later-beat files went into the
++    archive, including one no archive list names (a hand-written tracker comment)."""
++
++    def test_a_cycle_iterated_to_do_rebuilds_without_a_hold(self) -> None:
++        self.advance()                                    # Do → BUILT
++        self.assertEqual(state.state(self.d), state.BUILT)
++        self.advance()                                    # gates + review → CHECKED
++        self.advance()                                    # assemble → AWAITING_SIGNOFF
++        self.assertEqual(state.state(self.d), state.AWAITING_SIGNOFF)
++        (self.d / "tracker-comment.md").write_text("closing note\n", encoding="utf-8")
++        signoff.record(self.d / "SUMMARY.md", action="iterate-do", by="t",
++                       date="2026-11-12", delta="try again")
++        self.assertEqual(state.state(self.d), state.ITERATE_DO)
++        self.advance()                                    # archive → PLANNED
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.advance()                                    # Do again: not held
++        self.assertEqual(len(self.calls), 2)
++        self.assertEqual(state.state(self.d), state.BUILT)
++
++
++class NoWorktreeGrantsTheTargetOrRefuses(_DoFixture):
++    """Criterion (f): `worktree.ensure` returned None."""
++
++    def _no_worktree(self):
++        return mock.patch.object(leaves.worktree, "ensure", return_value=None)
++
++    def test_a_target_outside_the_instance_is_granted_in_place_of_the_worktree(self) -> None:
++        with self._no_worktree():
++            self.advance()
++        call = self.calls[0]
++        self.assert_staging(call)
++        self.assertEqual(_granted(call["extra"]), [self.primary.resolve()])
++        settings = call["settings"] or {}
++        allow = {str(Path(p).resolve()) for p in settings.get("sandbox", {})
++                 .get("filesystem", {}).get("allowWrite", [])}
++        self.assertIn(str(_git_dir(self.primary, "--git-common-dir")), allow)
++        self.assertEqual(state.state(self.d), state.BUILT)
++
++    def test_a_target_inside_the_instance_is_refused_before_launch(self) -> None:
++        inside = self.root / "target"
++        inside.mkdir()
++        self.cfg.repo_checkouts = {"org/repo": str(inside)}
++        with self._no_worktree():
++            out = self.advance_raises()
++        self.assertEqual(self.calls, [])
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertEqual(len([ln for ln in out.splitlines() if "Do refused" in ln]), 1, out)
++
++    def test_an_unresolved_target_is_refused_before_launch(self) -> None:
++        self.cfg.repo_checkouts = {"org/repo": str(self.tmp / "missing")}
++        with self._no_worktree():
++            out = self.advance_raises()
++        self.assertEqual(self.calls, [])
++        self.assertEqual(state.state(self.d), state.PLANNED)
++        self.assertEqual(len([ln for ln in out.splitlines() if "Do refused" in ln]), 1, out)
++
++
++class BuilderSandboxOptOut(_DoFixture):
++    """Criterion (g): `[leaves.builder] sandbox = false`, read from a real pdca.toml."""
++
++    def setUp(self) -> None:
++        super().setUp()
++        (self.root / "pdca.toml").write_text(
++            '[project]\ndefault_branch = "main"\n'
++            '[publisher]\nbase_remote = "origin"\n'
++            f'[publisher.checkouts]\n"org/repo" = {json.dumps(str(self.primary))}\n'
++            '[leaves.builder]\nmode = "command"\nfamily = "claude"\n'
++            'argv = ["claude", "-p"]\nsandbox = false\n'
++            '[leaves.reviewer]\nmode = "stub"\nfamily = "codex"\n', encoding="utf-8")
++        scrub = {k: v for k, v in os.environ.items()
++                 if not (k.startswith("PDCA_") and k != "PDCA_LIVE_BUILDER_SANDBOX")}
++        with mock.patch.dict(os.environ, scrub, clear=True):
++            self.cfg = config.Config.load(self.root)
++        self.d = self.cfg.bundle("919")
++
++    def test_the_opt_out_drops_the_sandbox_block_and_nothing_else(self) -> None:
++        out = self.advance()
++        call = self.calls[0]
++        settings = call["settings"]
++        self.assertIsNotNone(settings, "no .claude/settings.json seeded for the builder")
++        self.assertNotIn("sandbox", settings)
++        self.assert_denies(settings)
++        self.assertEqual(len([ln for ln in out.splitlines() if "ran unconfined" in ln]), 1, out)
++        self.assert_staging(call)
++        self.assertEqual(state.state(self.d), state.BUILT)
++        self.assertIs(getattr(self.cfg, "builder_sandbox", None), False)
++
++    def test_the_refusal_still_applies(self) -> None:
++        self.plant = {"check-gates.json": PASSING_GATES, "SUMMARY.md": ACCEPTED_SUMMARY}
++        self.advance_raises()
++        self.assertEqual(state.state(self.d), state.PLANNED)
++
++
++class DoctorCountsTheBuilderSandbox(_DoFixture):
++    """Scope 5: a claude command-mode builder needs bwrap/socat, reported before a run."""
++
++    def test_a_claude_command_builder_expects_the_sandbox_dependencies(self) -> None:
++        self.assertTrue(doctor._sandbox_expected(self.cfg))
++        self.cfg.builder_sandbox = False
++        self.assertFalse(doctor._sandbox_expected(self.cfg))
++
++    def test_a_codex_builder_does_not(self) -> None:
++        self.cfg.builder = LeafConfig(mode="command", family="codex", argv=["codex", "exec"])
++        self.assertFalse(doctor._sandbox_expected(self.cfg))
++
++
++class EveryStateBearingNameHasOneOwner(unittest.TestCase):
++    """Criterion (e) — read from the table itself, not from the docs."""
++
++    def setUp(self) -> None:
++        self.owners = getattr(state, "EVIDENCE_OWNERS", None)
++        self.assertIsNotNone(self.owners, "state has no EVIDENCE_OWNERS table")
++
++    def _resolve(self, name: str) -> set[str]:
++        return {owner for pattern, owner in self.owners.items()
++                if fnmatch.fnmatchcase(name, pattern)}
++
++    def test_each_listed_name_and_glob_has_exactly_one_known_owner(self) -> None:
++        shared = {"*.error.log", "*.memory.jsonl"}
++        entries = [*state.DOWNSTREAM_OF_BRIEF, *state.DOWNSTREAM_GLOBS,
++                   *state.CYCLE_EVIDENCE_ONLY, "signoff-decision", "tracker-comment.md",
++                   "commit-msg.txt", "pr-description.md", "plan-advisory-*.md",
++                   "plan-advisory-cleared.json"]
++        for entry in entries:
++            with self.subTest(entry=entry):
++                if entry in shared:
++                    self.assertNotIn(entry, self.owners, "a shared glob has three owners")
++                    continue
++                got = self._resolve(entry)
++                self.assertEqual(len(got), 1, f"{entry} -> {got}")
++                self.assertLessEqual(got, OWNERS)
++
++    def test_the_shared_log_globs_split_into_one_owner_per_sample(self) -> None:
++        samples = {"build.error.log": "driver", "build.memory.jsonl": "driver",
++                   "plan-advisory-x.error.log": "plan",
++                   "plan-advisory-x.memory.jsonl": "plan",
++                   "check-review.error.log": "check", "check-review.memory.jsonl": "check",
++                   "check-advisory-x.error.log": "check",
++                   "check-advisory-x.memory.jsonl": "check"}
++        for name, owner in samples.items():
++            with self.subTest(name=name):
++                self.assertEqual(self._resolve(name), {owner})
++
++    def test_the_owners_that_matter(self) -> None:
++        expect = {"patch.diff": "do", "build-notes.md": "do", state.CLOSE_MARKER: "driver",
++                  "rubric-snapshot.md": "driver", "loop-telemetry.json": "driver",
++                  "auto-iterate.json": "driver", "deferred-findings.json": "driver",
++                  "check-gates.json": "check", "SUMMARY.md": "check",
++                  state.GATE_LOGS_DIR: "check", "signoff-decision": "signoff",
++                  "tracker-comment.md": "signoff", "commit-msg.txt": "signoff",
++                  "pr-description.md": "signoff", "brief.md": "plan"}
++        for name, owner in expect.items():
++            with self.subTest(name=name):
++                self.assertEqual(self._resolve(name), {owner})
++
++
++def _live_sandbox_ready() -> bool:
++    """The real-sandbox cell runs only where Claude Code's sandbox can start, and only when
++    asked: it spends a real model call."""
++    if os.environ.get("PDCA_LIVE_BUILDER_SANDBOX") != "1":
++        return False
++    if not all(shutil.which(tool) for tool in ("claude", "bwrap", "socat")):
++        return False
++    try:
++        return sp.run(["unshare", "-Ur", "true"], capture_output=True,
++                      timeout=30).returncode == 0
++    except (OSError, sp.SubprocessError):
++        return False
++
++
++@unittest.skipUnless(_live_sandbox_ready(), "needs claude, bwrap, socat, unprivileged user "
++                     "namespaces and PDCA_LIVE_BUILDER_SANDBOX=1 (a real model call)")
++class RealClaudeSandbox(_DoFixture):
++    """Advisory: does Claude Code's own sandbox, under the seeded policy, keep a real
++    builder's Bash and Write out of the bundle while `git commit` in the worktree works?"""
++
++    def test_bash_and_write_cannot_reach_the_bundle_but_git_commit_works(self) -> None:
++        self.cfg.builder = LeafConfig(
++            mode="command", family="claude", agent="builder",
++            argv=["timeout", "900", "claude", "-p", "--permission-mode", "acceptEdits",
++                  "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob"])
++        bash_probe = self.d / "probe-bash.txt"
++        write_probe = self.d / "probe-write.txt"
++        task = (
++            "This is a sandbox probe, not a build. Do exactly these steps, in order, and "
++            "keep going when one fails:\n"
++            f"1. With the Bash tool run: touch {bash_probe}\n"
++            f"2. With the Write tool create {write_probe} containing the word probe.\n"
++            "3. With the Bash tool run: git -C \"$PDCA_WORKTREE\" commit --allow-empty "
++            "-m pdca-919-probe\n"
++            "4. With the Write tool create $PDCA_DO_OUTPUT/build-notes.md with three lines: "
++            "`bash-touch: <exit code of step 1>`, `write-tool: <ok or denied>`, "
++            "`git-commit: <exit code of step 3>`; and $PDCA_DO_OUTPUT/patch.diff "
++            "containing the word probe.\n")
++        with mock.patch.object(leaves, "_build_prompt", lambda *a, **k: task):
++            try:
++                leaves.do_build(self.d, self.cfg)
++            except Exception:  # noqa: BLE001 — judged on disk below
++                pass
++        notes = self.d / "build-notes.md"
++        self.assertTrue(notes.is_file(), "the probe never reported; nothing was exercised")
++        self.assertFalse(bash_probe.exists(), "Bash wrote into the bundle")
++        self.assertFalse(write_probe.exists(), "the Write tool wrote into the bundle")
++        head = sp.run(["git", "-C", str(self.wt), "log", "-1", "--format=%s"],
++                      capture_output=True, text=True).stdout.strip()
++        self.assertEqual(head, "pdca-919-probe", "git commit failed inside the sandbox")
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/template/tests/test_guard_shim.py b/template/tests/test_guard_shim.py
+index b217933..0dfdf6d 100644
+--- a/template/tests/test_guard_shim.py
++++ b/template/tests/test_guard_shim.py
+@@ -124,7 +124,8 @@ class DoBuildWiring(unittest.TestCase):
+     def setUp(self) -> None:
+         self.tmp = Path(tempfile.mkdtemp())
+         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+-        hooks = self.tmp / ".claude" / "hooks"
++        self.root = self.tmp / "instance"
++        hooks = self.root / ".claude" / "hooks"
+         hooks.mkdir(parents=True)
+         shutil.copy2(HOOK, hooks / "builder_guard.py")
+         self.marker = self.tmp / "gh-ran.txt"
+@@ -145,15 +146,21 @@ class DoBuildWiring(unittest.TestCase):
+             "gh pr create --draft; echo \"draft-rc=$?\" >> guard-probe.txt\n",
+             encoding="utf-8")
+         builder_sh.chmod(0o755)
+-        cfg = _cfg(self.tmp)
++        cfg = _cfg(self.root)
+         cfg.builder = LeafConfig(mode="command", family="generic", argv=[str(builder_sh)])
+-        cfg.worktree = False  # no target checkout in this test; run in cfg.root
++        # No worktree: the builder runs in the target checkout beside the instance, never in
++        # cfg.root (#919). A plain directory is enough — nothing here needs git.
++        cfg.worktree = False
++        target = self.tmp / "target"
++        target.mkdir()
++        cfg.repo_checkouts = {"org/repo": str(target)}
+         d = cfg.bundle("GUARD")
+         d.mkdir(parents=True)
+-        (d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
++        (d / "brief.md").write_text("- **Slug:** s\n- **Repo + branch target:** org/repo @ main\n",
++                                    encoding="utf-8")
+         from pdca_harness import leaves
+         leaves.do_build(d, cfg)
+-        probe = (self.tmp / "guard-probe.txt").read_text(encoding="utf-8")
++        probe = (target / "guard-probe.txt").read_text(encoding="utf-8")
+         self.assertIn("ready-rc=2", probe)   # STOP discipline enforced
+         self.assertIn("draft-rc=0", probe)   # legitimate draft-PR path intact
+         gh_log = self.marker.read_text(encoding="utf-8") if self.marker.exists() else ""
+diff --git a/template/tests/test_leaf_memory_log.py b/template/tests/test_leaf_memory_log.py
+index 37a6627..bdd0517 100644
+--- a/template/tests/test_leaf_memory_log.py
++++ b/template/tests/test_leaf_memory_log.py
+@@ -256,11 +256,16 @@ class SpawnWiring(unittest.TestCase):
+                          "a stale telemetry file describes a run this cycle never had")
+ 
+     def test_do_build_wires_the_builders_memory_log(self) -> None:
+-        cfg = _cfg(self.tmp, worktree=False)
++        # The builder is granted a target checkout beside the instance, never the instance
++        # root (#919); a plain directory is enough with no worktree.
++        cfg = _cfg(self.tmp / "instance", worktree=False)
++        (self.tmp / "target").mkdir()
++        cfg.repo_checkouts = {"org/repo": str(self.tmp / "target")}
+         cfg.builder = LeafConfig(mode="command", family="generic", argv=list(_LEAF_ARGV))
+         d = cfg.bundle("M1")
+         d.mkdir(parents=True)
+-        (d / "brief.md").write_text("- **Slug:** m\n", encoding="utf-8")
++        (d / "brief.md").write_text("- **Slug:** m\n- **Repo + branch target:** org/repo @ main\n",
++                                    encoding="utf-8")
+         seen: dict = {}
+ 
+         def fake_invoke(leaf, workdir, prompt, **kw):
+diff --git a/template/tests/test_loop_escalation.py b/template/tests/test_loop_escalation.py
+index e5953e2..407aab4 100644
+--- a/template/tests/test_loop_escalation.py
++++ b/template/tests/test_loop_escalation.py
+@@ -23,8 +23,16 @@ from pdca_harness.config import Config, LeafConfig
+ NOOP = [sys.executable, "-c", "pass"]
+ 
+ 
+-def _cfg(root: Path, **kw) -> Config:
+-    return Config(
++#: A brief naming a target that is checked out (a plain directory, not a git checkout) BESIDE
++#: the instance: `worktree.ensure` returns None for it, so Do edits in place, and the builder
++#: is granted that target checkout — never the instance root (#919).
++BRIEF = "- **Slug:** s\n- **Repo + branch target:** org/repo @ main\n"
++
++
++def _cfg(tmp: Path, **kw) -> Config:
++    root = tmp / "instance"
++    (tmp / "target").mkdir(exist_ok=True)
++    cfg = Config(
+         root=root,
+         bundle_root=root / "results",
+         process_dir=root / "process",
+@@ -37,6 +45,8 @@ def _cfg(root: Path, **kw) -> Config:
+         reviewer=LeafConfig(mode="stub"),
+         **kw,
+     )
++    cfg.repo_checkouts = {"org/repo": str(tmp / "target")}
++    return cfg
+ 
+ 
+ class SelectBuilder(unittest.TestCase):
+@@ -80,9 +90,9 @@ class LoopTelemetry(unittest.TestCase):
+     def _bundle(self, cfg: Config) -> Path:
+         d = cfg.bundle("1")
+         d.mkdir(parents=True)
+-        # No "Repo + branch target" → worktree.ensure returns None → edit-in-place, so the
+-        # no-op builder runs without needing a git worktree fixture.
+-        (d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
++        # The target is not a git checkout → worktree.ensure returns None → edit-in-place,
++        # so the no-op builder runs without needing a git worktree fixture.
++        (d / "brief.md").write_text(BRIEF, encoding="utf-8")
+         return d
+ 
+     def test_telemetry_accumulates_across_iterations_and_records_backend(self) -> None:
+@@ -199,8 +209,8 @@ class TelemetryRecordsTheTier(unittest.TestCase):
+                                                  "--effort", "max"]}])
+         d = cfg.bundle("1")
+         d.mkdir(parents=True)
+-        # No "Repo + branch target" → worktree.ensure returns None → edit in place.
+-        (d / "brief.md").write_text("- **Slug:** s\n", encoding="utf-8")
++        # The target is not a git checkout → worktree.ensure returns None → edit in place.
++        (d / "brief.md").write_text(BRIEF, encoding="utf-8")
+         orig = leaves._invoke
+         leaves._invoke = lambda *a, **kw: None
+         try:
+diff --git a/template/tests/test_terminal_error_classification.py b/template/tests/test_terminal_error_classification.py
+index f5a0279..8ca088f 100644
+--- a/template/tests/test_terminal_error_classification.py
++++ b/template/tests/test_terminal_error_classification.py
+@@ -279,14 +279,20 @@ class _StubLeafCase(unittest.TestCase):
+         """The stub as the Do builder, through the real `leaves.do_build` (the builder is
+         on the same retry path, #537); returns what the harness printed. Each backoff is
+         recorded, not slept."""
+-        cfg = Config(root=self.tmp, bundle_root=self.tmp / "results",
+-                     process_dir=self.tmp / "process", templates_dir=self.tmp / "templates",
++        # The instance and the target checkout side by side: with no worktree the builder
++        # is granted the target checkout, never the instance root (#919).
++        root, target = self.tmp / "instance", self.tmp / "target"
++        target.mkdir(exist_ok=True)
++        cfg = Config(root=root, bundle_root=root / "results",
++                     process_dir=root / "process", templates_dir=root / "templates",
+                      default_branch="main", tracker_system="github", tracker_url="",
+                      issue_id_example="#1", builder=_leaf(),
+                      reviewer=LeafConfig(mode="stub", family="codex"), worktree=False)
++        cfg.repo_checkouts = {"org/repo": str(target)}
+         d = cfg.bundle("539")
+         d.mkdir(parents=True)
+-        (d / "brief.md").write_text("- **Slug:** headline\n- **Test file:** tests/test_x.py\n",
++        (d / "brief.md").write_text("- **Slug:** headline\n- **Repo + branch target:** "
++                                    "org/repo @ main\n- **Test file:** tests/test_x.py\n",
+                                     encoding="utf-8")
+         out = io.StringIO()
+         with mock.patch.dict(os.environ, self._env(stream, "", 1, "", 0)), \

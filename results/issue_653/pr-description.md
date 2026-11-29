@@ -71,4 +71,4 @@ the fold.
   case where the tip is the reported head. The full offline suite passes, and so do the
   docs lint and render checks.
 
-Fixes #653
+Refs #653

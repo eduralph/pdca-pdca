@@ -1,0 +1,37 @@
+# Adversarial review — issue 898 / stop-guard-gh-allow-list (v5)
+
+**Evidence holds.** I re-ran `template/tests/test_guard_shim.py` on the patched target: 15 tests OK. The C4 red leg (`gate-logs/C4-verify.log`) shows 176 failures with the production hunks reverted, including the shim cells (silent exit 0 fails closed, closed stdin, argv passed whole) and the `DoBuildWiring` probe. The tests run the real hook file (`HOOK`, `template/tests/test_guard_shim.py:22`) and the real `guard.shim_env`, so C5's empty pass ("patch adds no new test file") hides nothing. The v4 carry-forward cases are all in `READER_BLOCK` and block.
+
+**The fix still leaks.** I ran each line below through the hook (`--command` and JSON) and through real bash with a fake `gh` that logs its argv. Each one exits 0 from the hook while bash runs a `gh` call the allow-list refuses. None of them breaks the shim: it sees the expanded argv.
+
+- NEEDS-HUMAN [impl] — Brace expansion is not modelled. See `template/.claude/hooks/builder_guard.py:325-375` (`_word` has no `{a,b}` handling), and `:151-173` and `:182-203`, which skip words that don't start with `-`. Failing cases (hook 0 in both text modes):
+  - `gh api repos/o/r/pulls/5/merge {-X,PUT}`: bash hands gh `api repos/o/r/pulls/5/merge -X PUT`, a merge.
+  - `gh api repos/o/r/issues {-f,title=x}`: gh gets `-f title=x`, a POST.
+  - `gh pr create --draft --title x {--draft=false,}` and `gh pr create --title x -d{,=false}`: gh gets `--draft=false` last, so it opens a non-draft PR.
+  - `{gh,pr,merge,5}` runs `gh pr merge 5`. This one arguably falls under the "command word built at run time" limit.
+
+  Fix: treat an unquoted `{…,…}` or `{x..y}` in a word as an expansion that can make several words (`bare`). Don't catch gh's own placeholders: `gh api repos/{owner}/{repo}/pulls/5` has no comma, bash leaves it alone, and the hook rightly allows it today.
+- NEEDS-HUMAN [impl] — A named-fd redirection (bash's `{var}>file`) is not read as a redirection. `{fd}>/dev/null gh pr merge 5` and `{fd}>&2 gh pr merge 5` exit 0 from the hook, and bash runs `gh pr merge 5`. `_IO_NUMBER` (`builder_guard.py:234`, used at `:270-272`) matches only digits, so `{fd}` stays as the command word. The brief's look-through set includes leading redirections. Fix: also accept `\{[A-Za-z_][A-Za-z0-9_]*\}` before `<` or `>`.
+- NEEDS-HUMAN [impl] — The subscript-word rule at `builder_guard.py:351-364` applies anywhere. Bash reads `name[…]` as one word only where an assignment can start, and `[…]=` only inside `a=( … )`. Failing cases (hook 0; bash runs `gh pr merge 5`): `echo x[ ; gh pr merge 5 ; y]=1`, `echo [ ; gh pr merge 5 ; ]=1`, and `printf "%s\n" a[; gh pr merge 5; b]=c`. The hook swallows `; gh pr merge 5 ;` into one argument of `echo`. Fix: apply the rule only in assignment position (first word, or after leading assignments, or inside `( … )` of a compound assignment).
+- NEEDS-HUMAN [impl] — A `case` pattern's `)` closes `$( … )` early (`builder_guard.py:281-283`). Failing cases (hook 0; bash runs `gh pr merge 5`): `echo $(case x in x) gh pr merge 5;; esac)` and `echo "$(case x in x) gh pr merge 5;; esac)"`. In the unquoted case the leftover `gh pr merge 5` becomes arguments of `echo`. In the quoted case it becomes string text. `v=$(case x in x) gh pr merge 5;; esac)` blocks, but only by luck: the leftovers follow an assignment. Fix: track `case … in` / `esac` while lexing with `close=True`, so a pattern's `)` does not end the substitution.
+- NEEDS-HUMAN [impl] — `pr create` treats an unknown long flag as a boolean, so `--draft` can hide behind a value flag the table lacks. `_VALUE_LONG` (`builder_guard.py:82-84`) is missing `--attach`, which takes a file in the installed gh 2.103.3 (`gh pr create --help`). `gh pr create --title x --attach --draft` is allowed in all three modes; `--argv` prints the allow answer, so the shim runs it too. gh reads `--draft` as the file name and sees no draft flag. I did not check whether gh then opens a ready PR or fails on the missing file: no real gh calls. The brief's fail-closed rule suggests blocking an unknown flag in `pr create` rather than guessing its arity.
+- NEEDS-HUMAN [human] — These are outside the closed look-through set and missing from the Stated limits: `builtin eval 'gh pr merge 5'`, `builtin exec gh pr merge 5` and `trap 'gh pr merge 5' EXIT` all exit 0 from the hook, and bash runs `gh pr merge 5` (`builder_guard.py:559-590`). `builtin` is a one-word prefix to the in-set `eval` and `exec`, and `trap` runs its string the way `eval` does. Adding them widens a human-confirmed set, so this is a scope call: add them, or list them as stated limits.
+- NEEDS-HUMAN [human] — The claim that the shim misses only an absolute path to the real `gh` is false. It appears in the brief's Stated limits and is copied into `template/src/pdca_harness/guard.py:22-23`, `docs/04-do.md:44-45`, `template/AGENTS.md.jinja:21-22`, `template/PCDA/quality-cycle/08-glossary.md:319-320` and `template/docs/INTEGRATION.md.jinja:136`. Under `shim_env`, `command -pv gh` resolves to `/bin/gh`, and `env -i sh -c 'command -v gh'` and `PATH=/usr/bin:/bin sh -c 'command -v gh'` resolve to `/usr/bin/gh`. So `command -p gh …`, `env -i gh …` and `PATH=… gh …` all skip the shim on a non-claude leaf. These leaves have only the shim, so no text hook backs it up there. The wording should say "anything that runs `gh` without the leaf's PATH". The text is human-confirmed, so the human should restate the limit.
+- NEEDS-HUMAN [human] — `gh auth status --show-token` (or `-t`) is allowed and prints the token, while `gh auth token` is a must-block cell (`builder_guard.py:70` allows `auth status` with any flags, as the brief's allow-list says). Decide whether `auth status` should refuse `-t`/`--show-token`, or whether blocking `auth token` was never about exposing the token.
+- NEEDS-HUMAN [human] — Convergence. v4's adversary found four bash forms the hand-written reader misreads (arithmetic `<<`, `$'…'`, `"$@"`, `coproc`). v5 fixes those, and this round finds four more (braces, `{fd}>`, subscripts, `case` in `$()`). Each fix is small, but this class of bug stays open, and none of these forms is a likely mistake from a confused model, which is the stated threat model. Decide whether another auto-iterate round is worth it, or whether to accept these as stated limits and ship.
+
+**Attempted and could not break:**
+- Quoting: `$'\''`, `'it'"'"'s'`, escaped and nested backticks, `"${x//\"/}"`.
+- Heredocs: quoted and unquoted bodies, a body running `$(gh pr merge 5)`, a here-string, a redirect target holding `$(…)`.
+- Expansions: `${x:-$(…)}`, `(( $(…) ))`, `a[$(…)]=x`, `case $(…) in`.
+- Control flow: if/while/until/select/case/function/`{ }`/`|&`, `time !`.
+- Wrappers: `nice -n -5`, `command exec`.
+- `gh api` method and field spellings, including `-iXPUT`.
+- The `pr create` draft spellings, including `-Fd` and `-t--draft`.
+- A `"$@"`-like `"${x:-$@}"`: bash gives one empty word, so no bypass.
+- False blocks: none on realistic lines (`gh api repos/{owner}/{repo}/…`, `--title "$(git log -1 --format=%s)"`, `--jq`, `--search '…'`, a heredoc to a file then `--body-file`).
+- Speed: a 1 MB body is judged in 0.08 s.
+
+Side effects: running the tests left gitignored `__pycache__` under `$PDCA_TARGET/template`, and my shim probe created one `/tmp/pdca-guard-*` directory through `guard.shim_env`'s own `mkdtemp`.
+
+<!-- pdca:leaf-complete -->

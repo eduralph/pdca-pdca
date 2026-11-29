@@ -1,0 +1,19 @@
+# Advisory code review — issue_898 (iteration 2)
+
+Scope: correctness bugs the patch introduces, and reuse / simplification. Grounded on the patched tree at `$PDCA_TARGET`. I probed the hook directly in `--command` and `--argv` modes (about 130 command lines). The carry-forward bypasses from round 1 are closed in this tree: `--repo` before the remote, `subtree -P d push`, `env -S…`, `bash <(…)` / `bash /dev/stdin`, the extra `_CONFIG_BLOCKED` keys, `clone -c`, `declare -x`, and the leaf shrinking `$PDCA_PROTECTED_BRANCHES`. The gh credential-helper false block is now documented (`template/AGENTS.md.jinja`, "Push the branch yourself before `gh pr create --draft`"). The gate logs agree: C4 is red before the fix and green after it, and the T3 suites are OK.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — **A shell alias gets past the claude hook.** `alias` is not judged. `_EXPORTERS` (`template/.claude/hooks/builder_guard.py:193`) covers `export|declare|typeset|local`, and `_run_reason` (`:1290-1298`) only looks at `GIT_*` names there. So the multi-line command `shopt -s expand_aliases` ⏎ `alias g="gh pr merge"` ⏎ `g 5` gets exit 0 from `--command`. I checked that bash really runs the aliased command when the lines are given this way. This only affects the claude leaf; on a codex leaf the `gh` shim on `PATH` still catches the call. Fix: give `alias` the same treatment `_scan_reason` (`:1185`) gives an unreadable wrapper, by blocking when an alias value's first word is in `_JUDGED`. Or block `alias` outright. Add a must-block cell. It is low risk, but it is the same class as the `declare -x` gap fixed this round.
+
+- NEEDS-HUMAN [impl] — **No test covers the publisher's new export.** `run_publish` (`template/src/pdca_harness/leaves.py:4612-4614`) now builds `PDCA_PROTECTED_BRANCHES` before `shim_env`. It also changes a claude publisher's env from `None` to a one-key dict, which is harmless because `_invoke` merges it over `os.environ` at `leaves.py:637`. `DoBuildWiring` (`template/tests/test_guard_shim.py:~660-725`) checks only the builder site. Nothing in `template/tests/` reads `PROTECTED_ENV` for the publisher, so if this hunk were dropped or reordered after `shim_env`, the publisher's shim would lose the brief-target branch with no test failing. Add one cell like the builder's: a non-claude publisher gets both shims plus the variable, and a claude publisher gets the variable only.
+
+- **`xargs gh <read>` is blocked (a false block, fail-closed).** `builder_guard.py:1273-1276` adds a synthetic dynamic word for xargs input, and `_gh_reason` (`:772`) blocks any dynamic word. So `echo 5 | xargs gh pr view` gets exit 2. This follows the "unverifiable means blocked" rule, so it is a choice and not a bug. If a builder stalls on it, the fix is to judge xargs input as a plain positional (it cannot be a flag before the verb) instead of a variable.
+
+- **`_GIT_VERBS` leaves out some verbs git ships** (`builder_guard.py:129-143`): `credential`, `stripspace`, `hook`, `mailinfo`, `fmt-merge-msg`, `init-db`, `send-email`, among others. They are treated as possible aliases and blocked (for example `git credential fill` gets exit 2). This fails closed, and none of these are normal builder commands, so it is a note, not a bug.
+
+- Simplification: none needed. Importing `subprocess` / `shlex` inside the functions that use them is deliberate (the hook starts once for every shimmed `gh` / `git` call), and so are `-I -S` in the shim (`template/src/pdca_harness/guard.py:47`). `_globs` recompiles a small regex on each call (`builder_guard.py:801-814`), which costs nothing next to Python startup.
+
+No other correctness bugs found in `guard.py` (protected value built into the shim, quoting of paths with spaces, `exec` only on the positive `pdca-guard: allow` handshake) or in the `leaves.py` builder site.
+
+<!-- pdca:leaf-complete -->

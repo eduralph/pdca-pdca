@@ -1,0 +1,32 @@
+Review issue #898: replace the STOP guard's three blocked `gh` spellings with a fail-closed allow-list while preserving draft PRs, comments, reads, and exact shim arguments.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The human-confirmed criterion defines the allowed operations, three entry modes, shell look-through set, and deliberate exclusions; the narrower gh-only scope is explicit (brief.md:10, brief.md:17). |
+| C2 Reproduction (red pre-fix) | PASS | Independently stashing the two production changes while retaining the new tests reproduced 176 assertion failures across 15 tests, including forbidden operations and false blocks (reviewer-red.log:1598; template/tests/test_guard_shim.py:282). |
+| C3 Change | PASS | The nine changed paths stay within the approved hook, shim, test, and documentation scope; reverse-apply validation confirms the target contains the supplied patch (brief.md:17; template/src/pdca_harness/guard.py:52). |
+| C4 Verification (red→green) | PASS | Restoring the production patch passed all 19 focused and unchanged BuilderGuard tests after the 176-failure red run; this confirms the asserted regression evidence, with the additional missed case recorded under C5 (reviewer-green.log:4; reviewer-red.log:1598). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Fix command-substitution boundary detection and add both text-mode regressions — a case-pattern closing parenthesis ends parsing early, allowing actual merge and secret-setting calls inside the supported substitution surface (template/.claude/hooks/builder_guard.py:282; reviewer-probes.log:1). |
+| T1 Structure | PASS | The deterministic hook remains the single operation-rule source and the shim consumes its positive verdict; the parser's size serves the specified shell-reading scope, with the concrete correctness defect isolated under C5 (template/.claude/hooks/builder_guard.py:106; template/src/pdca_harness/guard.py:52). |
+| T2 Shape | PASS | Independent diff whitespace validation, documentation lint, and a 70-page render with internal-link audit passed; the frozen docs and host-parity logs independently show successful runs (gate-logs/T2-docs.log:11; gate-logs/host-ci-docs.log:11). |
+| T3 Runtime | PASS | The independent 19-test run passed; the full frozen suite log shows 52 root tests passing and 2,964 driver tests passing with two skips; those broader suites were assessed from their captured output, not rerun here (reviewer-green.log:4; gate-logs/T3-suite.log:83; gate-logs/T3-suite.log:2069). |
+| T4 Contribution | N/A | Contribution artifacts are drafted after Check; the gate deferred its substantive audit to the required publish rerun, so there is no current contribution verdict to reproduce (gate-logs/T4-contribution.log:10). |
+| T5 Judgment | NEEDS-HUMAN | Complete or supply the affected-path prior-art check for closed/rejected work — merged history was searched by path, but the recorded PR search uses keywords and this target has only one snapshot and no remotes, leaving prior rejected approaches mechanically unconfirmed (brief.md:30). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the documented backstop limits and deployed host protections meet the intended operating environment — offline guard tests cannot establish protected-branch permissions or merge-on-comment bot policy (template/AGENTS.md.jinja:23; template/.claude/hooks/builder_guard.py:38). |
+
+The target at `/tmp/pdca-review-sj97zbw1/target` is readable and matches the patch; no stale-target caveat applies. Source citations above are relative to that target. I stashed only the hook and shim production changes, ran the retained regression tests, and restored the stash before the green run. Reverse-applying the supplied patch in check-only mode succeeds after restoration. Working artifacts and test temporary directories were confined to the review sandbox.
+
+The additional C5 finding is a P2 fail-open defect. For each of these commands, both `--command` and stdin JSON returned 0, while Bash executed the forbidden arguments against an offline fake `gh`:
+
+```sh
+echo "$(case x in x) gh pr merge 5;; esac)"
+echo "$(case x in x) gh secret set X;; esac)"
+```
+
+Expected hook exit: 2, with `STOP discipline` on stderr. Observed exits: 0 in both modes; recorded fake argv: `["pr", "merge", "5"]` and `["secret", "set", "X"]` (reviewer-probes.log:1, reviewer-probes.log:2). The `)` ending the case pattern is mistaken for the end of `$(` at `template/.claude/hooks/builder_guard.py:282`, reached through `template/.claude/hooks/builder_guard.py:420`; subsequent forbidden commands become apparent quoted text. Fix that parsing boundary and cover these cases in both text modes while retaining an allowed read case. This is within the explicit requirement to judge commands inside substitutions, rather than one of the brief's excluded script/alias/dynamic-command cases.
+
+Independent commands: `TMPDIR=/tmp/pdca-review-sj97zbw1/reviewer-tmp PYTHONPATH=src python3 -m unittest tests.test_guard_shim` for red, and the same command with `tests.test_driver_slice.BuilderGuard` added for green, both from the target's `template/` directory. From the target root, `python3 docs/publishing/tools/lint_docs.py` returned `lint_docs: OK`, and `python3 docs/publishing/tools/render_site.py --check --out /tmp/pdca-review-sj97zbw1/reviewer-site` rendered 70 pages with `link audit OK`.
+
+The instance-root gate wrappers are outside this artifact-only target, so I assessed their frozen logs directly: C4 records 15 green tests and 176 pre-fix failures; C5-prod-path only reports that no new test file was added and is not substantive production-path proof. Independently inspecting and running the retained tests confirms they invoke the real hook subprocess and real shim/do_build path, with the approved offline fake CLI (template/tests/test_guard_shim.py:61; template/tests/test_guard_shim.py:476). T2 and host parity report clean lint/render audits; T3 reports the successful broader suites quoted above. No gate row is red or missing its log, and no external dependency is claimed or worked around beyond the explicitly specified fake CLI. No capability-probe symptom guard was added. INTEGRATION's human-only enumeration remains a template TODO (template/docs/INTEGRATION.md.jinja:80), so it supplies no additional named project-specific decision.
+
+<!-- pdca:leaf-complete -->

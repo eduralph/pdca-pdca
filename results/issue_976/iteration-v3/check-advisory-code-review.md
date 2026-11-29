@@ -1,0 +1,17 @@
+# Advisory code review — issue_976 (do-copy-in-and-refuse-planted-later-beat-evidence)
+
+Lens: bugs the patch introduces, plus reuse / simplification / efficiency. Line numbers are on the patched target at `$PDCA_TARGET`.
+
+I found no blocking correctness bug. The hold, the audit, copy-in with rollback, and the clean-up after a failed or interrupted builder all fit together. The gaps the iteration-2 carry-forward named are closed: `_fingerprint` walks with a stack instead of recursion, and a bare `OSError` from the builder call now goes through `_clean_after_builder`, with test cells for both. The C4 red leg has 58 assertion failures and no import or setup errors (`gate-logs/C4-verify.log`). T3 runs 3031 tests and they pass. The findings below are small.
+
+- NEEDS-HUMAN [impl] — **Copy-in with no `patch.diff` staged can make the next Do refuse over files the driver itself brought in.** When the builder exits 0 with `build-notes.md` and the test file staged but no `patch.diff`, `_bring_in` still copies those two into the bundle and leaves it PLANNED (`template/src/pdca_harness/leaves.py:2949`, `:2975`). On the next Do, if that builder does not stage the same test path again, the `stale` check (`leaves.py:2942`) refuses with "has no copy in the builder's output directory, so it is not this Do's". But the driver wrote that file, not a rogue builder. The user then has to move driver-made files by hand. Fix options: copy nothing when `patch.diff` is not staged (keep the output directory for the report, as the failed-builder path does), or leave files the previous copy-in wrote out of `stale`. Add a cell that runs two Dos: first no patch, then patch without the test.
+
+- NEEDS-HUMAN [impl] — **On a partly failed copy-in undo, the failure report contradicts the refusal line.** If `_undo_copy_in` cannot remove some files, the refusal says `[...] could NOT be taken out again; move those out by hand` (`leaves.py:2962`). The `DoRefused` then reaches `do_build`'s capture, and `_report_failed_do` prints "nothing was copied into the bundle" (`leaves.py:3015`) anyway. The second line is false in this case. Either pass a flag (or the `left` list) through `run` so the report drops that claim, or have the report say "see the 'Do refused' line above" whenever `refused` is set.
+
+- **Efficiency, no action needed now:** the audit reads and hashes every file of every audited top-level entry, including `sources/` and every `iteration-v*/` archive (`leaves.py:2627`, `:2639`). It does this at least three times per successful Do: the pre-launch listing, the post-exit audit, and the copy-in read-back at `leaves.py:2951`. Archives grow by one per iterate (patch, gate logs, advisories), so the cost grows with each round. Today's bundles are small, so this is fine. If it ever shows up, a cheap pre-check on `(st_size, st_mtime_ns, st_ino)` before hashing would cut most of it. This is only a note and does not need to be fixed in this patch.
+
+- **Minor simplification:** `state.survives_iterate` rebuilds a case-folded set on every call (`template/src/pdca_harness/state.py:279`), and it is called once per listed name per audit. A module-level `frozenset` of folded names would do the same work once. This is cosmetic.
+
+Nothing else found on either lens. The test changes in `test_builder_retry.py` and `test_do_confine.py` keep their original assertions (bundle grant, worktree grant) and add the output-directory checks. The new tests assert `DoRefused` instead of a bare `Exception`.
+
+<!-- pdca:leaf-complete -->

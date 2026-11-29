@@ -1,0 +1,578 @@
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 0d331cc..4654687 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -761,7 +761,13 @@ def _invoke_leaf_resilient(
+         kw.setdefault("memory_log", memory_log)
+     records: list[str] = []
+     last: Exception | None = None
++    # An `on_event` observer that keeps state (`_BashSandboxProbe`) starts each attempt
++    # empty (#934): a retry is a fresh invocation, so what it reads must be the live
++    # attempt's stream alone, never a dead predecessor's.
++    reset = getattr(kw.get("on_event"), "reset", None)
+     for attempt in range(1, attempts + 1):
++        if callable(reset):
++            reset()
+         try:
+             _invoke(leaf, workdir, prompt(attempt) if callable(prompt) else prompt, **kw)
+             # Success — leave no error log behind, as before (#138). Now that a failed
+@@ -896,9 +902,10 @@ class _LeafHarvest:
+         self._failed_reason = failed_reason
+         # A site's own, more specific account of a run that files nothing — given the
+         # final exception, or None when the live attempt exited 0 and wrote nothing — as
+-        # ``(reason, failure)``, or None to keep the generic one. Only the plan reviewer
+-        # has one (#526: a vendor sandbox that could not start). It never decides WHETHER
+-        # an artifact is filed, only how a placeholder explains why none was.
++        # ``(reason, failure)``, or None to keep the generic one. All three sites pass the
++        # same one, :func:`_sandbox_account` (#526, #934: a vendor sandbox that could not
++        # start). It never decides WHETHER an artifact is filed, only how a placeholder
++        # explains why none was.
+         self._explain = explain
+         self._unowned: str | None = None  # why the path can no longer be attributed
+         # What was left ON the path and could not be withdrawn, by filesystem identity.
+@@ -3339,13 +3346,17 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
+         # placeholder; the failed attempts' stderr and stream report land in error_log.
+         # `_LeafHarvest` owns check-review.md across those attempts (#541): a file a dead
+         # attempt left in the sandbox is withdrawn into error_log as that attempt dies, so
+-        # what lands in the bundle is the LIVE attempt's own work or nothing at all.
++        # what lands in the bundle is the LIVE attempt's own work or nothing at all. A
++        # vendor sandbox that could not start is filed as such (#934): `bash` reads the live
++        # attempt's stream, and the shared account turns it into `sandbox-empty`.
++        bash = _BashSandboxProbe()
++        empty = "reviewer produced no check-review.md"
+         _LeafHarvest(
+             produced=sandbox / "check-review.md", dest=d / "check-review.md",
+             unavailable=lambda reason, failure: _review_unavailable(
+                 d, reason, failure=failure, error_log=error_log),
+             failed_reason="reviewer leaf failed",
+-            empty_reason="reviewer produced no check-review.md",
++            empty_reason=empty, explain=_sandbox_account(bash, empty),
+         ).run(
+             # The closing instruction goes AFTER the project rubric (#541), so it is the
+             # last thing the reviewer reads, rubric or not.
+@@ -3356,7 +3367,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
+             label=f"Check review {d.name}",
+             status=lambda: progress.bundle_activity(sandbox, ("check-review.md",)),
+             stream_json=True,  # Tier 3 (no-op unless the reviewer family has a stream)
+-            env=env, extra_argv=extra_argv, cfg=cfg,
++            env=env, extra_argv=extra_argv, cfg=cfg, on_event=bash,
+         )
+ 
+ 
+@@ -3740,19 +3751,22 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict,
+         # The same artifact owner as the main reviewer (#541) — one implementation, so a
+         # dead attempt's residue cannot be filed as a live attempt's findings HERE either;
+         # every failure still degrades to the §6 placeholder (advisory never crashes the
+-        # cycle), which is what `unavailable` writes.
++        # cycle), which is what `unavailable` writes. A sandbox that could not start is
++        # filed as such (#934), on the probe's reading of the live attempt's stream.
++        bash = _BashSandboxProbe()
++        empty = "produced no artifact"
+         _LeafHarvest(
+             produced=out, dest=advisory_artifact(d, leaf_id),
+             unavailable=lambda reason, failure: _advisory_unavailable(
+                 d, leaf_id, reason, failure=failure, error_log=error_log),
+-            empty_reason="produced no artifact",
++            empty_reason=empty, explain=_sandbox_account(bash, empty),
+         ).run(
+             leaf, sandbox,
+             _advisory_prompt(spec, leaf_id, rubric_mod.for_reviewer(d, cfg)),
+             error_log=error_log,
+             label=f"Advisory {leaf_id} {d.name}",
+             status=lambda: progress.bundle_activity(sandbox, (out.name,)),
+-            stream_json=True, env=env, extra_argv=extra, cfg=cfg)
++            stream_json=True, env=env, extra_argv=extra, cfg=cfg, on_event=bash)
+ 
+ 
+ def _stub_advisory(d: Path, spec: dict, leaf_id: str) -> None:
+@@ -4046,18 +4060,29 @@ def _pinned_plan_target(d: Path, cfg: Config):
+ # denied` — the command itself never started. `apply-seccomp:` is the sandbox's
+ # seccomp/userns helper (the binary carries `apply-seccomp: write /proc/self/uid_map`,
+ # `…: unshare(CLONE_NEWUSER)`, `…: prctl(PR_SET_SECCOMP)` and kin); `bwrap:` is
+-# bubblewrap's own prefix for the same failure one layer out. Anchored at a line start, so
+-# a command that merely PRINTS one of these words (a grep hit, a cat of this very file)
+-# is not the sandbox failing. (template/tests/fixtures/README.md pins the observed bytes.)
+-_SANDBOX_HELPER_ERROR_RE = re.compile(r"^(?:apply-seccomp|bwrap): .+$", re.MULTILINE)
++# bubblewrap's own prefix for the same failure one layer out. It must be the WHOLE result
++# (#934): the vendor's optional `Exit code N` line, then that one helper line, then at most
++# a newline. A sandbox that cannot start fails before the command does, so there is no
++# other output; a `bwrap:` line anywhere else — a grep hit, a cat of this very file, a
++# project's own test that runs bubblewrap and fails among other output — is the command's,
++# not the sandbox failing. (template/tests/fixtures/README.md pins the observed bytes.)
++_SANDBOX_HELPER_ERROR_RE = re.compile(
++    r"\A(?:Exit code \d+\n)?((?:apply-seccomp|bwrap): [^\n]+)\n?\Z")
+ # The CLI's own refusal to start, the other face of `failIfUnavailable` (#526). Observed
+ # (2.1.277, bubblewrap absent): exit 1, stderr `Error: sandbox required but unavailable:
+ # sandbox is enabled but dependencies are missing: bubblewrap (bwrap) not installed · …`,
+ # and a `result` event whose `errors` say `Sandbox required but unavailable: …`. `Sandbox
+ # Error:` is its message when the sandbox fails to initialise at startup (read out of the
+-# binary: `❌ Sandbox Error: ${…}` then exit 1 — not observed on a host).
++# binary: `❌ Sandbox Error: ${…}` then exit 1 — not observed on a host). The phrase must
++# OPEN a line (#934), after at most leading whitespace, `Error: ` or `❌ `: each is a line
++# the CLI writes itself. The `result` channel lands the same way — the harness renders that
++# report on its own line under `progress._TERMINAL_REPORT_HEADER` (progress.py:402), and
++# the `errors` entry leads with the phrase. A line that only QUOTES it mid-sentence — a
++# leaf's closing message about a test's output or this repo's own fixtures — is not the CLI
++# refusing.
+ _SANDBOX_REFUSAL_RE = re.compile(
+-    r"^.*(?:[Ss]andbox required but unavailable|Sandbox Error:).*$", re.MULTILINE)
++    r"^[ \t]*(?:Error: |❌ )?(?:[Ss]andbox required but unavailable|Sandbox Error:).*$",
++    re.MULTILINE)
+ _EVIDENCE_MAX = 300  # one line of evidence in a placeholder, not a transcript
+ 
+ 
+@@ -4088,13 +4113,25 @@ class _BashSandboxProbe:
+     anywhere a caller looks; the leaf's closing text is only its own paraphrase. The
+     tool results are the vendor's evidence, so they are what is read. Each result is
+     matched to its call by the ``tool_use`` id, so a Read or Grep result never counts
+-    as a Bash one."""
++    as a Bash one.
++
++    It holds ONE attempt's calls: :func:`_invoke_leaf_resilient` calls :meth:`reset` on
++    its ``on_event`` hook before each attempt (#934)."""
+ 
+     def __init__(self) -> None:
+         self._bash_ids: set[str] = set()
+         self.ran = 0                 # Bash results that were NOT errors
+         self.errors: list[str] = []  # the text of every Bash result that was one
+ 
++    def reset(self) -> None:
++        """Forget the calls so far (#934). A retry re-invokes the whole leaf from scratch,
++        so what an earlier, dead attempt's Bash did says nothing about the sandbox the next
++        attempt got: kept, a call that ran hid a later attempt's dead sandbox, and a dead
++        call condemned a later attempt that never tried Bash."""
++        self._bash_ids.clear()
++        self.ran = 0
++        self.errors.clear()
++
+     def __call__(self, ev: dict) -> None:
+         message = ev.get("message")
+         content = message.get("content") if isinstance(message, dict) else None
+@@ -4114,12 +4151,13 @@ class _BashSandboxProbe:
+     def sandbox_start_failure(self) -> str:
+         """The vendor's startup error, iff the leaf made Bash calls and EVERY one failed
+         with it; else ``""``. One call that ran means the sandbox started; one failure
+-        without the vendor's prefix means something else went wrong. Either way this is
+-        not a sandbox that could not start, and the run keeps the class it has today."""
++        whose whole result is not the vendor's startup error means something else went
++        wrong. Either way this is not a sandbox that could not start, and the run keeps the
++        class it has today."""
+         if self.ran or not self.errors:
+             return ""
+         hits = [_SANDBOX_HELPER_ERROR_RE.search(text) for text in self.errors]
+-        return _evidence_line(hits[0].group(0)) if all(hits) else ""
++        return _evidence_line(hits[0].group(1)) if all(hits) else ""
+ 
+ 
+ def _sandbox_refusal(output: str) -> str:
+@@ -4129,6 +4167,47 @@ def _sandbox_refusal(output: str) -> str:
+     return _evidence_line(m.group(0)) if m else ""
+ 
+ 
++def _sandbox_account(bash: _BashSandboxProbe, empty_reason: str
++                     ) -> Callable[[Exception | None], tuple[str, str] | None]:
++    """#526's reading of a run that filed nothing, as a :class:`_LeafHarvest` ``explain``:
++    a vendor sandbox that could not start is ``sandbox-empty`` infra, on the vendor's own
++    evidence. ``None`` keeps the generic account. ``bash`` must be the run's ``on_event``,
++    so it holds the live attempt's calls only (:meth:`_BashSandboxProbe.reset`).
++    ``empty_reason`` is the site's own words for a run that exited 0 and wrote nothing —
++    the same string it gives :class:`_LeafHarvest`, so it has no default to fall back on.
++
++    ONE reading for every site that spawns a sandboxed leaf (#934): the plan reviewer, where
++    #526 found it, the Check reviewer and each Check advisory leaf.
++
++    * Every Bash call dead in the sandbox's own startup is ``sandbox-empty`` however the
++      CLI exited — it can exit non-zero after each command it tried was refused (Ubuntu
++      24.04's AppArmor userns restriction).
++    * Past that, a failed run with ANY Bash result is not a refusal: the CLI refuses before
++      any turn, so a run that made a tool call was not refused, whatever its output quotes.
++    * Only then is the failed run's output read, for the CLI's own refusal line
++      (:data:`_SANDBOX_REFUSAL_RE`). A command that never launched (``startup``) has no
++      such output to read."""
++    def account(err: Exception | None) -> tuple[str, str] | None:
++        dead = bash.sandbox_start_failure()
++        if err is None:
++            if dead:
++                return (f"{empty_reason}; every Bash call it made failed before running, "
++                        f"because the vendor sandbox could not start: {dead}", _FAIL_SANDBOX)
++            return None
++        if dead:
++            return ("the leaf failed, and every Bash call it made failed before running, "
++                    f"because the vendor sandbox could not start: {dead}", _FAIL_SANDBOX)
++        if bash.ran or bash.errors:
++            return None
++        refusal = (_sandbox_refusal(getattr(err, "output", ""))
++                   if _failure_class(err) != _FAIL_STARTUP else "")
++        if refusal:  # the CLI refused to start without its sandbox
++            return ("the vendor sandbox could not start, so the CLI refused to "
++                    f"run: {refusal}", _FAIL_SANDBOX)
++        return None
++    return account
++
++
+ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict,
+                                  leaf_id: str) -> None:
+     """One plan-advisory leaf in a temp dir holding ONLY the plan inputs (the reviewer
+@@ -4176,36 +4255,18 @@ def _run_plan_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: d
+         out = sandbox / f"plan-advisory-{leaf_id}.md"
+         error_log = d / f"plan-advisory-{leaf_id}.error.log"
+         bash = _BashSandboxProbe()
+-
+-        def sandbox_account(err: Exception | None) -> tuple[str, str] | None:
+-            """#526's reading of a run that filed nothing: a vendor sandbox that could not
+-            start is ``sandbox-empty`` infra, on the vendor's own evidence — the CLI's
+-            refusal (a failed run) or every Bash call dying in the sandbox's startup (a run
+-            that exited 0 and wrote nothing). ``None`` keeps the generic account."""
+-            if err is not None:
+-                refusal = (_sandbox_refusal(getattr(err, "output", ""))
+-                           if _failure_class(err) != _FAIL_STARTUP else "")
+-                if refusal:  # the CLI refused to start without its sandbox
+-                    return ("the vendor sandbox could not start, so the CLI refused to "
+-                            f"run: {refusal}", _FAIL_SANDBOX)
+-                return None
+-            dead = bash.sandbox_start_failure()
+-            if dead:
+-                return ("produced no artifact; every Bash call it made failed before "
+-                        f"running, because the vendor sandbox could not start: {dead}",
+-                        _FAIL_SANDBOX)
+-            return None
+-
+         # The third site on the SAME artifact owner (#541): the plan reviewer's sandbox is
+         # no different, so a dead attempt's residue must not be filed as the brief's review
+         # here either. A fix that landed at the two Check sites and not at this one is
+-        # exactly the shape this shared owner exists to make impossible. What is this
+-        # site's own — #526's sandbox evidence — rides in as `explain`, not as a copy.
++        # exactly the shape this shared owner exists to make impossible. #526's sandbox
++        # evidence rides in as `explain` — the one reading every sandboxed site shares
++        # (#934), of the live attempt's calls alone, as is the note below.
++        empty = "produced no artifact"
+         filed = _LeafHarvest(
+             produced=out, dest=plan_advisory_artifact(d, leaf_id),
+             unavailable=lambda reason, failure: _plan_advisory_unavailable(
+                 d, leaf_id, reason, failure=failure, error_log=error_log),
+-            empty_reason="produced no artifact", explain=sandbox_account,
++            empty_reason=empty, explain=_sandbox_account(bash, empty),
+         ).run(
+             leaf, sandbox, _plan_advisory_prompt(spec, leaf_id),
+             error_log=error_log,
+diff --git a/template/tests/fixtures/README.md b/template/tests/fixtures/README.md
+index cf7be5c..d60ef24 100644
+--- a/template/tests/fixtures/README.md
++++ b/template/tests/fixtures/README.md
+@@ -333,4 +333,9 @@ grep -ao 'Sandbox required but unavailable\|Sandbox Error: ' "$B" | sort -u
+ 
+ As with the section above, the reader degrades to today's behaviour on anything it does not
+ recognise: a Bash failure without one of these prefixes, or a single Bash call that ran,
+-leaves the run in the class it had before #526.
++leaves the run in the class it had before #526. Since #934 the shapes are exact, not
++"somewhere in the text": a helper line counts only as the WHOLE Bash result (an optional
++`Exit code N` line, then that one line, then at most a newline), and a refusal only when it
++opens a line (after whitespace, `Error: ` or `❌ `). A failed run that got any Bash result is
++never read as a refusal. `test_driver_slice.CheckLeafSandboxRefusal` replays the files above
++and adds one synthetic case per rule, built inline, so no file is added here.
+diff --git a/template/tests/test_driver_slice.py b/template/tests/test_driver_slice.py
+index fc1cd05..150866a 100644
+--- a/template/tests/test_driver_slice.py
++++ b/template/tests/test_driver_slice.py
+@@ -1239,5 +1239,301 @@ class ActTooling(unittest.TestCase):
+         self.assertIn("Act review — 2026-06-04", log.read_text(encoding="utf-8"))
+ 
+ 
++class CheckLeafSandboxRefusal(unittest.TestCase):
++    """#934: a Check leaf whose vendor sandbox could not start is filed `sandbox-empty`.
++
++    Only the plan-review site read the vendor's sandbox evidence (#526); the Check reviewer
++    and each Check advisory leaf filed the same host fault as transient or substantive. Each
++    leg runs a REAL site entry point with a stand-in `claude` that replays vendor bytes — the
++    pinned fixtures (tests/fixtures/README.md), or a synthetic stream where the brief names
++    one — so the production spawn, stream drain, retry loop and harvest all run, and the
++    class is read off the placeholder the bundle actually holds. Offline, no model."""
++
++    _FIXTURES = Path(__file__).resolve().parent / "fixtures"
++    # The stand-in: argv[1] names a JSON plan — one entry per attempt (stdout, stderr, rc),
++    # the last repeating — and a counter file, so a retried leaf can change its output and a
++    # leg can assert how many attempts really ran. `_invoke` appends its flags (ignored).
++    _FAKE_CLAUDE = (
++        "import json,pathlib,sys\n"
++        "sys.stdin.read()\n"
++        "plan=json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))\n"
++        "cnt=pathlib.Path(plan['counter'])\n"
++        "n=len(cnt.read_text()) if cnt.exists() else 0\n"
++        "cnt.write_text('x'*(n+1))\n"
++        "a=plan['attempts'][min(n,len(plan['attempts'])-1)]\n"
++        "sys.stdout.buffer.write(a['stdout'].encode('utf-8'))\n"
++        "sys.stderr.buffer.write(a['stderr'].encode('utf-8'))\n"
++        "sys.exit(a['rc'])\n"
++    )
++
++    class _NoSleep:
++        """`leaves.time` minus the retry backoff's wall clock; everything else is real."""
++
++        def __init__(self, real) -> None:
++            self._real = real
++
++        def sleep(self, _seconds: float) -> None:
++            return None
++
++        def __getattr__(self, name: str):
++            return getattr(self._real, name)
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.cfg = _stub_config(self.tmp)
++        self.runs = 0
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    # -- vendor bytes ------------------------------------------------------------------
++    def _fixture(self, name: str) -> str:
++        return (self._FIXTURES / name).read_text(encoding="utf-8")
++
++    @staticmethod
++    def _jsonl(*events: dict) -> str:
++        return "".join(json.dumps(ev) + "\n" for ev in events)
++
++    @staticmethod
++    def _tool_use(tid: str, name: str, tool_input: dict) -> dict:
++        return {"type": "assistant", "parent_tool_use_id": None,
++                "message": {"role": "assistant", "content": [
++                    {"type": "tool_use", "id": tid, "name": name, "input": tool_input}]}}
++
++    def _bash_call(self, tid: str, command: str) -> dict:
++        return self._tool_use(tid, "Bash", {"command": command})
++
++    @staticmethod
++    def _tool_result(tid: str, text: str, is_error: bool) -> dict:
++        return {"type": "user", "parent_tool_use_id": None,
++                "message": {"role": "user", "content": [
++                    {"type": "tool_result", "tool_use_id": tid, "content": text,
++                     "is_error": is_error}]}}
++
++    @staticmethod
++    def _closing(text: str) -> dict:
++        return {"type": "assistant", "parent_tool_use_id": None,
++                "message": {"role": "assistant",
++                            "content": [{"type": "text", "text": text}]}}
++
++    # The vendor's own report of a transient death (an overload), so the attempt is retried.
++    _OVERLOADED = {"type": "assistant", "is_api_error_message": True, "error": "overloaded",
++                   "parent_tool_use_id": None,
++                   "message": {"role": "assistant", "content": [
++                       {"type": "text", "text": "API Error: 529 Overloaded"}]}}
++    # A failed run's `result` that QUOTES every refusal form mid-line (a leaf reporting what
++    # a test printed); none opens a line, so none is the CLI refusing.
++    _QUOTING_RESULT = {
++        "type": "result", "subtype": "success", "is_error": True, "session_id": "q",
++        "result": ("The re-run's log shows Error: sandbox required but unavailable, then "
++                   "Sandbox required but unavailable: bwrap not installed, then ❌ Sandbox "
++                   "Error: init failed — all from tests/fixtures, not this run.")}
++
++    # -- driving the real sites ----------------------------------------------------------
++    def _run_site(self, site: str, attempts: list[dict]) -> tuple[str, int]:
++        """One site, end to end, over a fresh bundle. Returns the artifact the bundle holds
++        and how many attempts the stand-in actually served."""
++        self.runs += 1
++        n = self.runs
++        d = self.cfg.bundle(f"SBX{n}")
++        d.mkdir(parents=True, exist_ok=True)
++        (d / "brief.md").write_text("- **Slug:** sandbox-refusal\n", encoding="utf-8")
++        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
++        (d / "check-gates.json").write_text('{"overall": "pass", "rows": []}\n',
++                                            encoding="utf-8")
++        counter = self.tmp / f"attempts-{n}"
++        plan = self.tmp / f"plan-{n}.json"
++        plan.write_text(json.dumps({"counter": str(counter), "attempts": [
++            {"stdout": a.get("stdout", ""), "stderr": a.get("stderr", ""),
++             "rc": a.get("rc", 0)} for a in attempts]}), encoding="utf-8")
++        leaf = LeafConfig(mode="command", family="claude", interactive=False,
++                          argv=[sys.executable, "-c", self._FAKE_CLAUDE, str(plan)])
++        self.cfg.reviewer = leaf
++        runners = {
++            "review": (lambda: leaves._run_review_sandboxed(d, self.cfg),
++                       d / "check-review.md"),
++            "advisory": (lambda: leaves._run_advisory_sandboxed(
++                d, self.cfg, leaf, {"id": "lens"}, "lens"),
++                leaves.advisory_artifact(d, "lens")),
++            "plan-review": (lambda: leaves._run_plan_advisory_sandboxed(
++                d, self.cfg, leaf, {"id": "plan-reviewer"}, "plan-reviewer"),
++                leaves.plan_advisory_artifact(d, "plan-reviewer")),
++        }
++        run, artifact = runners[site]
++        with mock.patch.object(leaves, "time", self._NoSleep(leaves.time)), \
++                redirect_stderr(io.StringIO()):
++            run()
++        served = len(counter.read_text()) if counter.exists() else 0
++        return artifact.read_text(encoding="utf-8"), served
++
++    def _refusals(self) -> dict:
++        """Runs the vendor's own evidence says could not start a sandbox: (attempts, the
++        evidence the placeholder must quote, attempts the stand-in must serve). Each form
++        the two shapes accept has a row only it lets through, so dropping any one of them
++        turns a row red: `Error: `, `❌ `, leading whitespace and the report's own line for
++        a refusal; the `Exit code` line (present, absent), `apply-seccomp:` / `bwrap:` and
++        the trailing newline for a dead Bash result."""
++        stream = self._fixture("claude_sandbox_refused.stream.jsonl")
++        stderr = self._fixture("claude_sandbox_refused.stderr.txt")
++        dead = self._fixture("claude_sandbox_cannot_start.stream.jsonl")
++        ran = self._fixture("claude_bash_ran.stream.jsonl").splitlines(keepends=True)
++        # The helper line itself is the evidence quoted, not the `Exit code` line above it.
++        seccomp = "could not start: apply-seccomp: write /proc/self/setgroups"
++        uid_map = "bwrap: setting up uid map: Permission denied"
++        bare = self._jsonl(self._bash_call("t1", "echo hello"),
++                           self._tool_result("t1", uid_map + "\n", True),
++                           self._closing("The command failed in the sandbox."))
++        return {
++            "refused, both channels": (
++                [{"stdout": stream, "stderr": stderr, "rc": 1}],
++                "sandbox required but unavailable", 1),
++            "refused, stderr only": (   # no stream: a transient-shaped death, retried
++                [{"stderr": stderr, "rc": 1}], "sandbox required but unavailable", 3),
++            "refused, the result's errors only": (
++                [{"stdout": stream, "rc": 1}], "Sandbox required but unavailable", 1),
++            "the CLI's startup form, ❌ Sandbox Error (synthetic)": (
++                [{"stderr": "❌ Sandbox Error: sandbox initialization failed\n", "rc": 1}],
++                "Sandbox Error: sandbox initialization failed", 3),
++            "refused, on an indented line (synthetic)": (
++                [{"stderr": "  Sandbox required but unavailable: bwrap not installed\n",
++                  "rc": 1}], "Sandbox required but unavailable: bwrap not installed", 3),
++            "every Bash call dead at startup, CLI exits 0": (
++                [{"stdout": dead, "rc": 0}], seccomp, 1),
++            "every Bash call dead at startup, CLI exits 1 (Ubuntu 24.04 AppArmor)": (
++                [{"stdout": dead, "rc": 1}], seccomp, 1),
++            "every Bash call dead, a bare bwrap: line and a newline (synthetic)": (
++                [{"stdout": bare, "rc": 0}], "could not start: " + uid_map, 1),
++            "retried: an earlier attempt ran Bash, the final one is dead at startup": (
++                [{"stdout": "".join(ran[:2]) + self._jsonl(self._OVERLOADED), "rc": 1},
++                 {"stdout": dead, "rc": 0}], seccomp, 2),
++        }
++
++    def _not_refusals(self) -> dict:
++        """Runs that are NOT a sandbox that could not start — filed as on `main`, which for
++        every one of these is `human-empty`: (attempts, attempts the stand-in must serve).
++
++        The brief's (a) and (b) are each answered by TWO rules at once — a Bash result and a
++        mid-line quote — so they could not tell if either rule went missing. Each rule
++        therefore also has a row that only it decides: the line anchor (no Bash call, a
++        mid-line quote), the any-Bash-result rule (a Bash result, then the CLI's own
++        refusal line, once per half of it) and the whole-result shape (a helper line that
++        opens a longer result, and one that ends it)."""
++        stream = self._fixture("claude_sandbox_refused.stream.jsonl")
++        stderr = self._fixture("claude_sandbox_refused.stderr.txt")
++        dead = self._fixture("claude_sandbox_cannot_start.stream.jsonl")
++        ran = self._fixture("claude_bash_ran.stream.jsonl")
++        test_log = ("Exit code 1\ntest_isolation (tests.test_box) ... FAIL\n"
++                    "bwrap: setting up uid map: Permission denied\nFAILED (failures=1)")
++        quoted = self._jsonl(self._QUOTING_RESULT)
++        bash_ok = self._jsonl(self._bash_call("t1", "echo hi"),
++                              self._tool_result("t1", "hi", False))
++        bash_failed = self._jsonl(
++            self._bash_call("t1", "python -m unittest"),
++            self._tool_result("t1", "Exit code 1\nFAILED (failures=3)", True))
++        # A leaf that READ this repo's refusal fixture (not a Bash call), then quoted it.
++        read_only = self._jsonl(
++            self._tool_use("r1", "Read",
++                           {"file_path": "tests/fixtures/claude_sandbox_refused.stderr.txt"}),
++            self._tool_result("r1", stderr, False))
++        bwrap_inside = self._jsonl(self._bash_call("t1", "make test"),
++                                   self._tool_result("t1", test_log, True),
++                                   self._closing("The suite failed."))
++        bwrap_first = self._jsonl(
++            self._bash_call("t1", "make test"),
++            self._tool_result("t1", "Exit code 1\nbwrap: execvp pytest: No such file or "
++                              "directory\nFAILED (errors=1)", True),
++            self._closing("The suite failed."))
++        bwrap_last = self._jsonl(
++            self._bash_call("t1", "make test"),
++            self._tool_result("t1", "Exit code 1\nrunning test_box\n"
++                              "bwrap: setting up uid map: Permission denied", True),
++            self._closing("The suite failed."))
++        return {
++            "(a) Bash ran and exited 0, then an is_error result quoting the refusal": (
++                [{"stdout": bash_ok + quoted, "rc": 1}], 1),
++            "(a) Bash ran and exited 0, then the CLI's own refusal (any-Bash rule only)": (
++                [{"stdout": bash_ok + stream, "rc": 1}], 1),
++            "(b) Bash ran and exited 1 (FAILED), then the same quoting result": (
++                [{"stdout": bash_failed + quoted, "rc": 1}], 1),
++            "(b) Bash ran and exited 1, then the CLI's own refusal (any-Bash rule only)": (
++                [{"stdout": bash_failed + stream, "rc": 1}], 1),
++            "no Bash call, a Read, then a result quoting the refusal (line anchor only)": (
++                [{"stdout": read_only + quoted, "rc": 1}], 1),
++            "(c) a bwrap: line inside a longer Bash result, CLI exits 0": (
++                [{"stdout": bwrap_inside, "rc": 0}], 1),
++            "(c) a bwrap: line inside a longer Bash result, CLI exits 1": (
++                [{"stdout": bwrap_inside, "rc": 1}], 1),
++            "(c) a result that opens with a bwrap: line and goes on (end anchor only)": (
++                [{"stdout": bwrap_first, "rc": 0}], 1),
++            "(c) a result that ends with a bwrap: line (start anchor only)": (
++                [{"stdout": bwrap_last, "rc": 0}], 1),
++            "(d) retried: an earlier attempt was refused, the final one ran Bash": (
++                [{"stderr": stderr, "rc": 1}, {"stdout": ran, "rc": 0}], 2),
++            "(d) retried: an earlier attempt's Bash was dead, the final one ran Bash": (
++                [{"stdout": dead + self._jsonl(self._OVERLOADED), "rc": 1},
++                 {"stdout": ran, "rc": 0}], 2),
++            "(d) retried: an earlier attempt's Bash was dead, the final one made no call": (
++                [{"stdout": dead + self._jsonl(self._OVERLOADED), "rc": 1},
++                 {"stdout": self._jsonl(self._closing("Nothing to add.")), "rc": 0}], 2),
++        }
++
++    def _assert_refusals(self, sites: tuple[str, ...]) -> None:
++        for case, (attempts, evidence, served) in self._refusals().items():
++            for site in sites:
++                with self.subTest(site=site, case=case):
++                    text, n = self._run_site(site, attempts)
++                    self.assertEqual(n, served)                  # the fault really ran
++                    self.assertEqual(assemble.leaf_status(text), "sandbox-empty", text)
++                    self.assertIn("could not start", text)
++                    self.assertIn(evidence, text)                # on the vendor's evidence
++
++    def _assert_not_refusals(self, sites: tuple[str, ...]) -> None:
++        for case, (attempts, served) in self._not_refusals().items():
++            for site in sites:
++                with self.subTest(site=site, case=case):
++                    text, n = self._run_site(site, attempts)
++                    self.assertEqual(n, served)
++                    self.assertEqual(assemble.leaf_status(text), "human-empty", text)
++                    self.assertNotIn("could not start", text)
++
++    def test_a_check_leaf_its_sandbox_refused_is_filed_as_sandbox_infra(self) -> None:
++        # Criteria (1)+(2): the Check reviewer and a Check advisory leaf, refused or with
++        # every Bash call dead at startup, are `sandbox-empty`; on `main` they were filed
++        # transient or substantive, telling the operator the review failed.
++        self._assert_refusals(("review", "advisory"))
++        # Criterion (3): what is NOT a refusal keeps the class it has on `main`.
++        self._assert_not_refusals(("review", "advisory"))
++
++    def test_the_plan_review_site_reads_the_same_account(self) -> None:
++        # Criterion (4): one account for every sandboxed site, so the plan reviewer gets
++        # the tightened reading too — the not-refusal table included. Its own #526 tests
++        # (test_plan_advisory.py) stay green on the observed fixtures.
++        self._assert_refusals(("plan-review",))
++        self._assert_not_refusals(("plan-review",))
++
++    def test_a_probe_passed_as_on_event_starts_each_attempt_empty(self) -> None:
++        # Criterion (5): the retry owner resets a stateful `on_event` before each attempt,
++        # so the probe reads the live attempt alone, not the dead ones before it.
++        probe = leaves._BashSandboxProbe()
++        seen: list[tuple[int, list[str], set[str]]] = []
++
++        def attempt(leaf, workdir, prompt, *, on_event=None, **kw):
++            n = len(seen)
++            seen.append((on_event.ran, list(on_event.errors), set(on_event._bash_ids)))
++            for ev in (self._bash_call(f"t{n}", "echo hi"),
++                       self._tool_result(f"t{n}", f"Exit code 1\nbwrap: attempt {n}", True)):
++                on_event(ev)
++            raise leaves.LeafError(1, ["claude"], output="", produced=False)  # transient
++
++        with mock.patch.object(leaves, "_invoke", side_effect=attempt), \
++                redirect_stderr(io.StringIO()):
++            err = leaves._invoke_leaf_resilient(
++                LeafConfig(mode="command", family="claude", argv=["claude"]), self.tmp,
++                "p", error_log=self.tmp / "x.error.log", backoff=0.0, on_event=probe)
++        self.assertTrue(getattr(err, "transient", False))
++        self.assertEqual(seen, [(0, [], set())] * 3)   # each attempt starts empty
++        self.assertEqual(probe.errors, ["Exit code 1\nbwrap: attempt 2"])  # the last one's
++
++
+ if __name__ == "__main__":
+     unittest.main()

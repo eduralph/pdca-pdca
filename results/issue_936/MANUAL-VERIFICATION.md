@@ -1,0 +1,8 @@
+**Outcome:** Run on the build host, 2026-11-29, against the worktree `pdca-harness-0.59.pdca-wt-l1` (diff identical to `patch.diff`, base `f4df6fb`). NODE_OPTIONS / CLAUDE_CODE_RESTRICTED unset.
+1. A link to `/usr/local/lib/crpdca/bwrap` was put first on PATH (prepended). It starts single and nested sandboxes when given a fresh `/proc` (`--proc /proc`). The documented probe (`--ro-bind / /` only, no `--proc`) fails with "setting up uid map: Read-only file system"; the probe is at fault, not bwrap.
+2. Output: `no family: True claude`, `profile: claude`, keys `enabled=True`, `allowUnsandboxedCommands=False`, `failIfUnavailable=True`, `flags: --setting-sources project`. Matches the expected output.
+3. Real `claude -p --setting-sources project` in the seeded cwd: `echo sandbox-started` printed `sandbox-started`. Reads of `~/.ssh` and `~/.config/gh/hosts.yml` were denied by the seeded permission rules. With the paths split up so the permission rules don't match them, the sandbox itself showed `~/.ssh` with 0 entries (host: 5) and `~/.claude` with 0 entries (host: 33); `cat ~/.ssh/*` returned only the "No such file" error. A fake `GH_TOKEN` came back empty inside the sandbox. Writes to `$HOME` were blocked. (The probes were changed to print counts and readable/blocked, never contents.)
+4. Negative control with stock `/usr/bin/bwrap` first on PATH: the Bash call failed with `apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted ...): Permission denied`. It never ran unconfined.
+Step 5 (full flow) not run. The live CLI run used a `family = "claude"` leaf; the no-family leaf was checked at step 2 only.
+**Verdict:** confirmed-fixed
+**By / date:** Eduard Ralph, 2026-11-29 (commands run in the sign-off session)

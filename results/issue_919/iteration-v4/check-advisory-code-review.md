@@ -1,0 +1,27 @@
+# Advisory code review — issue 919 (builder staging + copy-in + later-beat refusal)
+
+Lens: correctness bugs the patch introduces, plus reuse / simplification / efficiency.
+Advisory only. All gates in check-gates.json pass (C4 red→green, T3 suite OK). I read
+the patched tree at `$PDCA_TARGET`.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — The seeded builder settings drop the project's own permission rules, which weakens the builder's existing guards. `_seed_builder_settings` (`template/src/pdca_harness/leaves.py:2681-2721`) writes a `settings.json` whose only `permissions` key is the new `Edit(//…/**)` deny list. The launch then always adds `--setting-sources project` (`leaves.py:2765`), so the builder loads ONLY that seeded file. Before this patch the claude builder ran with cwd = `cfg.root` and loaded `template/.claude/settings.json`. That file has `permissions.deny` (`Read(.env)`, `Read(**/.ssh/**)`, `Read(**/credentials*)`, `Read(**/*.pem)`, `Read(**/*.key)`, `Bash(sudo:*)`, `Bash(dd:*)`, `rm -rf /*`, …) and `permissions.ask` for `gh pr ready` / `gh pr merge` / `gh release` (in `-p` mode, "ask" works as deny). The builder now has none of these. The `ask` rules matter most: with `ship_merge_guard = false` the agent frontmatter has no `builder_guard` hook (`template/.claude/agents/builder.md.jinja:9-19`), and the `ask` rules were the only thing stopping the builder from running `gh pr ready` (leaves.py module invariant 2). The user-scope rules are dropped too. Suggested fix: merge the project settings' `permissions.deny` and `permissions.ask` into the seeded policy, next to the new `Edit` denies. Relative rules like `Read(.env)` or `**/.ssh/**` now resolve against the staging cwd, so they may need rewriting as absolute paths for the edited tree. Add a test that the seeded `deny`/`ask` include the project's rules. The opt-out path (`sandbox = false`) has the same gap, because `--setting-sources project` is passed there too.
+
+- NEEDS-HUMAN [human] — By default the claude builder now runs with no network at all, which is wider than the residual the brief names. `_seed_builder_settings` enables the sandbox (`leaves.py:2706-2715`). The only network grant comes from `_check_leaf_grants`, which copies `sandbox.network` from the project settings, and that ships `allowedDomains: []` (`template/.claude/settings.json`). `--setting-sources project` also drops any domains the operator allowed at user scope. The brief accepts losing `git push` / `gh`. But the builder is also told to run "the project's own test runner", and any runner step that downloads dependencies (`uv sync`, `pip install`, `npm ci`, `git fetch` of a base) will fail inside the sandbox. A human should decide whether that is acceptable for every Do on a sandbox-capable host, or whether the builder needs its own network grant. The real-claude cell (`template/tests/test_evidence_provenance.py:617-650`) does not cover this. It is also gated behind `PDCA_LIVE_BUILDER_SANDBOX=1`, which the brief did not name, and it was skipped in T3, so the seeded policy has never run against real Claude Code.
+
+- `template/src/pdca_harness/leaves.py:2970-2977` — When Do fails or is refused, the staging directory (`/tmp/pdca-do-<bundle>-XXXX`) is kept on purpose so `_report_failed_do` can name it, and nothing ever removes it. Refusals inside `_builder_launch` (git dirs inside the instance, a seed that fails to write, `leaves.py:2741-2760`) also leave a fresh directory behind each time. On a host that keeps hitting the refusal, these pile up. This is not a correctness bug, but a cleanup step (say, removing `pdca-do-<bundle>-*` from earlier Dos of the same bundle when a new Do starts) would cap it. Not blocking.
+
+- `template/src/pdca_harness/leaves.py:2644-2662` — Small simplification: `_git_dirs` starts two `git rev-parse` processes. One call does the same job: `git -C <tree> rev-parse --git-dir --git-common-dir` prints both lines. This runs once per Do, so the cost is small.
+
+- `template/src/pdca_harness/leaves.py:2711` — When `sandbox` is on, `block["filesystem"]` is assigned outright, not merged. Today `_check_leaf_grants` never returns a `filesystem` key (`leaves.py`, `_check_leaf_grants` body), so nothing is lost. If a later change adds one, it will be silently overwritten here. A `setdefault`/merge would make that safe. Not urgent.
+
+## Checked and found sound
+
+- Refusal order: `_hold_before_do` runs before `_record_loop_attempt` / `worktree.ensure` (`leaves.py:2899-2903`), so a held bundle records no attempt and launches nothing.
+- `_copy_in` (`leaves.py:2801-2848`) refuses non-regular or symlinked sources and destinations outside the bundle before touching anything. It writes through temp files and copies `patch.diff` last, so a partial failure leaves the bundle PLANNED.
+- `_archive_iteration` adding `state.later_beat_evidence(d)` (`template/src/pdca_harness/driver.py:483`) can list a name twice, but the move loop skips any name that no longer exists, so duplicates are harmless.
+- `evidence_owners` (`template/src/pdca_harness/state.py:262-273`): `check-*.error.log` / `plan-advisory-*.error.log` / `build.error.log` give each sample exactly one owner, and plan-advisory logs never hold Do.
+- Doctor's `role.startswith(("variant:", "escalation:"))` (`template/src/pdca_harness/doctor.py:214-218`) does not accidentally match `sizer-escalation:` labels.
+- Escaping with `json.dumps` keeps the hold line on one line (`leaves.py:2569`, `_hold_line`), and a test exercises it.
+<!-- pdca:leaf-complete -->
