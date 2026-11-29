@@ -1,0 +1,1962 @@
+diff --git a/docs/01-render-and-integrate.md b/docs/01-render-and-integrate.md
+index 2814d84..9be08b1 100644
+--- a/docs/01-render-and-integrate.md
++++ b/docs/01-render-and-integrate.md
+@@ -495,8 +495,9 @@ pdca doctor --strict   # escalate EVERY non-OK row (including WARN) — for CI
+ Most rows are **derived from `pdca.toml` automatically**, so they track your edits
+ with no extra config: every leaf's `argv[0]` on `PATH` (with a per-family auth
+ probe), `gh` present and authenticated (needed for publish), the bundle root
+-writable, the tracker's `notes_cmd` tool resolvable, and — when a leaf sandbox is
+-configured — its dependencies.
++writable, the tracker's `notes_cmd` tool resolvable, and — when a reviewer leaf
++runs on Claude — its sandbox's dependencies, plus each reviewer leaf's sandbox
++posture.
+ 
+ Instance-specific prerequisites (a Docker engine, a client library, a coverage
+ tool…) are declared as data, the same pattern as `[[gates.checks]]`. Two of
+diff --git a/docs/05-check.md b/docs/05-check.md
+index eb17d62..fb30d66 100644
+--- a/docs/05-check.md
++++ b/docs/05-check.md
+@@ -604,6 +604,107 @@ grounds every citation there and is told **not** to wander into other
+ checkouts on the machine — without this it can't ground, or hunts the
+ filesystem for "the target" (issue #75).
+ 
++#### What the reviewer's sandbox denies (issue #855)
++
++The re-run executes the patch's tests on **your** host. The isolation directory
++keeps `build-notes.md` away from the reviewer; it does not keep those tests
++away from your credentials. Claude Code's sandbox confines writes, not reads,
++and the reviewer may reach `api.github.com` for its prior-art check — so
++without more, a test in the patch could read `~/.config/gh/hosts.yml` and
++send the token to a repository there.
++
++So every reviewer and advisory leaf on Claude gets a fail-closed policy seeded
++into its temp working directory — whether or not `[leaves.sandbox]` grants
++anything — and runs confined to it (`--setting-sources project`):
++
++- `enabled: true`, `allowUnsandboxedCommands: false` and
++  `failIfUnavailable: true`, the three keys explained under
++  [Docker gates](#docker-backed-conformance-gates-opt-in) below.
++- **Reads denied** (`sandbox.filesystem.denyRead` for the commands it runs,
++  plus a `Read(//path)` permission deny for the model's own Read tool):
++  `~/.claude`, `~/.claude.json`, `~/.codex`, `~/.gemini`, `~/.ssh`,
++  `~/.gitconfig`, `~/.git-credentials`, `~/.config/git/credentials`,
++  `~/.netrc`, `~/.aws`, `~/.kube`, `~/.docker/config.json`, `~/.npmrc`,
++  `~/.cargo/credentials.toml`, and the directories `$CLAUDE_CONFIG_DIR` and
++  `$CODEX_HOME` name when set. Every path is written absolute, as given and
++  as resolved.
++- **The `gh` token masked** (`sandbox.credentials.files`, with an `extract`
++  that captures only the `oauth_token:` value): `~/.config/gh/hosts.yml`,
++  plus `$GH_CONFIG_DIR/hosts.yml` and `$XDG_CONFIG_HOME/gh/hosts.yml` when
++  set. A test that prints the file sees a placeholder value; the reviewer's own
++  `gh pr list --state closed` still works, because the vendor's proxy swaps
++  the real token back in on the way out. `GH_TOKEN`, `GITHUB_TOKEN` and
++  `GH_ENTERPRISE_TOKEN` are masked the same way
++  (`sandbox.credentials.envVars`). `~/.config/gh/config.yml` is not a secret
++  and stays readable.
++- **Credential variables unset** for the commands the leaf runs
++  (`sandbox.credentials.envVars`, mode `deny`): `ANTHROPIC_API_KEY`,
++  `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`, `OPENAI_API_KEY`,
++  `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `AWS_ACCESS_KEY_ID`,
++  `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `NPM_TOKEN`,
++  `CARGO_REGISTRY_TOKEN`, `DOCKER_AUTH_CONFIG`, `SSH_AUTH_SOCK`. The leaf
++  process itself keeps them, since its own auth is read there.
++
++Both lists are a **named minimum**, not the rule. The rule is that code the
++reviewer re-runs cannot read your credentials; a credential location the list
++misses is a gap to close by adding it, not a sign the list is complete. The
++keys are Claude Code's own `sandbox.filesystem` and `sandbox.credentials`
++settings, checked against the settings schema of Claude Code 2.1.319. The plan
++reviewer ([03](03-plan.md)) gets the same blocks.
++
++If the policy file cannot be written, the leaf is **not started**: the review
++lands in §6 as a sandbox-infra placeholder rather than running without the
++confinement.
++
++**What this changes for an instance with a Claude reviewer.** Three things:
++
++1. The reviewer never reads your user-scope settings. That used to be true
++   only with an exemption; now it always is. Auth kept there (`apiKeyHelper`,
++   `env.ANTHROPIC_API_KEY`) has to move to the environment. That does not clash
++   with the variables unset above: the leaf process still sees the
++   environment, and only the commands it runs lose them.
++2. A reviewer that used to run with no sandbox at all (no exemption, so no
++   seeded file, so your ambient settings — possibly `sandbox.enabled` false)
++   now gets write and network confinement as well as the read-deny. A
++   red→green that fetched packages or wrote outside the sandbox can no longer
++   be re-run at Check until you grant it through `unsandboxed_commands` or
++   `allowedDomains`.
++3. `failIfUnavailable` is always on. A host where the sandbox cannot start —
++   no `bubblewrap` or `socat`, or unprivileged user namespaces denied
++   (Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1`) — gets a
++   placeholder review and a §6 item on every bundle instead of an unconfined
++   review. `pdca doctor` reports all three before a run.
++
++**How a weaker posture is reported.** At every reviewer or advisory spawn the
++driver writes `check-review.posture.json` (`check-advisory-<id>.posture.json`
++for an advisory leaf): the family, whether the policy was seeded, whether it
++denies reads and unsets credential variables, which keys widened it, and
++`[leaves.sandbox] posture_reason` as it was read then. Anything other than
++"seeded, read-denying, env-scrubbed, un-widened" is reported — a Codex or
++Gemini leaf (their sandboxes have no read-deny), a seed that failed, or a
++sandbox `unsandboxed_commands` or `network_access` widened:
++
++| posture | `pdca doctor` | the bundle |
++|---|---|---|
++| seeded, read-denying, env-scrubbed, un-widened | `OK` | nothing |
++| anything else, no `posture_reason` | `MISSING` (required) | one §6 NEEDS-HUMAN item per leaf |
++| anything else, `posture_reason` set | `WARN`, quoting the reason | one line above that leaf's review in §5, not a tick |
++
++The bundle reports from its record, not from today's config, so §6 shows what
++the leaf ran under. To accept a weaker posture on purpose — a Codex reviewer,
++a Docker conformance gate — write down why:
++
++```toml
++[leaves.sandbox]
++network_access = true
++posture_reason = "codex reviewer by choice; see ADR-12"
++```
++
++The reason must be a non-empty string; anything else is reported and treated
++as absent. It changes only how the posture is reported, never what the
++sandbox does. A plan-advisory leaf gets a doctor row too, but no §6 item: it
++has no bundle summary of its own.
++
+ #### Runtime tests that bind a loopback socket
+ 
+ That isolation sandbox is a *temp working directory*, not an OS jail. The jail
+@@ -742,9 +843,12 @@ boundary evaporates that the list doesn't cover:
+ > move it into the environment or the leaf will fail to start. It fails
+ > loudly, and the error lands in the bundle's `*.error.log`.
+ 
+-Both ride *with* the exemption: an instance that names no command keeps
+-today's behaviour exactly, rather than having a policy imposed on it. And this
+-is **claude-family only** — a family that cannot be confined to the harness's
++None of this rides on the exemption any more: since issue #855 every Claude
++reviewer runs under these keys and the credential confinement
++([above](#what-the-reviewers-sandbox-denies-issue-855)), exemption or none.
++The exemption only adds `excludedCommands`, and it widens the posture, so
++`pdca doctor` and §6 report it until `posture_reason` says why. And this is
++**claude-family only** — a family that cannot be confined to the harness's
+ own settings (codex) cannot have a bounded exemption, so the harness
+ **refuses** the grant there rather than hand out an unbounded one.
+ 
+@@ -804,10 +908,15 @@ same time. This is the one line Wyrd's `pdca.toml` carries under
+ **The two grants have different shapes, and neither is strictly tighter.**
+ Read them together:
+ 
+-| | what escapes | what stays confined |
+-|---|---|---|
+-| **claude** — `unsandboxed_commands` | a **named command**, fully (filesystem too) | every *other* command |
+-| **codex** — `network_access` | the **socket/network layer**, for *every* command (no per-domain scoping) | the **filesystem**, for every command |
++| | what escapes | what stays confined | reads | env |
++|---|---|---|---|---|
++| **claude** — `unsandboxed_commands` | a **named command**, fully (filesystem too) | every *other* command | credential paths denied to every other command | credential variables unset or masked for every other command |
++| **codex** — `network_access` | the **socket/network layer**, for *every* command (no per-domain scoping) | **filesystem writes**, for every command | **not denied** — codex's sandbox has no read-deny, with or without this key | **not scrubbed** |
++
++Both grants widen the posture, so both are reported until `posture_reason`
++records why ([above](#what-the-reviewers-sandbox-denies-issue-855)). A codex
++reviewer is reported even without `network_access`: its tests can always read
++your credentials.
+ 
+ So they are deliberately **separate keys**. `unsandboxed_commands` promises
+ *"only these commands leave the sandbox"* — a promise codex's grant would not
+diff --git a/docs/08-command-reference.md b/docs/08-command-reference.md
+index 49cb252..5cdd5ca 100644
+--- a/docs/08-command-reference.md
++++ b/docs/08-command-reference.md
+@@ -396,9 +396,17 @@ config:
+   and revert need it);
+ - the bundle root writable, and free space where the harness cuts worktrees;
+ - the tracker `notes_cmd`'s tool resolvable;
+-- the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a bounded
+-  `[leaves.sandbox]` exemption will be seeded — REQUIRED, because a sandbox
+-  that cannot start does not fail, it silently does not confine.
++- the leaf sandbox's dependencies (`bubblewrap`, `socat`, and unprivileged
++  user namespaces) on Linux whenever a reviewer, advisory or plan-advisory
++  leaf runs on Claude — REQUIRED, because the harness seeds every such leaf a
++  sandbox that refuses to start without them, so no review would run;
++- one **reviewer sandbox posture** row per reviewer, advisory and
++  plan-advisory leaf: `OK` for a Claude leaf nothing widens; a REQUIRED
++  `MISSING` when the leaf's family has no read-deny (Codex, Gemini) or
++  `unsandboxed_commands` / `network_access` widens it — the patch's tests it
++  re-runs could read this host's credentials — unless
++  `[leaves.sandbox] posture_reason` records why, which makes it a `WARN`
++  quoting the reason ([05](05-check.md#what-the-reviewers-sandbox-denies-issue-855)).
+ 
+ **Rows you declare**, one `[[doctor.checks]]` table each:
+ 
+diff --git a/docs/09-configuration-reference.md b/docs/09-configuration-reference.md
+index f620f11..f38dd85 100644
+--- a/docs/09-configuration-reference.md
++++ b/docs/09-configuration-reference.md
+@@ -15,7 +15,7 @@ Two rules of TOML that have bitten instances, worth stating up front:
+   after `[driver.sizing]` lands in the sub-table and is silently ignored, so new
+   `[driver]` keys go above the sub-tables. The rendered file keeps `size_guard`
+   last among the bare keys for that reason.
+-- **A table may be declared once.** `[leaves.sandbox]` takes both of its keys
++- **A table may be declared once.** `[leaves.sandbox]` takes all of its keys
+   under one header; a second header makes `tomllib` refuse the file and every
+   command exits 2 ([11](11-troubleshooting.md)).
+ - **Booleans are unquoted.** `dependency_halt = "true"` and
+@@ -170,7 +170,7 @@ Array tables that extend a leaf:
+ | `[leaves.advisory_selection]` | `mode = "vendor-complement"` | Run the one advisory leaf whose family differs from the builder that ran; no such leaf ⇒ first applicable one plus a §6 note. |
+ | `[[leaves.plan_advisory]]` | `id`, `role`, `when` + any leaf key | Antagonists of the brief, run right after Plan; one bounded planner revision follows ([03](03-plan.md#a-second-opinion-on-the-brief--plan-advisory-leaves-issue-301)). |
+ | `[leaves.plan_advisory_selection]` | `mode = "vendor-complement"` | As above, anchored on the planner's family. |
+-| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex) | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf. One table, both keys ([05](05-check.md#docker-backed-conformance-gates-opt-in)). |
++| `[leaves.sandbox]` | `unsandboxed_commands` (claude), `network_access` (codex), `posture_reason` | What a Check leaf may reach outside its sandbox: named commands for a Claude leaf, the whole socket layer for a Codex leaf ([05](05-check.md#docker-backed-conformance-gates-opt-in)). `posture_reason` is a non-empty string saying why a reviewer sandbox weaker than the harness's own is accepted (a Codex or Gemini reviewer, or either key above): `doctor` then shows `WARN` instead of a required `MISSING`, and §5 states it instead of a §6 item ([05](05-check.md#what-the-reviewers-sandbox-denies-issue-855)). One table, all keys. |
+ 
+ ## `[families.<name>]`
+ 
+diff --git a/template/pdca.toml.jinja b/template/pdca.toml.jinja
+index 4ee7bfc..9c8f1d6 100644
+--- a/template/pdca.toml.jinja
++++ b/template/pdca.toml.jinja
+@@ -879,9 +879,17 @@ argv = []
+ # Empty (the default) ⇒ no exemptions; the leaf is fully sandboxed and a Docker-backed leg
+ # will skip and defer to a human (today's behaviour).
+ #
+-# BOTH sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`,
+-# documented next. They are independent opt-ins, but TOML forbids declaring the same table
+-# twice, so uncomment the header ONCE and put both keys under it.
++# Since issue #855 the three keys in (0)-(2) and the confinement are NOT tied to this list:
++# every claude reviewer / advisory leaf runs under them, plus a CREDENTIAL confinement — reads
++# of ~/.ssh, ~/.claude, ~/.aws, … denied, the gh token in ~/.config/gh/hosts.yml masked, and
++# credential env vars (ANTHROPIC_API_KEY, AWS_*, …) unset for the commands it runs — because the
++# reviewer re-runs the patch's tests on THIS host. An exemption here widens that posture, so
++# `{{ cli_name }} doctor` reports it MISSING and every bundle gets a §6 item until
++# `posture_reason` (below) records why. See docs 05 "What the reviewer's sandbox denies".
++#
++# ALL sandbox keys live under the ONE `[leaves.sandbox]` table below — see `network_access`
++# and `posture_reason`, documented next. They are independent, but TOML forbids declaring the
++# same table twice, so uncomment the header ONCE and put every key under it.
+ 
+ # `network_access` — the CODEX-shaped grant, and the only way a codex leaf reaches Docker.
+ #
+@@ -908,13 +916,24 @@ argv = []
+ # false (the default) ⇒ the codex leaf's network stays closed; a Docker-backed leg skips and
+ # defers to a human (today's behaviour).
+ #
+-# ONE table, BOTH keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
++# A codex leaf's sandbox has NO read-deny at all, with or without this key: the patch's tests
++# it re-runs can read this host's credentials. `{{ cli_name }} doctor` reports every codex /
++# gemini reviewer MISSING for that reason, and each bundle it reviews gets a §6 item.
++
++# `posture_reason` — WHY this instance accepts a reviewer sandbox weaker than the harness's own
++# (issue #855): a codex / gemini reviewer or advisory leaf, or either key above. A non-empty
++# string turns the required `doctor` row into a WARN that quotes it, and the per-bundle §6 item
++# into one line in §5. It changes nothing about what the sandbox does. Anything that is not a
++# non-empty string is reported and treated as absent.
++#
++# ONE table, ALL keys — uncomment only the lines you need. A second `[leaves.sandbox]` header
+ # makes tomllib refuse the file ("Cannot declare ('leaves','sandbox') twice") and the driver
+ # will not start at all (PR #292 review). Also note `network_access` must be the UNQUOTED
+ # boolean `true`; a quoted "true"/"false" is rejected and the grant stays closed.
+ # [leaves.sandbox]
+ # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]  # claude
+ # network_access = true                                                                    # codex
++# posture_reason = "docker conformance gate needs the socket; see ADR-12"
+ 
+ # Doctor rows (`{{ cli_name }} doctor`) — optional. The doctor derives its main checks from
+ # this file (every command leaf's CLI + auth, gh, bundle root, notes_cmd); declare
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 0123cb2..921c8cd 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -418,6 +418,11 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+             # so the `no_verdict` callback above is never called for it.
+             found = [it._replace(no_verdict=True) for it in found]
+         items += found
++    # The sandbox posture each Check leaf was SPAWNED under (#855), read from its record and
++    # never from live config: a weaker one with no recorded reason reaches the human. HUMAN
++    # (a rebuild cannot change the sandbox) and no verdict (every Check spawns and records it
++    # again, so it is never deferred, #409).
++    items += [NeedsHumanItem(text, HUMAN, no_verdict=True) for text in _posture_items(d)]
+     # A gate that COULD NOT RUN is not builder-fixable — a rebuild cannot supply the missing
+     # mechanic — so it is HUMAN regardless of its (gate-kind) element: it never causes an
+     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check
+@@ -474,6 +479,62 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+     return items
+ 
+ 
++def _posture_records(d: Path) -> dict[str, Path]:
++    """``{leaf: record path}`` for every sandbox posture record this bundle holds (#855) —
++    the reviewer's, then each advisory leaf's. A stub leaf spawns nothing and writes none."""
++    paths = [("reviewer", d / state.REVIEW_POSTURE)] + [
++        (f"advisory:{p.name.removeprefix('check-advisory-').removesuffix('.posture.json')}", p)
++        for p in sorted(d.glob("check-advisory-*.posture.json"))]
++    return {leaf: p for leaf, p in paths if p.exists()}
++
++
++def _weaker_posture(path: Path) -> tuple[str, str]:
++    """``(gap, reason)`` for one posture record: ``gap`` names the posture when it is anything
++    but seeded, read-denying, env-scrubbed and un-widened (``""`` when it is all four);
++    ``reason`` is the ``[leaves.sandbox] posture_reason`` recorded at spawn. Fail closed: a
++    record that cannot be read, or does not positively say all four, is a gap."""
++    try:
++        record = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return "the posture record is unreadable", ""
++    if not isinstance(record, dict):
++        return "the posture record is unreadable", ""
++    if (record.get("seeded") is True and record.get("reads_denied") is True
++            and record.get("env_scrubbed") is True and record.get("widened_by") == []):
++        return "", ""
++    reason = record.get("posture_reason")
++    return (str(record.get("posture") or "the posture is not stated"),
++            reason.strip() if isinstance(reason, str) else "")
++
++
++def _posture_items(d: Path) -> list[str]:
++    """One §6 text per Check leaf that ran under a weaker sandbox posture with no reason."""
++    out = []
++    for leaf, path in _posture_records(d).items():
++        gap, reason = _weaker_posture(path)
++        if gap and not reason:
++            out.append(
++                f"reviewer sandbox posture ({leaf}): {gap} — weaker than the harness's own "
++                "(credential reads denied, credential env scrubbed, un-widened), so a red/green "
++                "this leaf re-ran could read the operator's credentials on this host. Confirm "
++                "the patch's tests did not, then remove the cause or record why it is accepted "
++                "in `[leaves.sandbox] posture_reason` (docs 05).")
++    return out
++
++
++def _posture_line(path: Path | None) -> str:
++    """The one §5 line for a weaker posture the operator accepted with a recorded reason —
++    stated, never a tick (#855). ``""`` for a clean posture, no record, or no reason."""
++    if path is None:
++        return ""
++    gap, reason = _weaker_posture(path)
++    if not (gap and reason):
++        return ""
++    reason = " ".join(reason.split())   # ONE line, whatever a multi-line TOML string held
++    return (f"> **Sandbox posture:** {gap} — accepted by `[leaves.sandbox] posture_reason`: "
++            f"\"{reason}\"\n\n")
++
++
+ # The plan-advisory findings the human ticked in §6 at an iterate-do (#603). It lives under
+ # the `plan-advisory-` prefix, so it goes exactly when that evidence does: the iterate-plan
+ # archive (`driver._archive_iteration`) and a plan-advisory re-run (`leaves.py`, which
+@@ -596,8 +657,14 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     # the ledger once its round's SUMMARY is archived.
+     needs_human += _deferred_needs_human(d, needs_human)
+ 
++    # A weaker sandbox posture the operator accepted (#855) is STATED above the review it
++    # shaped — one line, no tick; without a reason it is a §6 item instead (above).
++    postures = _posture_records(d)
++    review_text = _posture_line(postures.get("reviewer")) + review_text.strip()
+     advisory_block = "\n".join(
+-        f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"
++        f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n"
++        + _posture_line(postures.get(f"advisory:{p.stem.removeprefix('check-advisory-')}"))
++        + t.strip()
+         for p, t in zip(advisory_paths, advisory_texts)
+     )
+ 
+diff --git a/template/src/pdca_harness/config.py b/template/src/pdca_harness/config.py
+index 2e9ca18..9cc64e7 100644
+--- a/template/src/pdca_harness/config.py
++++ b/template/src/pdca_harness/config.py
+@@ -248,6 +248,14 @@ class Config:
+     # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
+     # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
+     leaf_network_access: bool = False
++    # Why this instance accepts a reviewer sandbox weaker than the harness's own posture
++    # ([leaves.sandbox] posture_reason, issue #855). A Check leaf that re-runs the patch's
++    # tests can read the operator's credentials when its family has no read-deny (codex,
++    # gemini) or when `unsandboxed_commands` / `network_access` widens it; `pdca doctor`
++    # reports that MISSING and each bundle it touched gets a §6 item. A non-empty reason turns
++    # both into a WARN / a §5 line quoting it. It changes nothing about what the sandbox DOES.
++    # Empty (the default), or anything but a non-empty string, ⇒ absent: fail closed.
++    leaf_posture_reason: str = ""
+     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
+     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
+     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
+@@ -675,6 +683,17 @@ class Config:
+                   f"{_net!r} — treating it as FALSE (the grant stays closed). Write "
+                   "`network_access = true`, unquoted.", file=sys.stderr)
+         leaf_network_access = _net is True
++        # …and why a weaker reviewer sandbox posture is accepted (issue #855). Strict and fail
++        # CLOSED like `network_access` above: this key SILENCES a required doctor row and a §6
++        # item, so it counts only as a non-empty string — anything else is reported and read as
++        # absent, which leaves the row MISSING and the item in §6.
++        _reason = leaves.get("sandbox", {}).get("posture_reason", "")
++        if not isinstance(_reason, str) or ("posture_reason" in leaves.get("sandbox", {})
++                                            and not _reason.strip()):
++            print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
++                  f"{_reason!r} — treating it as ABSENT (the reviewer sandbox posture stays "
++                  "MISSING in `doctor` and NEEDS-HUMAN on every bundle).", file=sys.stderr)
++        leaf_posture_reason = _reason.strip() if isinstance(_reason, str) else ""
+ 
+         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
+         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
+@@ -854,6 +873,7 @@ class Config:
+             advisory_leaves=advisory_leaves,
+             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
+             leaf_network_access=leaf_network_access,
++            leaf_posture_reason=leaf_posture_reason,
+             advisory_selection=advisory_selection,
+             plan_advisory_leaves=plan_advisory_leaves,
+             plan_advisory_selection=plan_advisory_selection,
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index 1100180..5a74f5c 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -5,9 +5,11 @@ edits automatically: every distinct command-leaf ``argv[0]`` must be on PATH
+ (with a per-family auth probe where one exists), ``gh`` must be present and
+ authenticated for publish/merge, the bundle root must be writable, and the
+ tracker ``notes_cmd``'s tool must resolve. When the harness will actually seed a
+-**bounded leaf sandbox** — a `[leaves.sandbox]` exemption, on a leaf whose family
+-can be confined to it — its dependencies are checked too, because a sandbox that
+-cannot start does not fail: it silently does not confine (#289).
++**fail-closed leaf sandbox** — any reviewer / advisory leaf whose family can be
++confined to it — its dependencies are checked too, because a sandbox that cannot
++start leaves every review unrun (#289, #526); and each such leaf's **sandbox
++posture** gets a row, MISSING when the patch's tests it re-runs could read this
++host's credentials (#855).
+ Instance-specific prerequisites
+ (a Docker engine image, sibling checkouts, a scraper browser, …) are declared
+ as data in ``pdca.toml``::
+@@ -171,15 +173,27 @@ _SANDBOX_DEPS = {
+ }
+ 
+ 
++# The third way the leaf sandbox fails to start (#526): bubblewrap needs UNPRIVILEGED USER
++# NAMESPACES, and a kernel / AppArmor knob can deny them (Ubuntu's
++# `kernel.apparmor_restrict_unprivileged_userns=1`, Debian's `unprivileged_userns_clone=0`).
++# `unshare -Ur` asks the kernel directly; only where it is not installed do the knobs answer.
++_USERNS_PROBE = (
++    "unshare -Ur true >/dev/null 2>&1 || { ! command -v unshare >/dev/null 2>&1 && "
++    "[ \"$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)\""
++    " = 0 ] && "
++    "[ \"$(cat /proc/sys/kernel/unprivileged_userns_clone 2>/dev/null || echo 1)\" = 1 ]; }")
++
++
+ def _sandbox_expected(cfg: Config) -> bool:
+-    """True iff the harness will actually SEED a bounded sandbox into a leaf — so a missing
++    """True iff the harness will actually SEED a fail-closed sandbox into a leaf — so a missing
+     dependency is a false security claim, not merely an absent feature.
+ 
+-    That is exactly: a `[leaves.sandbox] unsandboxed_commands` exemption is configured, AND at
+-    least one **sandboxed** leaf (reviewer / advisory) runs in command mode on a family that can
+-    be confined to the harness's own settings (`settings_scope_argv` — claude). Those are the
+-    only runs where `leaves._seed_sandbox_settings` writes `sandbox.enabled` and the harness
+-    promises "only the named commands escape".
++    That is exactly: at least one **sandboxed** leaf (reviewer / advisory / plan-advisory)
++    runs in command mode on a family that can be confined to the harness's own settings
++    (`settings_scope_argv` — claude). Since #855 `leaves._seed_sandbox_settings` seeds
++    `sandbox.enabled` + `failIfUnavailable` + the credential confinement into EVERY such leaf,
++    exemption or none — it used to ride on a `[leaves.sandbox] unsandboxed_commands` exemption,
++    and so did these rows — so without the dependencies every such review now REFUSES to run.
+ 
+     Two earlier signals were WRONG, and both are gone (PR #290 review):
+ 
+@@ -194,21 +208,47 @@ def _sandbox_expected(cfg: Config) -> bool:
+     The operator's own ambient sandbox (their user-scope `~/.claude/settings.json`) is theirs,
+     not the harness's claim, so it is not checked here.
+ 
+-    Plan-advisory leaves count UNCONDITIONALLY (#301 review round 8): their runner seeds
+-    a MINIMAL fail-closed sandbox (`_seed_plan_sandbox_settings` — enabled, no Check
+-    grants) for every confinable family, with no `[leaves.sandbox]` exemption involved —
+-    so a claude-family plan reviewer needs the dependencies even when no exemption is
+-    configured (the seeded `failIfUnavailable` makes the leaf REFUSE without them).
++    Plan-advisory leaves count the same way (#301 review round 8): their runner seeds a
++    MINIMAL fail-closed sandbox (`_seed_plan_sandbox_settings` — enabled, no Check grants)
++    for every confinable family.
+     """
+-    leaves_map = _command_leaves(cfg)
+-    if any(cfg.profile(leaf).settings_scope_argv
+-           for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
+-        return True
+-    if not getattr(cfg, "leaf_unsandboxed_commands", None):
+-        return False
+     return any(cfg.profile(leaf).settings_scope_argv
+-               for role, leaf in leaves_map.items()
+-               if role == "reviewer" or role.startswith("advisory:"))
++               for role, leaf in _sandboxed_leaves(cfg).items())
++
++
++def _sandboxed_leaves(cfg: Config) -> dict[str, LeafConfig]:
++    """The command-mode leaves the harness runs in a reviewer sandbox: the Check reviewer,
++    each Check advisory and each plan advisory. A stub spawns nothing, so it is not here."""
++    return {role: leaf for role, leaf in _command_leaves(cfg).items()
++            if role == "reviewer" or role.startswith(("advisory:", "plan-advisory:"))}
++
++
++def _posture_rows(r: _Report, cfg: Config) -> None:
++    """One "reviewer sandbox posture" row per sandboxed command leaf (#855).
++
++    `leaves.sandbox_posture` is the reading a spawn records for §5/§6, so the row says before
++    a run what the bundle will say after it. MISSING (required) for any posture weaker than
++    the harness's own — a family with no read-deny (codex, gemini: the re-run of the patch's
++    tests can read this host's credentials), or a sandbox `unsandboxed_commands` /
++    `network_access` widened — unless `[leaves.sandbox] posture_reason` records why, which
++    makes it a WARN quoting the reason. A plan advisory takes none of the Check grants."""
++    from . import leaves  # lazy: doctor stays import-light
++    for role, leaf in _sandboxed_leaves(cfg).items():
++        posture = leaves.sandbox_posture(cfg, cfg.profile(leaf),
++                                         check_grants=not role.startswith("plan-advisory:"))
++        label = f"reviewer sandbox posture ({role})"
++        if posture["posture"] == leaves.POSTURE_CLEAN:
++            r.row(OK, label, posture["posture"])
++        elif posture["posture_reason"]:
++            r.row(WARN, label, f"{posture['posture']} — accepted, [leaves.sandbox] "
++                               f"posture_reason = {posture['posture_reason']!r}")
++        else:
++            r.row(MISSING, label,
++                  f"{posture['posture']} — the patch's tests this leaf re-runs are not held to "
++                  "the harness's posture (credential reads denied, credential env scrubbed, "
++                  "un-widened); use a claude leaf / drop the widening key, or record why in "
++                  "[leaves.sandbox] posture_reason (docs 05)",
++                  required=True)
+ 
+ 
+ def _auth_probe(family: str) -> tuple[str, str] | None:
+@@ -482,7 +522,8 @@ def run(cfg: Config, *, strict: bool = False) -> int:
+         r.row(OK if found else WARN, f"notes_cmd tool ({tool})",
+               "" if found else "the Plan beat's tracker fetch will fail without it")
+ 
+-    if _sandbox_expected(cfg):
++    # bubblewrap's needs, so Linux (and WSL) only; macOS's sandbox is built into the OS.
++    if _sandbox_expected(cfg) and sys.platform.startswith("linux"):
+         print()
+         print("== leaf sandbox ==")
+         # The sandbox does not fail closed on its own: with `sandbox.enabled` true but a
+@@ -490,12 +531,26 @@ def run(cfg: Config, *, strict: bool = False) -> int:
+         # unconfined. A leaf would then run *everything* outside a sandbox that pdca.toml and
+         # docs 05 both say bounds it to the named commands. So these are REQUIRED — the
+         # consequence of a miss is not a degraded feature, it is a false security claim (#289).
++        # Since #855 the seeded `failIfUnavailable` turns a miss into a review that refuses to
++        # run instead — still required: every bundle would reach §6 with no review at all.
+         for tool, (why, package) in _SANDBOX_DEPS.items():
+             r.row(OK if _have(tool) else MISSING, f"{tool} ({why})",
+                   "" if _have(tool) else
+-                  f"sudo apt install {package} — without it the leaf sandbox silently does NOT "
+-                  "engage and the bounded exemption does not hold",
++                  f"sudo apt install {package} — without it the leaf sandbox does NOT start, "
++                  "and every reviewer leaf refuses to run",
+                   required=True)
++        userns = probe(_USERNS_PROBE, cfg) == 0
++        r.row(OK if userns else MISSING, "unprivileged user namespaces (bwrap)",
++              "" if userns else
++              "denied on this host, so the leaf sandbox cannot start and every reviewer leaf "
++              "refuses to run (#526) — on Ubuntu: sudo sysctl "
++              "kernel.apparmor_restrict_unprivileged_userns=0 (or an AppArmor profile for bwrap)",
++              required=True)
++
++    if _sandboxed_leaves(cfg):
++        print()
++        print("== reviewer sandbox posture ==")
++        _posture_rows(r, cfg)
+ 
+     print()
+     print("== workspace ==")
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 0d331cc..cf03e04 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -2899,6 +2899,9 @@ def run_review(d: Path, cfg: Config) -> None:
+     inputs = reviewer_input_paths(d)
+     assert (d / "build-notes.md") not in inputs, "independence contract violated"
+ 
++    # A posture record describes ONE spawn (#855): a stub spawns nothing and must not leave
++    # an earlier round's record standing in for it.
++    (d / state.REVIEW_POSTURE).unlink(missing_ok=True)
+     if cfg.reviewer.mode == "command":
+         _run_review_sandboxed(d, cfg)
+         return
+@@ -2995,6 +2998,154 @@ _SEEDED_NETWORK_KEYS = {
+     "deniedDomains": lambda v: isinstance(v, list) and bool(v),            # its counterpart
+ }
+ 
++# The operator's credential locations a reviewer leaf's sandbox DENIES reading (#855): the
++# leaf re-runs the patch's tests on the workflow host, and the vendor sandbox confines WRITES,
++# not reads, so without these a test could read the host's tokens and send them to an allowed
++# domain. Seeded twice: `sandbox.filesystem.denyRead` for the sandboxed commands, and
++# `Read(...)` permission denies for the model's own Read tool, which runs outside the sandbox.
++# A NAMED MINIMUM, not the invariant: a credential location missing here is a hole in "the
++# re-run cannot read the operator's credentials", so the fix is to add it (docs 05).
++# `~/.config/gh` is deliberately absent — its `config.yml` is not a secret, and `hosts.yml` is
++# MASKED below so the reviewer's own prior-art `gh pr list --state closed` (#277) still works.
++_CREDENTIAL_PATHS = (
++    ".claude", ".claude.json", ".codex", ".gemini", ".ssh", ".gitconfig", ".git-credentials",
++    ".config/git/credentials", ".netrc", ".aws", ".kube", ".docker/config.json", ".npmrc",
++    ".cargo/credentials.toml",
++)
++# Variables that NAME a credential directory: denied beside the default location when set.
++_CREDENTIAL_DIR_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
++# The `gh` credential is MASKED, not denied: a sandboxed command reading the file or the
++# variable sees a sentinel, and the vendor's proxy swaps the real value back in on egress to
++# the allowed domains — so `gh` authenticates while a test printing the token learns nothing.
++# `extract` captures only the `oauth_token:` value, so the rest of hosts.yml stays parseable.
++_GH_HOSTS_EXTRACT = r"oauth_token:\s*[\"']?([^\s\"']+)"
++_MASKED_ENV_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
++# Every other credential variable the leaf inherits from the operator (`_invoke` spawns with
++# `{**os.environ, **env}`) is unset for the SANDBOXED COMMANDS. The leaf process keeps them —
++# its own auth is read there — so this does not move anyone's auth. A named minimum too.
++_DENIED_ENV_VARS = (
++    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
++    "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
++    "AWS_SESSION_TOKEN", "NPM_TOKEN", "CARGO_REGISTRY_TOKEN", "DOCKER_AUTH_CONFIG",
++    "SSH_AUTH_SOCK",
++)
++
++
++def _spellings(p: Path) -> list[str]:
++    """``p`` absolute, as given and as resolved — a symlinked home or config dir must not slip
++    past a rule written for the other spelling (the `Edit` rules' reason, #526)."""
++    return list(dict.fromkeys((str(p.absolute()), str(p.resolve()))))
++
++
++def _confine_credentials(policy: dict) -> dict:
++    """Add the credential confinement to a seeded leaf policy (#855), in place; returns it.
++
++    Three blocks, in the vendor's documented shape (Claude Code settings schema, read from
++    the 2.1.319 binary — see docs 05): ``sandbox.filesystem.denyRead`` (paths the sandboxed
++    commands cannot read), ``sandbox.credentials.files`` (``{path, mode, extract}``: ``mask``
++    shows a sentinel and injects the real value at the proxy) and
++    ``sandbox.credentials.envVars`` (``{name, mode}``: ``deny`` unsets, ``mask`` as above);
++    plus a ``Read(//abs)`` / ``Read(//abs/**)`` permission deny per denied path, because the
++    Read tool is governed by the permission rules and not by the sandbox. The masked
++    ``hosts.yml`` gets no ``Read`` rule on purpose: the schema MERGES ``Read(...)`` denies into
++    ``denyRead``, which would deny the file outright and break the mask ``gh`` relies on.
++    Paths are absolute, given and resolved; the locations ``$CLAUDE_CONFIG_DIR`` /
++    ``$CODEX_HOME`` / ``$GH_CONFIG_DIR`` / ``$XDG_CONFIG_HOME`` name are added when set."""
++    def named(var: str) -> Path | None:
++        value = os.environ.get(var, "").strip()
++        return Path(value).expanduser() if value else None
++
++    home = Path.home()
++    denied = [home / rel for rel in _CREDENTIAL_PATHS]
++    denied += [p for p in map(named, _CREDENTIAL_DIR_VARS) if p is not None]
++    deny_read = list(dict.fromkeys(s for p in denied for s in _spellings(p)))
++    hosts = [home / ".config" / "gh" / "hosts.yml"]
++    if (gh_dir := named("GH_CONFIG_DIR")) is not None:
++        hosts.append(gh_dir / "hosts.yml")
++    if (xdg := named("XDG_CONFIG_HOME")) is not None:
++        hosts.append(xdg / "gh" / "hosts.yml")
++    masked = list(dict.fromkeys(s for p in hosts for s in _spellings(p)))
++    sandbox = policy.setdefault("sandbox", {})
++    sandbox["filesystem"] = {"denyRead": deny_read}
++    sandbox["credentials"] = {
++        "files": [{"path": p, "mode": "mask", "extract": _GH_HOSTS_EXTRACT} for p in masked],
++        "envVars": ([{"name": n, "mode": "mask"} for n in _MASKED_ENV_VARS]
++                    + [{"name": n, "mode": "deny"} for n in _DENIED_ENV_VARS]),
++    }
++    reads = {rule for p in deny_read for rule in (f"Read(/{p})", f"Read(/{p}/**)")}
++    permissions = policy.setdefault("permissions", {})
++    permissions["deny"] = sorted(set(permissions.get("deny", [])) | reads)
++    return policy
++
++
++# The one posture a reviewer sandbox may run under without a word to the human (#855).
++POSTURE_CLEAN = "seeded, read-denying, env-scrubbed, un-widened"
++
++
++def sandbox_posture(cfg: Config, profile: families.FamilyProfile, *, seeded: bool = True,
++                    check_grants: bool = True) -> dict:
++    """The sandbox posture a reviewer / advisory leaf runs under (#855) — the ONE reading the
++    spawn record (:func:`_admit_spawn`), ``pdca doctor`` and, through the record, SUMMARY
++    §5/§6 share, so the three cannot disagree about what counts as weaker.
++
++    ``seeded`` is whether the harness's fail-closed policy landed: a spawn knows, the doctor
++    asks what a spawn would get. ``check_grants`` is False for a plan reviewer, which never
++    takes the Check grants. Anything but :data:`POSTURE_CLEAN` names its gaps: a family with
++    no settings seed has no read-deny (codex, gemini — the re-run can read the host's
++    credentials), a seed that did not land, and each key that widened the sandbox — only the
++    ones that act on this family (codex refuses `unsandboxed_commands`; claude takes no
++    `network_access`). ``posture_reason`` is ``[leaves.sandbox] posture_reason`` as read now."""
++    confinable = bool(profile.settings_scope_argv)
++    landed = confinable and seeded
++    widened = []
++    if check_grants and confinable and cfg.leaf_unsandboxed_commands:
++        widened.append("unsandboxed_commands")
++    if check_grants and cfg.leaf_network_access and profile.network_argv:
++        widened.append("network_access")
++    gaps = (["family has no read-deny"] if not confinable
++            else [] if landed else ["seed failed"])
++    gaps += [f"widened: {key}" for key in widened]
++    reason = getattr(cfg, "leaf_posture_reason", "")
++    return {"family": profile.name, "seeded": landed, "reads_denied": landed,
++            "env_scrubbed": landed, "widened_by": widened,
++            "posture_reason": reason.strip() if isinstance(reason, str) else "",
++            "posture": "; ".join(gaps) or POSTURE_CLEAN}
++
++
++def _admit_spawn(record: Path, leaf: str, cfg: Config, profile: families.FamilyProfile,
++                 seeded: bool, error_log: Path,
++                 unavailable: Callable[[str, str], None]) -> bool:
++    """Record the posture this Check leaf is about to run under, and say whether it may run.
++
++    The record (``check-review.posture.json`` / ``check-advisory-<id>.posture.json``) is what
++    SUMMARY §5/§6 report from, so it describes the spawn, not today's config (#855). A leaf
++    whose family takes a settings seed is NOT spawned when that seed did not land: the old
++    rule withheld the confinement flag and ran it under the operator's ambient settings —
++    possibly no sandbox at all — under a boundary this harness now always promises. Nor is
++    any leaf spawned when its record cannot be written, since its posture could then never
++    be shown. A refusal leaves a SETTLED ``_FAIL_SANDBOX`` error log and the site's §6
++    placeholder, so ``review_never_ran`` and assemble take their existing routes."""
++    posture = sandbox_posture(cfg, profile, seeded=seeded)
++    try:
++        _replace_record(record, json.dumps({"leaf": leaf, **posture}, indent=2) + "\n")
++        recorded = True
++    except OSError as exc:
++        print(f"leaves: could not record the sandbox posture in {record} ({exc})",
++              file=sys.stderr)
++        recorded = False
++    if recorded and (seeded or not profile.settings_scope_argv):
++        return True
++    why = ("its policy file could not be written" if recorded
++           else "its posture record could not be written")
++    reason = (f"the harness could not seed its sandbox policy ({why}), so the leaf was NOT "
++              "spawned — it would have run without the credential confinement")
++    try:
++        _replace_record(error_log, state.settled_record(f"----- not spawned -----\n{reason}\n\n"))
++    except OSError as exc:
++        print(f"leaves: could not write {error_log.name} ({exc})", file=sys.stderr)
++    unavailable(reason, _FAIL_SANDBOX)
++    return False
++
+ 
+ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
+                   seeded: bool) -> list[str]:
+@@ -3006,7 +3157,8 @@ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
+     * the confinement flag (:func:`_settings_scope_argv`) is meaningless AND DANGEROUS
+       without the seeded settings file on disk — it drops the operator's ambient sandbox in
+       favour of a project scope that does not exist, leaving the leaf wholly unconfined
+-      (#290). A failed seed therefore withholds it: fail closed.
++      (#290). A failed seed therefore withholds it — and since #855 the Check callers then
++      do not spawn the leaf at all (:func:`_admit_spawn`).
+     * the codex network grant rides on ``argv``, and codex never reads that file at all, so
+       a failed write says nothing about it. Gating it on ``seeded`` would silently kill a
+       codex leaf's Docker access because of a claude-shaped failure it has no stake in.
+@@ -3037,20 +3189,20 @@ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
+ def _settings_scope_argv(cfg: Config, profile: families.FamilyProfile) -> list[str]:
+     """Flags confining the leaf to the settings the harness SEEDS — nothing of the operator's.
+ 
+-    Only when an exemption is granted, and only for a family that has such a flag (claude:
+-    ``--setting-sources project``). Without it the seeded ``sandbox.excludedCommands`` is a
+-    floor rather than a ceiling: array settings CONCATENATE across scopes and the union is
+-    monotonic, so the operator's own ``~/.claude/settings.json`` exemptions merge into the
+-    leaf and nothing can remove them (PR #288 review). Dropping the user scope also stops the
++    For every family that has such a flag (claude: ``--setting-sources project``), whenever
++    the seed landed (#855 — it used to ride only on an exemption, so a leaf with none ran
++    under the operator's ambient settings, possibly no sandbox at all). Without it the seeded
++    policy is a floor rather than a ceiling: array settings CONCATENATE across scopes and the
++    union is monotonic, so the operator's own ``~/.claude/settings.json`` exemptions merge
++    into the leaf and nothing can remove them (PR #288 review), and their scalar
++    ``sandbox.enabled: false`` would sit beside ours. Dropping the user scope also stops the
+     operator's ``permissions`` and ``allowedDomains`` riding in the same way.
+ 
+     The cost is that the leaf no longer sees user-scope settings at all, so an instance whose
+     **auth** lives there (``apiKeyHelper``, ``env.ANTHROPIC_API_KEY``) must move it into the
+     environment. That fails loudly at leaf start — and now lands in ``check-*.error.log``.
+     """
+-    if cfg.leaf_unsandboxed_commands and profile.settings_scope_argv:
+-        return list(profile.settings_scope_argv)
+-    return []
++    return list(profile.settings_scope_argv)
+ 
+ 
+ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+@@ -3098,8 +3250,16 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+ 
+     Each key is **value-filtered**, so a present-but-empty grant seeds nothing: that is how a
+     grant stays OFF by default (the shipped ``allowedDomains: []`` documents the knob without
+-    enabling it). Nothing granted at all ⇒ no file written, so an instance that configures no
+-    sandbox is unaffected.
++    enabling it).
++
++    **Always seeded for a family that can be confined to it** (claude, #855), grant or no
++    grant: the fail-closed boundary (``enabled`` / ``allowUnsandboxedCommands: false`` /
++    ``failIfUnavailable``) plus the credential confinement (:func:`_confine_credentials`) —
++    the leaf re-runs the patch's tests on the operator's host, and a sandbox that confines
++    writes but not reads hands those tests every credential there. It used to be seeded only
++    beside an exemption ("nothing granted ⇒ no file"), which left a leaf with none under the
++    operator's ambient settings — possibly no sandbox at all. A family without a settings
++    seed (codex) gets only what it got before: this file is not its sandbox.
+ 
+     The two sources are **independent**. The network grants are the project's, read from its
+     ``.claude/settings.json`` best-effort; the command exemptions are the harness's, read from
+@@ -3169,22 +3329,26 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+     # under a boundary this file, docs 05 and pdca.toml all claim it has. It fails loudly, and
+     # the tail lands in the bundle's `*.error.log` (#280/#286) instead of scrollback. `pdca
+     # doctor` catches the same gap BEFORE a run; this catches the operator who skipped it.
++    #
++    # The three keys ride on EVERY confinable leaf, not just an exempted one (#855): the
++    # credential confinement below is policy only a running sandbox enforces.
++    if profile.settings_scope_argv:
++        # `enabled` FIRST — without it none of the rest means anything, and this seed was
++        # worse than useless (PR #290 review). `sandbox.enabled` defaults to FALSE
++        # (`sandbox?.enabled ?? false`), and `failIfUnavailable` is gated on it
++        # (`enabled && … && failIfUnavailable`). Worse: `--setting-sources project` drops
++        # the user/local scope, which is exactly where an operator's `sandbox.enabled: true`
++        # lives — so BOUNDING the exemption was REMOVING the sandbox it claims to bound. The
++        # leaf ran fully unconfined and the fail-closed guard never fired. Verified: with
++        # these keys but no `enabled`, a leaf starts silently on a socat-less host; with it,
++        # it refuses — "sandbox required but unavailable … refusing to start without a
++        # working sandbox".
++        granted["enabled"] = True
++        granted["allowUnsandboxedCommands"] = False
++        granted["failIfUnavailable"] = True
+     if cfg.leaf_unsandboxed_commands:
+         if profile.settings_scope_argv:
+-            # `enabled` FIRST — without it none of the rest means anything, and this seed was
+-            # worse than useless (PR #290 review). `sandbox.enabled` defaults to FALSE
+-            # (`sandbox?.enabled ?? false`), and `failIfUnavailable` is gated on it
+-            # (`enabled && … && failIfUnavailable`). Worse: `--setting-sources project` drops
+-            # the user/local scope, which is exactly where an operator's `sandbox.enabled: true`
+-            # lives — so BOUNDING the exemption was REMOVING the sandbox it claims to bound. The
+-            # leaf ran fully unconfined and the fail-closed guard never fired. Verified: with
+-            # these keys but no `enabled`, a leaf starts silently on a socat-less host; with it,
+-            # it refuses — "sandbox required but unavailable … refusing to start without a
+-            # working sandbox".
+-            granted["enabled"] = True
+             granted["excludedCommands"] = list(cfg.leaf_unsandboxed_commands)
+-            granted["allowUnsandboxedCommands"] = False
+-            granted["failIfUnavailable"] = True
+         else:
+             # The posture line must describe the posture the leaf ACTUALLY gets. With
+             # `network_access` also set, this same run appends the network grant a few lines
+@@ -3208,13 +3372,15 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+                   file=sys.stderr)
+ 
+     if not granted:
+-        return True   # nothing promised, nothing to seed
++        return True   # a family without a settings seed, and no network grant: nothing to seed
++    policy: dict = {"sandbox": granted}
+     try:
++        if profile.settings_scope_argv:
++            _confine_credentials(policy)   # #855: deny / mask / scrub, on every confinable leaf
+         dest = sandbox / ".claude"
+         dest.mkdir(parents=True, exist_ok=True)
+-        (dest / "settings.json").write_text(
+-            json.dumps({"sandbox": granted}, indent=2), encoding="utf-8")
+-    except OSError as exc:
++        (dest / "settings.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
++    except (OSError, RuntimeError) as exc:   # RuntimeError: a symlink loop, Python < 3.13
+         # FAIL CLOSED (PR #290 review). This used to warn "the leaf runs under the ambient
+         # sandbox policy" and carry on — the exact OPPOSITE of what happened. The caller still
+         # passed `--setting-sources project`, so the leaf loaded ONLY project scope … which is
+@@ -3222,13 +3388,12 @@ def _seed_sandbox_settings(cfg: Config, sandbox: Path,
+         # operator's own user-scope sandbox dropped along with it: the leaf ran COMPLETELY
+         # unconfined, under a message asserting it was protected.
+         #
+-        # False makes the caller WITHHOLD `--setting-sources`, so the leaf keeps the operator's
+-        # ambient sandbox. The exemption then simply does not happen and a Docker-backed leg
+-        # defers to a human, exactly as when none is configured. Degrade the FEATURE, never the
+-        # BOUNDARY.
+-        print(f"leaves: could not seed sandbox settings into {sandbox} ({exc}); the exemption "
+-              "did NOT take effect — the leaf keeps the operator's ambient sandbox and a "
+-              "Docker-backed leg will defer to a human", file=sys.stderr)
++        # False makes the caller WITHHOLD `--setting-sources`. It used to then run the leaf
++        # under the operator's ambient sandbox ("degrade the FEATURE, never the BOUNDARY"), but
++        # since #855 the boundary is this file — the credential confinement exists nowhere
++        # else — so the Check callers do not spawn a confinable leaf at all (`_admit_spawn`).
++        print(f"leaves: could not seed sandbox settings into {sandbox} ({exc}); the leaf's "
++              "sandbox policy did NOT take effect", file=sys.stderr)
+         return False
+     return True
+ 
+@@ -3263,7 +3428,10 @@ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile,
+     anywhere in the leaf's working directories, the ``--add-dir`` target included
+     (observed: without these rules Write overwrote a file in the pinned target). A deny
+     rule only takes away; the three keys above are unchanged. Both the given and the
+-    resolved spelling are denied, so a symlinked temp dir cannot slip past."""
++    resolved spelling are denied, so a symlinked temp dir cannot slip past.
++
++    The same credential confinement as a Check leaf (#855, :func:`_confine_credentials`):
++    the plan reviewer reads stranger-written tracker text with Bash in hand."""
+     if not profile.settings_scope_argv:
+         return False
+     policy: dict = {"sandbox": {"enabled": True,
+@@ -3275,11 +3443,12 @@ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile,
+     if deny:
+         policy["permissions"] = {"deny": deny}
+     try:
++        _confine_credentials(policy)
+         dest = sandbox / ".claude"
+         dest.mkdir(parents=True, exist_ok=True)
+         (dest / "settings.json").write_text(json.dumps(policy, indent=2), encoding="utf-8")
+         return True
+-    except OSError as exc:
++    except (OSError, RuntimeError) as exc:   # RuntimeError: a symlink loop, Python < 3.13
+         print(f"leaves: could not seed the plan-review sandbox into {sandbox} ({exc}); "
+               "the confinement flag is withheld — the leaf keeps the operator's ambient "
+               "sandbox", file=sys.stderr)
+@@ -3324,16 +3493,25 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
+         repo = _reviewer_repo(d, target, sandbox) if target is not None else None
+         grounded = repo if repo is not None else target
+         env = {"PDCA_TARGET": str(grounded)} if grounded else None
++        error_log = d / state.REVIEW_ERROR_LOG
++
++        def unavailable(reason: str, failure: str) -> None:
++            _review_unavailable(d, reason, failure=failure, error_log=error_log)
++
++        # The posture this leaf is about to re-run the patch under, recorded for §5/§6
++        # (#855) — and a confinable leaf whose seed did not land is not spawned at all.
++        if not _admit_spawn(d / state.REVIEW_POSTURE, "reviewer", cfg, profile, seeded,
++                            error_log, unavailable):
++            return
+         # The grounding grant (claude: --add-dir) is only needed for a target OUTSIDE
+         # the sandbox cwd. When the sandbox-local copy is handed, granting the real
+         # checkout too would hand a read+write family (codex --add-dir,
+         # families.py:112-113) the shared lane worktree for no reviewer need.
+         extra_argv = ([profile.grounding_flag, str(target)]
+                       if repo is None and target and profile.grounding_flag else [])
+-        # The confinement flag rides on `seeded` (a file that is not there must not cost
+-        # the leaf its ambient sandbox, #290); the codex network grant does not (#291).
++        # The confinement flag rides on `seeded` (#290; a confinable leaf without a seed
++        # never gets here, #855); the codex network grant does not (#291).
+         extra_argv += _sandbox_argv(cfg, profile, seeded=seeded)
+-        error_log = d / state.REVIEW_ERROR_LOG
+         # A transient reviewer death (before emitting any work, or on its own report of a
+         # transient API error) is retried with backoff before it degrades to a §6
+         # placeholder; the failed attempts' stderr and stream report land in error_log.
+@@ -3342,8 +3520,7 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
+         # what lands in the bundle is the LIVE attempt's own work or nothing at all.
+         _LeafHarvest(
+             produced=sandbox / "check-review.md", dest=d / "check-review.md",
+-            unavailable=lambda reason, failure: _review_unavailable(
+-                d, reason, failure=failure, error_log=error_log),
++            unavailable=unavailable,
+             failed_reason="reviewer leaf failed",
+             empty_reason="reviewer produced no check-review.md",
+         ).run(
+@@ -3564,6 +3741,12 @@ def advisory_error_log(d: Path, leaf_id: str) -> Path:
+     return d / f"check-advisory-{leaf_id}.error.log"
+ 
+ 
++def advisory_posture(d: Path, leaf_id: str) -> Path:
++    """The sandbox posture an advisory leaf was spawned under (#855) — the advisory twin of
++    ``state.REVIEW_POSTURE``, archived by ``state.DOWNSTREAM_GLOBS``."""
++    return d / f"check-advisory-{leaf_id}.posture.json"
++
++
+ def _advisory_leaf(spec: dict, table: str, leaf_id: str) -> LeafConfig:
+     """The :class:`LeafConfig` for one ARRAY-form advisory spec — ``[[leaves.advisory]]``
+     (#64) and ``[[leaves.plan_advisory]]`` (#301) alike.
+@@ -3701,6 +3884,7 @@ def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) ->
+                              or state.leaf_ran_and_failed(advisory_error_log(d, leaf_id))):
+             continue
+         leaf = _advisory_leaf(spec, "advisory", leaf_id)
++        advisory_posture(d, leaf_id).unlink(missing_ok=True)  # one record per spawn (#855)
+         if leaf.mode == "command":
+             _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
+         else:
+@@ -3732,19 +3916,25 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict,
+         repo = _reviewer_repo(d, target, sandbox) if target is not None else None
+         grounded = repo if repo is not None else target
+         env = {"PDCA_TARGET": str(grounded)} if grounded else None
++        error_log = advisory_error_log(d, leaf_id)
++
++        def unavailable(reason: str, failure: str) -> None:
++            _advisory_unavailable(d, leaf_id, reason, failure=failure, error_log=error_log)
++
++        if not _admit_spawn(advisory_posture(d, leaf_id), f"advisory:{leaf_id}", cfg,
++                            profile, seeded, error_log, unavailable):   # see the reviewer
++            return
+         extra = ([profile.grounding_flag, str(target)]
+                  if repo is None and target and profile.grounding_flag else [])
+         extra += _sandbox_argv(cfg, profile, seeded=seeded)   # see _run_review_sandboxed
+         out = sandbox / f"check-advisory-{leaf_id}.md"
+-        error_log = advisory_error_log(d, leaf_id)
+         # The same artifact owner as the main reviewer (#541) — one implementation, so a
+         # dead attempt's residue cannot be filed as a live attempt's findings HERE either;
+         # every failure still degrades to the §6 placeholder (advisory never crashes the
+         # cycle), which is what `unavailable` writes.
+         _LeafHarvest(
+             produced=out, dest=advisory_artifact(d, leaf_id),
+-            unavailable=lambda reason, failure: _advisory_unavailable(
+-                d, leaf_id, reason, failure=failure, error_log=error_log),
++            unavailable=unavailable,
+             empty_reason="produced no artifact",
+         ).run(
+             leaf, sandbox,
+diff --git a/template/src/pdca_harness/state.py b/template/src/pdca_harness/state.py
+index 61f26ed..42cdef4 100644
+--- a/template/src/pdca_harness/state.py
++++ b/template/src/pdca_harness/state.py
+@@ -73,6 +73,13 @@ SESSION_CARRY = "session-carry-forward"
+ # log MEANS is :func:`leaf_ran_and_failed` below — never the path's existence.
+ REVIEW_ERROR_LOG = "check-review.error.log"
+ 
++# The sandbox posture the reviewer leaf was SPAWNED under (#855): family, whether the
++# harness's fail-closed policy was seeded, whether it denies credential reads and scrubs
++# credential env vars, what widened it, and `[leaves.sandbox] posture_reason` — written by
++# ``leaves`` at spawn, read by ``assemble`` for §5/§6 (never live config, so §6 reports what
++# the leaf RAN under). An advisory leaf's twin is ``check-advisory-<id>.posture.json``.
++REVIEW_POSTURE = "check-review.posture.json"
++
+ # The settlement marker (#540) — the ONE point of truth for what an ``*.error.log`` means,
+ # and what makes it safe for one to exist before its leaf has finished.
+ #
+@@ -126,6 +133,9 @@ DOWNSTREAM_OF_BRIEF = [
+     "check-gates.json",
+     "check-gates.md",
+     "check-review.md",
++    # The posture the reviewer ran under (#855): Check-owned, rewritten at every spawn, so
++    # it archives with the review it describes.
++    REVIEW_POSTURE,
+     "SUMMARY.md",
+     # The rubric snapshot (#314): a Do/Check-era artifact, so an iterate archives it and
+     # the rebuild takes a fresh one — a rubric that changed between attempts SHOULD apply
+@@ -161,7 +171,8 @@ DOWNSTREAM_OF_BRIEF = [
+ # a cycle ran), so those two answers cannot drift apart. `*.memory.jsonl` is a leaf run's
+ # scope telemetry (`leaves._MemoryTelemetry`): per-attempt like its `*.error.log` twin, so
+ # it archives with the round it describes — and a bundle can only hold one if a leaf ran.
+-DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl")
++DOWNSTREAM_GLOBS = ("check-advisory-*.md", "check-advisory-*.posture.json", "*.error.log",
++                    "*.memory.jsonl")
+ 
+ # Cycle evidence that must NOT be archived — the one set where "what the archive moves"
+ # and "what proves a cycle ran" deliberately differ, so it is deliberately NOT read by
+diff --git a/template/tests/test_doctor.py b/template/tests/test_doctor.py
+index 3ebe1a5..177badc 100644
+--- a/template/tests/test_doctor.py
++++ b/template/tests/test_doctor.py
+@@ -285,20 +285,30 @@ class SandboxDeps(unittest.TestCase):
+         (cdir / "settings.json").write_text(payload, encoding="utf-8")
+ 
+     @staticmethod
+-    def _deps(present: bool):
++    def _deps(present: bool, userns: bool = True):
+         """Control ONLY the sandbox probes; every other tool answers truthfully.
+ 
+         A blanket `_have -> True` would tell the doctor that `gh` exists on a host without it,
+         and the `gh` row then shells out to `gh auth status` → FileNotFoundError, so the test
+         died before reaching its own assertions (PR #290 review — hit in a clean container).
+-        Patch what the test is about, and nothing else.
++        Patch what the test is about, and nothing else: the bwrap/socat lookups, the
++        user-namespace probe (#855 — `unshare` is the only probe command that names it) and
++        the platform those Linux rows are shown on.
+         """
+-        real = doctor._have
+-        return mock.patch.object(
++        real_have, real_probe = doctor._have, doctor.probe
++        stack = contextlib.ExitStack()
++        stack.enter_context(mock.patch.object(
+             doctor, "_have",
+-            side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd))
+-
+-    def _cfg(self, reviewer: str = 'mode = "stub"\n', extra: str = "") -> Config:
++            side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real_have(cmd)))
++        stack.enter_context(mock.patch.object(
++            doctor, "probe",
++            side_effect=lambda cmd, cfg: (0 if userns else 1) if "unshare" in cmd
++            else real_probe(cmd, cfg)))
++        stack.enter_context(mock.patch.object(doctor.sys, "platform", "linux"))
++        return stack
++
++    def _cfg(self, reviewer: str = 'mode = "stub"\n', extra: str = "",
++             stderr: io.StringIO | None = None) -> Config:
+         """A config whose REVIEWER we control — it is the sandboxed leaf that decides whether a
+         bounded sandbox is ever seeded, so these tests must be able to set its family/mode."""
+         (self.tmp / "pdca.toml").write_text(
+@@ -307,11 +317,18 @@ class SandboxDeps(unittest.TestCase):
+             '[leaves.reviewer]\n' + reviewer + extra, encoding="utf-8")
+         saved = os.environ.pop("PDCA_LEAVES_MODE", None)
+         try:
+-            return Config.load(self.tmp)
++            with contextlib.redirect_stderr(stderr if stderr is not None else io.StringIO()):
++                return Config.load(self.tmp)
+         finally:
+             if saved is not None:
+                 os.environ["PDCA_LEAVES_MODE"] = saved
+ 
++    @staticmethod
++    def _row(out: str, label: str) -> str:
++        """The printed row whose check column starts with ``label`` ("" when absent)."""
++        return next((line for line in out.splitlines()
++                     if line[8:].startswith(label)), "")
++
+     # A CLAUDE reviewer in COMMAND mode — the only shape that actually receives a seeded,
+     # bounded sandbox, and therefore the only shape whose deps the doctor may demand.
+     _CLAUDE_REVIEWER = 'mode = "command"\nfamily = "claude"\nargv = ["claude", "-p"]\n'
+@@ -340,35 +357,45 @@ class SandboxDeps(unittest.TestCase):
+         self.assertIn("sudo apt install socat", out)     # socat: binary and package coincide
+ 
+     def test_present_deps_pass(self) -> None:
+-        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION)
++        # The exemption WIDENS the sandbox (#855), so the posture row is MISSING unless the
++        # operator records why — with the reason, present deps leave nothing required failing.
++        cfg = self._cfg(self._CLAUDE_REVIEWER,
++                        self._EXEMPTION + 'posture_reason = "docker conformance gate"\n')
+         with self._deps(True):
+             rc, out = self._run(cfg)
+         self.assertIn("leaf sandbox", out)
+         self.assertEqual(rc, 0)
+ 
+-    def test_project_sandbox_enabled_alone_says_nothing_about_a_leaf(self) -> None:
+-        """PR #290 review (codex). The old predicate read the PROJECT's `.claude/settings.json`
+-        `sandbox.enabled` — which predicts NOTHING about a leaf. The reviewer/advisory leaves run
+-        from a **temp cwd**, so they never load the project's settings at all; only the file the
+-        harness seeds there. That row told the operator to install bwrap/socat as REQUIRED, for a
+-        leaf sandbox that was never going to exist."""
++    def test_a_claude_reviewer_needs_the_sandbox_deps_with_or_without_a_project_sandbox(
++            self) -> None:
++        """PR #290 review (codex): the PROJECT's `.claude/settings.json` `sandbox.enabled`
++        predicts NOTHING about a leaf — the reviewer runs from a temp cwd and loads only the
++        file the harness seeds there. Since #855 that file is seeded into EVERY claude reviewer,
++        exemption or none, with `failIfUnavailable`: without bwrap/socat the review refuses to
++        run on every bundle. So the rows fire on the leaf's family alone, REQUIRED."""
+         self._settings('{"sandbox": {"enabled": true}}')
+-        cfg = self._cfg(self._CLAUDE_REVIEWER)           # …but NO exemption
++        cfg = self._cfg(self._CLAUDE_REVIEWER)           # …and NO exemption
+         with self._deps(False):
+             rc, out = self._run(cfg)
+-        self.assertNotIn("leaf sandbox", out)
+-        self.assertEqual(rc, 0)
++        self.assertIn("leaf sandbox", out)
++        self.assertTrue(self._row(out, "bwrap (").startswith("MISSING"), out)
++        self.assertEqual(rc, 1)
+ 
+-    def test_a_family_that_cannot_be_bounded_needs_none_of_this(self) -> None:
++    def test_a_family_that_cannot_be_bounded_needs_no_claude_deps_but_is_reported(self) -> None:
+         """PR #290 review (codex). A codex reviewer's exemption is REFUSED by
+         `_seed_sandbox_settings` (it cannot be confined to the harness's settings) and its
+         sandbox is its own — so demanding claude's bwrap/socat as a REQUIRED failure blocks a
+-        run that never uses them."""
++        run that never uses them. What #855 adds: codex's sandbox has NO read-deny, so its
++        posture row is a required MISSING — the re-run can read the host's credentials."""
+         cfg = self._cfg(self._CODEX_REVIEWER, self._EXEMPTION)
+         with self._deps(False):
+             rc, out = self._run(cfg)
+-        self.assertNotIn("leaf sandbox", out)
+-        self.assertEqual(rc, 0)
++        self.assertNotIn("bwrap (", out)                  # no claude dependency demanded…
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("MISSING"), out)   # …but the posture is not hidden
++        self.assertIn("family has no read-deny", row)
++        self.assertNotIn("unsandboxed_commands", row)     # refused for codex: not a widening
++        self.assertEqual(rc, 1)
+ 
+     def test_a_claude_plan_advisory_leaf_requires_the_sandbox_deps(self) -> None:
+         """#301 review round 8. The plan-advisory runner seeds a MINIMAL fail-closed
+@@ -385,32 +412,159 @@ class SandboxDeps(unittest.TestCase):
+         self.assertEqual(rc, 1)                            # REQUIRED failure
+ 
+     def test_a_codex_plan_advisory_leaf_needs_no_claude_deps(self) -> None:
+-        # codex's sandbox is its own (argv-configured); nothing is seeded for it.
++        # codex's sandbox is its own (argv-configured); nothing is seeded for it. It has no
++        # read-deny either, and it reads stranger-written tracker text with a shell in hand,
++        # so its posture row is MISSING like a codex Check reviewer's (#855).
+         cfg = self._cfg('mode = "stub"\n',
+                         '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
+-                        'family = "codex"\nargv = ["codex", "exec"]\n')
++                        'family = "codex"\nargv = ["codex", "exec"]\n'
++                        '[leaves.sandbox]\nnetwork_access = true\n')
+         with self._deps(False):
+             rc, out = self._run(cfg)
+         self.assertNotIn("leaf sandbox", out)
+-        self.assertEqual(rc, 0)
++        row = self._row(out, "reviewer sandbox posture (plan-advisory:pr)")
++        self.assertTrue(row.startswith("MISSING"), out)
++        self.assertIn("family has no read-deny", row)
++        self.assertNotIn("network_access", row)   # a plan review takes none of the Check grants
++        self.assertEqual(rc, 1)
+ 
+     def test_a_stub_leaf_spawns_nothing_to_sandbox(self) -> None:
+         # An exemption configured, but every leaf is a stub: no leaf runs, so no sandbox is
+-        # seeded and no dependency is used.
++        # seeded, no dependency is used and there is no posture to report.
+         cfg = self._cfg(extra=self._EXEMPTION)   # reviewer stays a stub
+         with self._deps(False):
+             rc, out = self._run(cfg)
+         self.assertNotIn("leaf sandbox", out)
++        self.assertNotIn("reviewer sandbox posture", out)
+         self.assertEqual(rc, 0)
+ 
+-    def test_an_instance_with_no_sandbox_is_not_nagged(self) -> None:
+-        # The rows ride WITH the exemption. An instance that never asked for one is not told to
+-        # install bubblewrap.
++    def test_an_instance_with_no_exemption_still_needs_the_sandbox_deps(self) -> None:
++        # The rows used to ride WITH the exemption. Since #855 the policy is seeded into every
++        # claude reviewer, so an instance that never asked for an exemption is told about a
++        # missing bubblewrap too — its reviews would refuse to run otherwise.
+         cfg = self._cfg(self._CLAUDE_REVIEWER)
+         with self._deps(False):
+-            _, out = self._run(cfg)
+-        self.assertNotIn("leaf sandbox", out)
+-        self.assertNotIn("socat", out)
++            rc, out = self._run(cfg)
++        self.assertIn("leaf sandbox", out)
++        self.assertTrue(self._row(out, "socat (").startswith("MISSING"), out)
++        self.assertEqual(rc, 1)
++
++    # -- #855: the reviewer sandbox posture row, and the user-namespace row ---------------
++
++    def test_posture_row_is_ok_for_a_claude_reviewer_with_no_widening(self) -> None:
++        cfg = self._cfg(self._CLAUDE_REVIEWER)
++        with self._deps(True):
++            rc, out = self._run(cfg)
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("OK"), out)
++        self.assertIn("seeded, read-denying, env-scrubbed, un-widened", row)
++        self.assertEqual(rc, 0)
++
++    def test_posture_row_is_missing_when_an_exemption_widens_a_claude_reviewer(self) -> None:
++        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION)
++        with self._deps(True):
++            rc, out = self._run(cfg)
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("MISSING"), out)
++        self.assertIn("widened: unsandboxed_commands", row)
++        self.assertIn("posture_reason", row)              # the hint names the way out
++        self.assertEqual(rc, 1)
++
++    def test_posture_reason_turns_the_row_into_a_warn_that_quotes_it(self) -> None:
++        cfg = self._cfg(self._CLAUDE_REVIEWER, self._EXEMPTION
++                        + 'posture_reason = "docker conformance gate, see ADR-x"\n')
++        with self._deps(True):
++            rc, out = self._run(cfg)
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("WARN"), out)
++        self.assertIn("widened: unsandboxed_commands", row)
++        self.assertIn("docker conformance gate, see ADR-x", row)
++        self.assertEqual(rc, 0)
++        self.assertEqual(self._run(cfg, strict=True)[0], 1)   # --strict escalates the WARN
++
++    def test_posture_row_for_a_codex_reviewer_without_network_access(self) -> None:
++        cfg = self._cfg(self._CODEX_REVIEWER)
++        with self._deps(True):
++            rc, out = self._run(cfg)
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("MISSING"), out)
++        self.assertIn("family has no read-deny", row)
++        self.assertNotIn("network_access", row)
++        self.assertEqual(rc, 1)
++
++    def test_posture_row_for_a_codex_reviewer_with_network_access_names_both(self) -> None:
++        cfg = self._cfg(self._CODEX_REVIEWER, '[leaves.sandbox]\nnetwork_access = true\n')
++        with self._deps(True):
++            rc, out = self._run(cfg)
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("MISSING"), out)
++        self.assertIn("family has no read-deny", row)
++        self.assertIn("widened: network_access", row)
++        self.assertEqual(rc, 1)
++        reasoned = self._cfg(self._CODEX_REVIEWER, '[leaves.sandbox]\nnetwork_access = true\n'
++                             'posture_reason = "codex reviewer by choice, see #855"\n')
++        with self._deps(True):
++            rc, out = self._run(reasoned)
++        row = self._row(out, "reviewer sandbox posture (reviewer)")
++        self.assertTrue(row.startswith("WARN"), out)
++        self.assertIn("codex reviewer by choice, see #855", row)
++        self.assertEqual(rc, 0)
++
++    def test_each_check_advisory_leaf_gets_its_own_posture_row(self) -> None:
++        cfg = self._cfg('mode = "stub"\n',
++                        '[[leaves.advisory]]\nid = "adv-claude"\nmode = "command"\n'
++                        'family = "claude"\nargv = ["claude", "-p"]\n'
++                        '[[leaves.advisory]]\nid = "adv-codex"\nmode = "command"\n'
++                        'family = "codex"\nargv = ["codex", "exec"]\n')
++        with self._deps(True):
++            _rc, out = self._run(cfg)
++        self.assertTrue(self._row(out, "reviewer sandbox posture (advisory:adv-claude)")
++                        .startswith("OK"), out)
++        self.assertTrue(self._row(out, "reviewer sandbox posture (advisory:adv-codex)")
++                        .startswith("MISSING"), out)
++
++    def test_a_claude_plan_advisory_leaf_posture_is_ok(self) -> None:
++        cfg = self._cfg('mode = "stub"\n',
++                        '[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
++                        'family = "claude"\nargv = ["claude", "-p"]\n' + self._EXEMPTION)
++        with self._deps(True):
++            rc, out = self._run(cfg)
++        row = self._row(out, "reviewer sandbox posture (plan-advisory:pr)")
++        self.assertTrue(row.startswith("OK"), out)     # the Check exemption never reaches it
++        self.assertEqual(rc, 0)
++
++    def test_a_posture_reason_that_is_not_a_non_empty_string_is_absent(self) -> None:
++        # Fail closed, like `network_access`'s strict parse: a value that is not a non-empty
++        # string must not silence a required row — it is reported and read as absent.
++        for value in ("5", '""', '"   "', "true"):
++            with self.subTest(posture_reason=value):
++                err = io.StringIO()
++                cfg = self._cfg(self._CLAUDE_REVIEWER,
++                                self._EXEMPTION + f"posture_reason = {value}\n", stderr=err)
++                with self._deps(True):
++                    rc, out = self._run(cfg)
++                row = self._row(out, "reviewer sandbox posture (reviewer)")
++                self.assertTrue(row.startswith("MISSING"), out)
++                self.assertEqual(rc, 1)
++                self.assertIn("posture_reason", err.getvalue())
++                self.assertIn("ABSENT", err.getvalue())
++
++    def test_user_namespaces_denied_is_a_required_failure_for_a_claude_reviewer(self) -> None:
++        """The third way the leaf sandbox fails to start (#526): bubblewrap needs unprivileged
++        user namespaces, and Ubuntu's `kernel.apparmor_restrict_unprivileged_userns=1` denies
++        them — the way the plan review of #855 itself failed. With `failIfUnavailable` seeded
++        into every claude reviewer, that host gets no review on any bundle."""
++        cfg = self._cfg(self._CLAUDE_REVIEWER)
++        with self._deps(True, userns=False):
++            rc, out = self._run(cfg)
++        row = self._row(out, "unprivileged user namespaces")
++        self.assertTrue(row.startswith("MISSING"), out)
++        self.assertIn("apparmor_restrict_unprivileged_userns", row)
++        self.assertEqual(rc, 1)
++        with self._deps(True, userns=True):
++            rc, out = self._run(cfg)
++        self.assertTrue(self._row(out, "unprivileged user namespaces").startswith("OK"), out)
++        self.assertEqual(rc, 0)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/template/tests/test_driver_slice.py b/template/tests/test_driver_slice.py
+index fc1cd05..ea2ff7b 100644
+--- a/template/tests/test_driver_slice.py
++++ b/template/tests/test_driver_slice.py
+@@ -10,6 +10,8 @@ from __future__ import annotations
+ 
+ import io
+ import json
++import os
++import re
+ import shutil
+ import subprocess
+ import sys
+@@ -19,7 +21,8 @@ from contextlib import redirect_stderr
+ from pathlib import Path
+ from unittest import mock
+ 
+-from pdca_harness import act, assemble, driver, gates, publish, queue, leaves, signoff, state
++from pdca_harness import (act, assemble, driver, families, gates, publish, queue, leaves,
++                          signoff, state)
+ from pdca_harness.config import DEFAULT_CLOSE_DISPOSITIONS, Config, LeafConfig
+ 
+ TOY_BRIEF = Path(__file__).resolve().parents[1] / "examples" / "toy" / "brief.md"
+@@ -617,11 +620,30 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self.assertEqual(seen["content"]["sandbox"]["network"]["allowedDomains"],
+                          ["github.com", "api.github.com"])
+ 
+-    def test_an_empty_domain_list_is_off_and_seeds_nothing(self) -> None:
++    def _claude_reviewer(self) -> None:
++        """A claude reviewer — the family the harness seeds a settings policy into."""
++        self.cfg.reviewer = LeafConfig(mode="stub", family="claude")
++
++    def _assert_minimal_policy(self, content: dict | None) -> None:
++        """The fail-closed policy every claude reviewer runs under since #855 — seeded with or
++        without a grant — and NOTHING of a grant the configuration did not make."""
++        self.assertIsNotNone(content, "no policy was seeded")
++        sandbox = content["sandbox"]
++        self.assertIs(sandbox["enabled"], True)
++        self.assertIs(sandbox["allowUnsandboxedCommands"], False)
++        self.assertIs(sandbox["failIfUnavailable"], True)
++        self.assertIn("denyRead", sandbox["filesystem"])
++        self.assertIn("credentials", sandbox)
++        self.assertNotIn("excludedCommands", sandbox)
++        self.assertNotIn("network", sandbox)
++
++    def test_an_empty_domain_list_is_off_and_seeds_only_the_minimal_policy(self) -> None:
+         # This is how the grant ships: documented in settings.json, but OFF. An empty list
+-        # must not create a seeded file, or it would look like a configured (empty) policy.
++        # grants nothing — the claude reviewer still gets the fail-closed policy (#855), and
++        # no `network` block that would look like a configured (empty) grant.
++        self._claude_reviewer()
+         self._project_settings({"sandbox": {"network": {"allowedDomains": []}}})
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
++        self._assert_minimal_policy(self._capture_sandbox_settings()["content"])
+ 
+     def test_the_shipped_default_seeds_only_the_loopback_grant(self) -> None:
+         # The template's own .claude/settings.json: loopback ON (#261), domains OFF (#277).
+@@ -636,9 +658,10 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self.assertEqual(seen["content"]["sandbox"]["network"]["deniedDomains"],
+                          ["evil.example"])
+ 
+-    def test_a_non_list_domain_grant_seeds_nothing(self) -> None:
++    def test_a_non_list_domain_grant_seeds_none_of_the_grant(self) -> None:
++        self._claude_reviewer()
+         self._project_settings({"sandbox": {"network": {"allowedDomains": "github.com"}}})
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
++        self._assert_minimal_policy(self._capture_sandbox_settings()["content"])
+ 
+     def test_named_conformance_command_is_exempted_from_the_sandbox(self) -> None:
+         # #276: a Docker-backed conformance gate is denied the docker socket inside the leaf
+@@ -685,11 +708,15 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self._exempt("cargo xtask fdb-conformance")
+         self.assertFalse((self.cfg.root / ".claude" / "settings.json").is_file())
+         seen = self._capture_sandbox_settings()
+-        self.assertEqual(seen["content"], {"sandbox": {
++        sandbox = seen["content"]["sandbox"]
++        self.assertEqual({k: sandbox[k] for k in ("enabled", "excludedCommands",
++                                                   "allowUnsandboxedCommands",
++                                                   "failIfUnavailable")}, {
+             "enabled": True,
+             "excludedCommands": ["cargo xtask fdb-conformance"],
+             "allowUnsandboxedCommands": False,
+-            "failIfUnavailable": True}})
++            "failIfUnavailable": True})
++        self.assertNotIn("network", sandbox)   # no project file ⇒ no network grant
+ 
+     def test_an_unparseable_settings_file_still_seeds_the_exemption(self) -> None:
+         # A corrupt settings.json costs the NETWORK grant and nothing else.
+@@ -705,21 +732,30 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self.assertNotIn("network", seen["content"]["sandbox"])   # …but no network grant
+         self.assertIn("no network grant", buf.getvalue())
+ 
+-    def test_nothing_granted_still_seeds_nothing(self) -> None:
+-        # The independence must not become "always write a file": no settings, no exemption.
++    def test_nothing_granted_still_seeds_the_minimal_policy(self) -> None:
++        # #855 supersedes "nothing granted ⇒ no file": with no settings and no exemption a
++        # claude reviewer used to run under the operator's AMBIENT settings — possibly no
++        # sandbox at all — while re-running the patch's tests on the host. It is now always
++        # seeded the fail-closed policy, carrying nothing of a grant.
++        self._claude_reviewer()
+         self.cfg.leaf_unsandboxed_commands = []
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
++        self._assert_minimal_policy(self._capture_sandbox_settings()["content"])
+ 
+     def test_an_exemption_alone_is_enough_to_seed(self) -> None:
+-        # No network grant at all, but a named command ⇒ the settings file is still written.
++        # No network grant at all, but a named command ⇒ the exemption is in the file — and
++        # the project's own `permissions` never are (only the harness's `Read(...)` denies).
+         self._exempt("cargo xtask tikv-conformance")
+         self._project_settings({"permissions": {"allow": ["Read"]}})
+         seen = self._capture_sandbox_settings()
+-        self.assertEqual(seen["content"], {"sandbox": {
+-            "enabled": True,
+-            "excludedCommands": ["cargo xtask tikv-conformance"],
+-            "allowUnsandboxedCommands": False,
+-            "failIfUnavailable": True}})
++        sandbox = seen["content"]["sandbox"]
++        self.assertEqual(sandbox["excludedCommands"], ["cargo xtask tikv-conformance"])
++        self.assertIs(sandbox["enabled"], True)
++        self.assertIs(sandbox["allowUnsandboxedCommands"], False)
++        self.assertIs(sandbox["failIfUnavailable"], True)
++        self.assertNotIn("network", sandbox)
++        self.assertEqual(set(seen["content"]["permissions"]), {"deny"})   # never `allow`
++        self.assertTrue(all(rule.startswith("Read(")
++                            for rule in seen["content"]["permissions"]["deny"]))
+ 
+     def test_the_exemption_list_is_a_ceiling_not_a_floor(self) -> None:
+         """PR #288 review (codex). An exemption LIST does not bound what escapes the sandbox.
+@@ -762,8 +798,11 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         user-scope sandbox dropped along with it: the leaf ran COMPLETELY unconfined, under a
+         message asserting the exact opposite.
+ 
+-        Now the flag is withheld, so the leaf keeps the operator's ambient sandbox and the
+-        exemption simply does not happen. Degrade the FEATURE, never the BOUNDARY.
++        #290 then withheld the flag, so the leaf kept the operator's ambient sandbox. #855
++        closes that too: the boundary — the credential confinement above all — exists only in
++        the seeded file, and "ambient" may be no sandbox at all. So the leaf is NOT SPAWNED: a
++        settled `_FAIL_SANDBOX` error log and the §6 placeholder take their existing routes,
++        and the posture record says the seed failed.
+         """
+         self._exempt("cargo xtask fdb-conformance")
+         real_write = Path.write_text
+@@ -776,9 +815,16 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         buf = io.StringIO()
+         with mock.patch.object(Path, "write_text", enospc), redirect_stderr(buf):
+             seen = self._capture_sandbox_settings()
+-        self.assertFalse(seen["exists"])                            # nothing on disk…
+-        self.assertNotIn("--setting-sources", seen["extra_argv"])   # …so don't drop the ambient
++        self.assertEqual(seen, {}, "the leaf was spawned without its seeded policy")
+         self.assertIn("did NOT take effect", buf.getvalue())
++        review = (self.d / "check-review.md").read_text(encoding="utf-8")
++        self.assertEqual(assemble.leaf_status(review), assemble.LEAF_STATUS_SANDBOX)
++        self.assertIn("could not seed its sandbox policy", review)
++        self.assertTrue(state.leaf_ran_and_failed(self.d / state.REVIEW_ERROR_LOG))
++        self.assertFalse(leaves.review_never_ran(self.d))     # settled: not re-run blindly
++        record = json.loads((self.d / "check-review.posture.json").read_text(encoding="utf-8"))
++        self.assertIs(record["seeded"], False)
++        self.assertIn("seed failed", record["posture"])
+ 
+     def test_an_exempted_leaf_actually_has_a_sandbox_to_be_bounded_by(self) -> None:
+         """PR #290 review (codex). Without this key the whole feature was worse than useless.
+@@ -798,13 +844,16 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         seen = self._capture_sandbox_settings()
+         self.assertIs(seen["content"]["sandbox"]["enabled"], True)
+ 
+-    def test_a_leaf_with_no_exemption_gets_no_sandbox_it_never_asked_for(self) -> None:
+-        # `enabled` rides WITH the exemption, like the rest: an instance that grants none keeps
+-        # whatever ambient sandbox policy it already had.
++    def test_a_leaf_with_no_exemption_still_gets_a_sandbox(self) -> None:
++        # `enabled` used to ride WITH the exemption, so an instance granting none kept its
++        # ambient policy — possibly `sandbox.enabled` false — while the reviewer re-ran the
++        # patch's tests on the host. Since #855 the claude reviewer always has one.
++        self._claude_reviewer()
+         self.cfg.leaf_unsandboxed_commands = []
+         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
+         seen = self._capture_sandbox_settings()
+-        self.assertNotIn("enabled", seen["content"]["sandbox"])
++        self.assertIs(seen["content"]["sandbox"]["enabled"], True)
++        self.assertIs(seen["content"]["sandbox"]["network"]["allowLocalBinding"], True)
+ 
+     def test_an_exempted_leaf_refuses_to_run_unsandboxed(self) -> None:
+         """Issue #289 — the hole that swallows the other two whole.
+@@ -820,13 +869,16 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         seen = self._capture_sandbox_settings()
+         self.assertIs(seen["content"]["sandbox"]["failIfUnavailable"], True)
+ 
+-    def test_a_leaf_with_no_exemption_is_not_forced_to_fail(self) -> None:
+-        # Rides WITH the exemption: an instance granting none keeps the ambient behaviour and
+-        # is not made to hard-fail on a sandbox it never asked for.
++    def test_a_leaf_with_no_exemption_refuses_to_run_unsandboxed_too(self) -> None:
++        # Used to ride WITH the exemption. Since #855 every claude reviewer's sandbox carries
++        # the credential confinement, which a sandbox that silently did not start would not
++        # enforce — so it refuses rather than run unconfined, exemption or none.
++        self._claude_reviewer()
+         self.cfg.leaf_unsandboxed_commands = []
+         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
+         seen = self._capture_sandbox_settings()
+-        self.assertNotIn("failIfUnavailable", seen["content"]["sandbox"])
++        self.assertIs(seen["content"]["sandbox"]["failIfUnavailable"], True)
++
+     def test_a_codex_leaf_gets_the_network_grant_that_reaches_docker(self) -> None:
+         """Issue #291. #276's whole goal — a Docker-gated conformance leg earning its green at
+         Check — was UNMET for codex, the harness's DEFAULT reviewer and the family whose
+@@ -888,12 +940,15 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         argv = self._capture_sandbox_settings()["extra_argv"]
+         self.assertNotIn("sandbox_workspace_write.network_access=true", argv)
+ 
+-    def test_a_leaf_with_no_exemption_is_not_confined(self) -> None:
+-        # The confinement rides WITH the exemption. An instance that grants none keeps today's
+-        # behaviour — its leaves still see the operator's settings, exactly as before.
++    def test_a_leaf_with_no_exemption_is_confined_too(self) -> None:
++        # The confinement used to ride WITH the exemption, so a leaf with none read the
++        # operator's user scope — whose `sandbox.enabled: false` or `excludedCommands` then
++        # applied. Since #855 it rides on every landed seed (`_settings_scope_argv`).
++        self._claude_reviewer()
+         self.cfg.leaf_unsandboxed_commands = []
+-        seen = self._capture_sandbox_settings()
+-        self.assertNotIn("--setting-sources", seen["extra_argv"])
++        argv = self._capture_sandbox_settings()["extra_argv"]
++        self.assertIn("--setting-sources", argv)
++        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+ 
+     def test_a_family_that_cannot_be_bounded_is_refused_the_exemption(self) -> None:
+         # Fail closed. codex has no way to be confined to the harness's settings (it does not
+@@ -907,13 +962,14 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         self.assertFalse(seen["exists"])                     # nothing granted at all
+         self.assertIn("NOT granted", buf.getvalue())
+ 
+-    def test_a_leaf_with_no_exemption_is_not_silently_hardened(self) -> None:
+-        # The escape hatch is closed only ALONGSIDE a list. An instance that grants no
+-        # exemption keeps the ambient default rather than having policy imposed on it.
++    def test_a_leaf_with_no_exemption_has_the_escape_hatch_closed_too(self) -> None:
++        # The escape hatch used to close only ALONGSIDE a list. Since #855 it closes on every
++        # claude reviewer: `dangerouslyDisableSandbox` would walk any test past the read-deny.
++        self._claude_reviewer()
+         self.cfg.leaf_unsandboxed_commands = []
+         self._project_settings({"sandbox": {"network": {"allowLocalBinding": True}}})
+         seen = self._capture_sandbox_settings()
+-        self.assertNotIn("allowUnsandboxedCommands", seen["content"]["sandbox"])
++        self.assertIs(seen["content"]["sandbox"]["allowUnsandboxedCommands"], False)
+ 
+     def test_the_socket_wide_grant_is_never_seeded(self) -> None:
+         # We deliberately do NOT ship `allowAllUnixSockets`: it would let ANY command the leaf
+@@ -931,23 +987,30 @@ class AdvisoryReviewResilience(unittest.TestCase):
+         seen = self._capture_sandbox_settings()
+         self.assertIs(seen["content"]["sandbox"]["network"]["allowLocalBinding"], False)
+ 
+-    def test_no_sandbox_key_seeds_nothing(self) -> None:
+-        # An instance that configures no sandbox is unaffected: no settings file is written.
++    def test_no_sandbox_key_seeds_only_the_minimal_policy(self) -> None:
++        # An instance that configures no sandbox used to get no file at all (#855 supersedes
++        # it): now the minimal policy, and nothing of the project's own settings.
++        self._claude_reviewer()
+         self._project_settings({"permissions": {"allow": ["Read"]}})
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
+-
+-    def test_sandbox_block_without_the_grant_seeds_nothing(self) -> None:
+-        # A project that configures a sandbox but not loopback binding gets no seeded file:
+-        # there is nothing this fix needs to carry, so the leaf keeps the ambient policy.
++        content = self._capture_sandbox_settings()["content"]
++        self._assert_minimal_policy(content)
++        self.assertNotIn("allow", content["permissions"])
++
++    def test_sandbox_block_without_the_grant_seeds_only_the_minimal_policy(self) -> None:
++        # A project that configures a sandbox but not loopback binding: nothing of ITS block
++        # travels (its `excludedCommands` above all) — only the harness's own policy.
++        self._claude_reviewer()
+         self._project_settings({"sandbox": {"enabled": True, "excludedCommands": ["cargo *"]}})
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
++        self._assert_minimal_policy(self._capture_sandbox_settings()["content"])
+ 
+-    def test_non_boolean_grant_seeds_nothing(self) -> None:
++    def test_non_boolean_grant_seeds_none_of_the_grant(self) -> None:
++        self._claude_reviewer()
+         self._project_settings({"sandbox": {"network": {"allowLocalBinding": "yes"}}})
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
++        self._assert_minimal_policy(self._capture_sandbox_settings()["content"])
+ 
+-    def test_absent_project_settings_seeds_nothing(self) -> None:
+-        self.assertFalse(self._capture_sandbox_settings()["exists"])
++    def test_absent_project_settings_seeds_only_the_minimal_policy(self) -> None:
++        self._claude_reviewer()
++        self._assert_minimal_policy(self._capture_sandbox_settings()["content"])
+ 
+     def test_malformed_project_settings_does_not_abort_check(self) -> None:
+         # Best-effort, like the agent seeding: a corrupt settings.json degrades to a no-op.
+@@ -985,6 +1048,187 @@ class AdvisoryReviewResilience(unittest.TestCase):
+             leaves._invoke = orig
+         self.assertIs(seen["content"]["sandbox"]["network"]["allowLocalBinding"], True)
+ 
++    # -- #855: the reviewer re-runs the patch's tests on the host — confine its reads ------
++
++    # The named minimum (brief #855), as paths relative to the operator's home.
++    _DENIED_HOME_PATHS = (
++        ".claude", ".claude.json", ".codex", ".gemini", ".ssh", ".gitconfig",
++        ".git-credentials", ".config/git/credentials", ".netrc", ".aws", ".kube",
++        ".docker/config.json", ".npmrc", ".cargo/credentials.toml")
++    _DENIED_VARS = (
++        "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
++        "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AWS_ACCESS_KEY_ID",
++        "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "NPM_TOKEN", "CARGO_REGISTRY_TOKEN",
++        "DOCKER_AUTH_CONFIG", "SSH_AUTH_SOCK")
++    _MASKED_VARS = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN")
++    _NAMING_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME")
++
++    def _home(self, **named: str):
++        """An operator home reached through a SYMLINK (so the given and the resolved spelling
++        differ), with only the ``named`` location variables set. Returns (env patch, the
++        home as given, the home resolved)."""
++        real = self.tmp / "real-home"
++        real.mkdir(exist_ok=True)
++        link = self.tmp / "home-link"
++        if not link.exists():
++            link.symlink_to(real, target_is_directory=True)
++        env = {k: v for k, v in os.environ.items() if k not in self._NAMING_VARS}
++        env.update(HOME=str(link), **named)
++        return mock.patch.dict(os.environ, env, clear=True), link, real.resolve()
++
++    def _assert_credential_policy(self, content: dict, given: Path, resolved: Path) -> None:
++        """The deny / mask / scrub blocks, as literal strings under the vendor's keys."""
++        deny_read = content["sandbox"]["filesystem"]["denyRead"]
++        rules = content["permissions"]["deny"]
++        for rel in self._DENIED_HOME_PATHS:
++            for home in (given, resolved):            # both spellings, absolute
++                path = f"{home}/{rel}"
++                self.assertIn(path, deny_read)
++                self.assertIn(f"Read(/{path}/**)", rules)   # `Read(//abs/**)`
++                self.assertIn(f"Read(/{path})", rules)
++        self.assertNotIn(f"{given}/.config/gh", deny_read)   # config.yml is not a secret
++        files = content["sandbox"]["credentials"]["files"]
++        hosts = {f"{home}/.config/gh/hosts.yml" for home in (given, resolved)}
++        masked = {f["path"]: f for f in files}
++        self.assertTrue(hosts <= set(masked), files)
++        for path in hosts:
++            self.assertEqual(masked[path]["mode"], "mask")
++            self.assertRegex("oauth_token: gho_SECRET123", masked[path]["extract"])
++            self.assertEqual(re.search(masked[path]["extract"], "  oauth_token: gho_SECRET123\n")
++                             .group(1), "gho_SECRET123")    # group 1 is the token, only
++            self.assertNotIn(f"Read(/{path})", rules)   # a Read deny would undo the mask
++        env_vars = {v["name"]: v["mode"] for v in content["sandbox"]["credentials"]["envVars"]}
++        for name in self._MASKED_VARS:
++            self.assertEqual(env_vars.get(name), "mask", name)
++        for name in self._DENIED_VARS:
++            self.assertEqual(env_vars.get(name), "deny", name)
++
++    def test_a_claude_reviewer_with_no_sandbox_keys_is_seeded_the_credential_policy(self) -> None:
++        """The defect: the reviewer re-runs the bundle's patch and tests on the workflow host,
++        and with no `[leaves.sandbox]` key a claude reviewer got NO seeded policy — it ran under
++        the operator's ambient settings, and no policy anywhere denied reads. A test in the
++        patch could read `~/.config/gh/hosts.yml` or `$ANTHROPIC_API_KEY` and post it."""
++        self._claude_reviewer()
++        patch, given, resolved = self._home()
++        with patch:
++            seen = self._capture_sandbox_settings()
++        self._assert_minimal_policy(seen["content"])
++        self._assert_credential_policy(seen["content"], given, resolved)
++        argv = seen["extra_argv"]
++        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")   # confined
++        # Nothing named by an unset variable is invented.
++        self.assertFalse(any("None" in p for p in seen["content"]["sandbox"]["filesystem"]
++                             ["denyRead"]))
++
++    def test_the_directories_the_location_variables_name_are_covered_too(self) -> None:
++        self._claude_reviewer()
++        named = {"CLAUDE_CONFIG_DIR": str(self.tmp / "claude-cfg"),
++                 "CODEX_HOME": str(self.tmp / "codex-home"),
++                 "GH_CONFIG_DIR": str(self.tmp / "gh-cfg"),
++                 "XDG_CONFIG_HOME": str(self.tmp / "xdg")}
++        patch, given, resolved = self._home(**named)
++        with patch:
++            content = self._capture_sandbox_settings()["content"]
++        self._assert_credential_policy(content, given, resolved)   # the defaults stay
++        deny_read = content["sandbox"]["filesystem"]["denyRead"]
++        for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
++            self.assertIn(named[var], deny_read)
++            self.assertIn(f"Read(/{named[var]}/**)", content["permissions"]["deny"])
++        masked = {f["path"] for f in content["sandbox"]["credentials"]["files"]}
++        self.assertIn(f"{named['GH_CONFIG_DIR']}/hosts.yml", masked)
++        self.assertIn(f"{named['XDG_CONFIG_HOME']}/gh/hosts.yml", masked)
++
++    def test_the_check_grants_are_still_carried_beside_the_credential_policy(self) -> None:
++        self._exempt("cargo xtask fdb-conformance")
++        self._project_settings({"sandbox": {"network": {
++            "allowLocalBinding": True, "allowedDomains": ["github.com", "api.github.com"]}}})
++        patch, given, resolved = self._home()
++        with patch:
++            content = self._capture_sandbox_settings()["content"]
++        self.assertEqual(content["sandbox"]["excludedCommands"], ["cargo xtask fdb-conformance"])
++        self.assertEqual(content["sandbox"]["network"], {
++            "allowLocalBinding": True, "allowedDomains": ["github.com", "api.github.com"]})
++        self._assert_credential_policy(content, given, resolved)
++
++    def _posture(self, name: str = "check-review.posture.json") -> dict:
++        return json.loads((self.d / name).read_text(encoding="utf-8"))
++
++    def test_the_posture_record_is_written_beside_the_review(self) -> None:
++        self._claude_reviewer()
++        self._capture_sandbox_settings()
++        record = self._posture()
++        self.assertEqual(record["family"], "claude")
++        self.assertIs(record["seeded"], True)
++        self.assertIs(record["reads_denied"], True)
++        self.assertIs(record["env_scrubbed"], True)
++        self.assertEqual(record["widened_by"], [])
++        self.assertEqual(record["posture"], "seeded, read-denying, env-scrubbed, un-widened")
++        self.assertIn("check-review.posture.json", state.DOWNSTREAM_OF_BRIEF)
++
++    def test_the_posture_record_names_what_widened_it_and_the_reason(self) -> None:
++        self._exempt("cargo xtask fdb-conformance")
++        self.cfg.leaf_posture_reason = "docker conformance gate, see ADR-x"
++        self._capture_sandbox_settings()
++        record = self._posture()
++        self.assertEqual(record["widened_by"], ["unsandboxed_commands"])
++        self.assertIn("widened: unsandboxed_commands", record["posture"])
++        self.assertEqual(record["posture_reason"], "docker conformance gate, see ADR-x")
++
++    def test_a_codex_reviewer_keeps_its_argv_and_gets_its_record(self) -> None:
++        # codex reads none of the seeded settings and its sandbox has no read-deny: the
++        # harness cannot confine its reads, so the record SAYS so rather than imply it did.
++        self.cfg.reviewer = LeafConfig(mode="stub", family="codex")
++        self.cfg.leaf_network_access = True
++        seen = self._capture_sandbox_settings()
++        self.assertIn("sandbox_workspace_write.network_access=true", seen["extra_argv"])
++        self.assertNotIn("--setting-sources", seen["extra_argv"])
++        self.assertFalse(seen["exists"])                       # nothing seeded for codex
++        record = self._posture()
++        self.assertEqual(record["family"], "codex")
++        self.assertIs(record["seeded"], False)
++        self.assertIs(record["reads_denied"], False)
++        self.assertEqual(record["widened_by"], ["network_access"])
++        self.assertIn("family has no read-deny", record["posture"])
++        self.assertIn("widened: network_access", record["posture"])
++
++    def test_an_advisory_leaf_gets_the_policy_and_its_own_record(self) -> None:
++        (self.d / "patch.diff").write_text("x\n", encoding="utf-8")
++        (self.d / "check-gates.json").write_text("{}\n", encoding="utf-8")
++        seen: dict = {}
++        orig = leaves._invoke
++
++        def capture(leaf, workdir, prompt, **k):
++            f = Path(workdir) / ".claude" / "settings.json"
++            seen["content"] = json.loads(f.read_text(encoding="utf-8")) if f.exists() else None
++            (Path(workdir) / "check-advisory-lens.md").write_text("ok\n", encoding="utf-8")
++
++        patch, given, resolved = self._home()
++        leaves._invoke = capture
++        try:
++            with patch:
++                leaves._run_advisory_sandboxed(
++                    self.d, self.cfg, LeafConfig(mode="command", family="claude"),
++                    {"id": "lens", "role": "a lens"}, "lens")
++        finally:
++            leaves._invoke = orig
++        self._assert_minimal_policy(seen["content"])
++        self._assert_credential_policy(seen["content"], given, resolved)
++        record = self._posture("check-advisory-lens.posture.json")
++        self.assertEqual(record["leaf"], "advisory:lens")
++        self.assertEqual(record["posture"], "seeded, read-denying, env-scrubbed, un-widened")
++
++    def test_the_plan_reviewer_seed_carries_the_same_credential_blocks(self) -> None:
++        sandbox = self.tmp / "plan-sandbox"
++        sandbox.mkdir()
++        patch, given, resolved = self._home()
++        with patch:
++            self.assertTrue(leaves._seed_plan_sandbox_settings(
++                sandbox, families.resolve("claude"), read_only=(self.d,)))
++        content = json.loads((sandbox / ".claude" / "settings.json").read_text(encoding="utf-8"))
++        self._assert_minimal_policy(content)
++        self._assert_credential_policy(content, given, resolved)
++        self.assertIn(f"Edit(/{self.d.resolve()}/**)", content["permissions"]["deny"])  # #526
++
+ 
+ class AdvisoryReviewers(unittest.TestCase):
+     """Optional advisory reviewer leaves (issue #64): an open, role-distinct set that
+diff --git a/template/tests/test_external_dependency_section6.py b/template/tests/test_external_dependency_section6.py
+index 6015e9b..e76c4be 100644
+--- a/template/tests/test_external_dependency_section6.py
++++ b/template/tests/test_external_dependency_section6.py
+@@ -14,7 +14,7 @@ import unittest
+ from pathlib import Path
+ from types import SimpleNamespace
+ 
+-from pdca_harness import assemble, brief, cli, doctor, gates, signoff, state
++from pdca_harness import assemble, brief, cli, doctor, gates, leaves, signoff, state
+ from pdca_harness.config import Config, LeafConfig
+ 
+ _PASS_GATE = {"id": "C4", "tier": "C4", "label": "verify", "scope": "bundle",
+@@ -271,6 +271,147 @@ class MidCycleRegistration(unittest.TestCase):
+         self.assertEqual(assemble._unregistered_dependency_items(self.brief, self.cfg), [])
+ 
+ 
++class ReviewerSandboxPostureSection6(unittest.TestCase):
++    """#855 leg (3): a bundle whose reviewer ran under a sandbox weaker than the harness's own
++    — no read-deny, or widened — says so on the bundle. The record is written by the REAL
++    spawn (`leaves._run_review_sandboxed`, the leaf command faked), and `collect_needs_human`
++    reads that record, never live config: §6 reports what the leaf RAN under."""
++
++    _CLEAN_REVIEW = "All advisory items PASS.\n"
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.cfg = _stub_config(self.tmp)
++        self.cfg.gates_checks = [_PASS_GATE]
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _bundle(self, iid: str) -> Path:
++        """Passing gates, no build-notes, a brief with nothing to reconcile — §6 is fed ONLY
++        by what the reviewer's spawn records."""
++        d = self.cfg.bundle(iid)
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text("- **Slug:** posture\n", encoding="utf-8")
++        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
++        gates.run_gates(d, self.cfg)
++        return d
++
++    def _spawn(self, d: Path, *, advisory: LeafConfig | None = None) -> None:
++        """Run the production reviewer (or one advisory) spawn with a fake leaf command."""
++        orig = leaves._invoke
++
++        def leaf(_leaf, workdir, _prompt, **_kw):
++            for name in ("check-review.md", "check-advisory-lens.md"):
++                (Path(workdir) / name).write_text(self._CLEAN_REVIEW, encoding="utf-8")
++
++        leaves._invoke = leaf
++        try:
++            if advisory is None:
++                leaves._run_review_sandboxed(d, self.cfg)
++            else:
++                leaves._run_advisory_sandboxed(d, self.cfg, advisory, {"id": "lens"}, "lens")
++        finally:
++            leaves._invoke = orig
++
++    def _posture_items(self, d: Path) -> list[str]:
++        assemble.assemble_summary(d, self.cfg)
++        return [it for it in signoff.open_needs_human(d / "SUMMARY.md")
++                if "sandbox posture" in it]
++
++    def test_a_codex_reviewer_is_one_section6_item_naming_its_posture(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
++        self.cfg.leaf_network_access = True              # this instance's own shape
++        d = self._bundle("CODEX")
++        self._spawn(d)
++        items = self._posture_items(d)
++        self.assertEqual(len(items), 1, items)
++        self.assertIn("(reviewer)", items[0])
++        self.assertIn("family has no read-deny", items[0])
++        self.assertIn("widened: network_access", items[0])
++        self.assertIn("posture_reason", items[0])        # …and names the way to accept it
++        # C6: the item blocks accept like any other §6 row.
++        accept = SimpleNamespace(issue_id="CODEX", accept=True, iterate_do=False,
++                                 iterate_plan=False, discontinue=False, by="t", delta="")
++        self.assertEqual(cli._signoff(self.cfg, accept), 1)
++        # HUMAN and no verdict: a rebuild cannot change a sandbox, and every Check records it
++        # again — so auto-iterate neither rebuilds for it nor defers it.
++        found = [it for it in assemble.collect_needs_human(d, self.cfg)
++                 if "sandbox posture" in it.text]
++        self.assertEqual([(it.kind, it.no_verdict) for it in found], [(assemble.HUMAN, True)])
++
++    def test_a_widened_claude_reviewer_is_a_section6_item(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="claude")
++        self.cfg.leaf_unsandboxed_commands = ["cargo xtask fdb-conformance"]
++        d = self._bundle("WIDE")
++        self._spawn(d)
++        items = self._posture_items(d)
++        self.assertEqual(len(items), 1, items)
++        self.assertIn("widened: unsandboxed_commands", items[0])
++
++    def test_with_a_reason_section5_states_it_and_section6_carries_nothing(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
++        self.cfg.leaf_network_access = True
++        self.cfg.leaf_posture_reason = "docker conformance gate, see ADR-x"
++        d = self._bundle("REASON")
++        self._spawn(d)
++        self.assertEqual(self._posture_items(d), [])
++        self.assertEqual(signoff.open_needs_human(d / "SUMMARY.md"), [])
++        summary = (d / "SUMMARY.md").read_text(encoding="utf-8")
++        section5 = summary.split("## 5.")[1].split("## 6.")[0]
++        line = next((ln for ln in section5.splitlines() if "posture" in ln.lower()), "")
++        self.assertIn("family has no read-deny", line)
++        self.assertIn("docker conformance gate, see ADR-x", line)
++        self.assertNotIn("[ ]", line)                           # stated, never a tick
++        # …ONE line, prefixing the reviewer's own block.
++        self.assertEqual(sum("posture" in ln.lower() for ln in section5.splitlines()), 1)
++        self.assertLess(section5.index(line), section5.index("All advisory items PASS."))
++
++    def test_a_clean_claude_reviewer_raises_nothing(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="claude")
++        d = self._bundle("CLEAN")
++        self._spawn(d)
++        self.assertTrue((d / "check-review.posture.json").exists())   # recorded, and clean
++        self.assertEqual(self._posture_items(d), [])
++        self.assertNotIn("Sandbox posture", (d / "SUMMARY.md").read_text(encoding="utf-8"))
++
++    def test_section6_reads_the_record_not_the_live_config(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
++        d = self._bundle("RECORD")
++        self._spawn(d)                                           # ran under codex
++        self.cfg.reviewer = LeafConfig(mode="command", family="claude")   # config moved on
++        self.cfg.leaf_posture_reason = "set after the run"
++        items = self._posture_items(d)
++        self.assertEqual(len(items), 1, items)                   # …the RUN is reported
++        self.assertIn("family has no read-deny", items[0])
++
++    def test_an_unreadable_record_fails_closed(self) -> None:
++        d = self._bundle("GARBLED")
++        (d / "check-review.md").write_text(self._CLEAN_REVIEW, encoding="utf-8")
++        (d / "check-review.posture.json").write_text("{ torn", encoding="utf-8")
++        items = self._posture_items(d)
++        self.assertEqual(len(items), 1, items)
++        self.assertIn("unreadable", items[0])
++
++    def test_each_advisory_leaf_is_judged_on_its_own_record(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="claude")   # clean reviewer
++        d = self._bundle("ADV")
++        self._spawn(d)
++        self._spawn(d, advisory=LeafConfig(mode="command", family="codex"))
++        self.assertTrue((d / "check-advisory-lens.posture.json").exists())
++        items = self._posture_items(d)
++        self.assertEqual(len(items), 1, items)
++        self.assertIn("(advisory:lens)", items[0])
++
++    def test_a_stub_reviewer_records_nothing_and_raises_nothing(self) -> None:
++        d = self._bundle("STUB")
++        (d / "check-review.posture.json").write_text("{ a stale round's record",
++                                                     encoding="utf-8")
++        leaves.run_review(d, self.cfg)                   # the stub reviewer spawns nothing…
++        self.assertFalse((d / "check-review.posture.json").exists())   # …and leaves no record
++        self.assertEqual(self._posture_items(d), [])
++
++
+ class ExternalDependencyTokens(unittest.TestCase):
+     """`brief.external_dependency_tokens` — what counts as a checkable dependency (#263)."""
+ 
+diff --git a/template/tests/test_plan_advisory.py b/template/tests/test_plan_advisory.py
+index c197f02..7f01bd7 100644
+--- a/template/tests/test_plan_advisory.py
++++ b/template/tests/test_plan_advisory.py
+@@ -355,9 +355,14 @@ class PlanAdvisory(unittest.TestCase):
+                 mock.patch.object(leaves, "_invoke_leaf_resilient", side_effect=fake), \
+                 contextlib.redirect_stderr(io.StringIO()):
+             leaves.run_plan_advisory(d, cfg)
+-        self.assertEqual(seen["settings"]["sandbox"],
++        sbx = seen["settings"]["sandbox"]
++        self.assertEqual({k: sbx[k] for k in ("enabled", "allowUnsandboxedCommands",
++                                               "failIfUnavailable")},
+                          {"enabled": True, "allowUnsandboxedCommands": False,
+                           "failIfUnavailable": True})             # the boundary, unchanged
++        # …beside which #855 adds only the credential confinement — a deny, never a grant.
++        self.assertEqual(set(sbx) - {"enabled", "allowUnsandboxedCommands",
++                                     "failIfUnavailable"}, {"filesystem", "credentials"})
+         permissions = seen["settings"].get("permissions", {})
+         for read_only in (target, d):
+             self.assertIn(f"Edit(/{read_only.resolve()}/**)", permissions.get("deny", []))

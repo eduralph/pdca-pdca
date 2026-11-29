@@ -1,0 +1,27 @@
+# Adversarial review: issue_935 (seeded sandbox policy denies credential reads and env), round 6
+
+**Verdict: I could not refute the fix.** The red→green holds, the tests run production code, and the four round-5 sign-off items are each fixed and tested. Two items are left for the human. Neither is a credential leak.
+
+## Evidence I re-ran
+
+- **The red→green holds.** I copied `template/` into scratch and swapped in the pre-fix `leaves.py` (`git show HEAD:…`). The patched tests then fail on the old code: 80+ failures and subtest failures across `test_driver_slice.py` and `test_plan_advisory.py`. That includes the round-5 tests: `~`/`$HOME` values (`test_driver_slice.py:812`), links to `/` and to the home (`:943`), and a deny-build failure that is not an OSError (`:1755`, `test_plan_advisory.py:488`). On the patched target, the seed tests pass: 55 in `test_driver_slice` (filtered) and 35 in `test_plan_advisory`.
+- **The tests run production code, not a copy.** The Check tests go through the sandboxed reviewer (`_capture_sandbox_settings`, `test_driver_slice.py:563`, which reaches `_seed_sandbox_settings`). The plan tests go through `leaves.run_plan_advisory`. The only mirrored logic is `_as_written` (`test_driver_slice.py:726`). It is a fixed regex taken from the spec, not a call into `_rule_path`, so a wrong rewrite in production would still fail it.
+- **The C5 "pass" in `check-gates.json` proves nothing.** The gate log says "patch adds no new test file — nothing to assert". The tests were appended to existing files, so the gate looked at nothing. The point above is my own check of what C5 claims. This is not a defect in the fix.
+
+## Attacks that did not land
+
+- **A credential variable set to `/dev/null`** (`KUBECONFIG`, `NPM_CONFIG_USERCONFIG` or `AWS_CONFIG_FILE`; a common way to switch a config file off). This does put `/dev/null` in `denyRead` and writes `Read(//dev/null)` (probe against `_deny_credentials`, `leaves.py:3507`). I checked the installed Claude Code 2.1.325 bundle. The Linux sandbox denies a file by `--ro-bind /dev/null <file>`. But it mounts `--dev /dev` (and `--proc /proc`) after all the deny mounts, so the fresh `/dev` covers that bind. No harm today; it relies on the vendor's mount order.
+- **The deny-build fallback** (`leaves.py:3824`, `:3901`). The broad `except` catches the failure, writes no file, and withholds the flag, as the docstrings say. The leaf then runs with no credential deny. The brief puts refuse-on-seed-failure in #936.
+- **A `.claude.json` inside `$CLAUDE_CONFIG_DIR`.** The CLI keeps its global file there when the variable is set (2.1.325: `CLAUDE_CONFIG_DIR || home` + `.claude.json`). It is denied whole to the commands, and to the Read tool through "every entry there now" (`leaves.py:3390`).
+- **Scale on this host.** The real seed builds in 0.01 s: 28 `denyRead` entries, 900 Read rules (837 of them under `projects/`, for 834 session folders), and a 70 KB file.
+- **Other cases I tried:** `HOME=/`, an empty or relative `HOME`, and a `$VAR` value with `~` or `${HOME}` (`leaves.py:3339`). Also a nested or sibling config dir, and a projects folder linked to `/`. None reached the leaf's own `tool-results` path, and none dropped a listed credential location.
+
+## Findings
+
+- NEEDS-HUMAN [human] — `leaves.py:3307` (the guard in `_linked_out`, applied at `:3563`). The guard skips a link target only when it is `/` or holds a home. A link in a denied directory to any other broad directory is still denied whole, both in `denyRead` and as `Read(//…/**)`. Probe: `~/.ssh/t -> <dir holding the leaf's cwd>` (in practice `/tmp`) puts that directory in `denyRead` and writes a Read rule for it. The leaf then loses its own `brief.md`, `patch.diff` and reviewer repo copy, for both its commands and its Read tool. The function's own docstring gives "the inputs in its cwd" as the reason for the guard. The same applies to a link to `/usr` or to the target's parent. It fails closed (nothing leaks) and is rare in the listed directories, so it is better as a follow-up than another round. **Separately**, the round-5 sign-off asked to skip "an ancestor of a home/config dir". The patch skips home-holders only. It denies a directory holding a `$CLAUDE_CONFIG_DIR` that sits outside every home, and says why in the docstring at `:3276`. Probe: `~/.ssh/d -> /data` with `CLAUDE_CONFIG_DIR=/data/profiles/work` puts `/data` whole in `denyRead`, while the active profile's `projects` stays clear of every Read rule. I agree with the builder: skipping the link would leave the sibling profiles readable. But it departs from the sign-off text, so the human should confirm it.
+- NEEDS-HUMAN [human] — criterion (h) is not run, so the verdict on enforcement is provisional (I cannot run a live `claude -p` leaf here). Points for that run, from the installed 2.1.325 bundle:
+  1. The brief's live evidence is from 2.1.322, but this host now has 2.1.325, and the sandbox code differs. Run (h) on the version that will actually be used.
+  2. Even if `Read(//proc/**)` (`leaves.py:3114`) is merged into the sandbox's read deny, `--proc /proc` is mounted after the deny mounts, so `readlink /proc/self/exe` should still work.
+  3. The open risk is a different one. On Linux the CLI expands a glob `denyRead` entry each time a command starts. If `/proc/**` and the `projects/*/*.jsonl` rules arrive as globs, every sandboxed command would walk `/proc` and 834 project folders before it runs. Time a trivial sandboxed command during (h).
+
+<!-- pdca:leaf-complete -->

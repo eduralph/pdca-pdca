@@ -1,0 +1,1416 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index e7f2660..6e1635c 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -31,8 +31,19 @@ argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "acceptEdits"
+ Wyrd gives the builder the full tool set, `Bash` included — a Rust build needs
+ `cargo` — and enforces STOP discipline **mechanically** rather than by trust: the
+ rendered `.claude/hooks/builder_guard.py` PreToolUse hook (kept by
+-`ship_merge_guard = true` at render) refuses any `gh pr ready` or `gh pr merge`
+-the builder or publisher leaf attempts, and the role prompt ends at the commit.
++`ship_merge_guard = true` at render) lets the builder and publisher leaves run only
++an allow-list of `gh` calls — reads (`pr view|list|checks|diff|status`,
++`issue view|list|status`, `api` GET, `run view|list|watch`, `search`, …), `pr` and
++`issue comment`, and `pr create` with `--draft` — and refuses every other `gh` call:
++ready, merge, approve, secrets, releases, workflows, repository settings. The role
++prompt ends at the commit. `git` is not judged: pushes to protected branches are the
++host's to refuse (branch protection, a token that cannot write them). The hook reads
++the Bash command text, so it does not see `gh` started through `find -exec`, `xargs`,
++`flock -c`, `env -S`, `source`, a script, an alias or function, `python -c`, a
++command word built at run time, or a symlink with another name. A non-claude leaf
++gets the driver's `gh` PATH shim instead, which sees the real arguments and misses
++only an absolute path to the real `gh` binary. `gh pr comment` stays allowed, so a
++host that merges on a comment command (`/merge`, `bors r+`) is reachable.
+ A project that can narrow `--allowedTools` further (say, `Bash(git *)` and
+ `Bash(python3 *)` for a Python target) should — but the hook is what holds when
+ the tool list can't. STOP discipline ([step 03](03-plan.md)) is enforced by what
+diff --git a/template/.claude/agents/publisher.md.jinja b/template/.claude/agents/publisher.md.jinja
+index f1ee106..844e256 100644
+--- a/template/.claude/agents/publisher.md.jinja
++++ b/template/.claude/agents/publisher.md.jinja
+@@ -15,8 +15,11 @@ hooks:
+       hooks:
+         - type: command
+           # Defense in depth: the publisher writes files, the driver pushes — but
+-          # block `gh pr ready` / `gh pr merge` here too. Rooted at the project dir
+-          # (the leaf's Bash cwd is the project root).
++          # the hook still allows only gh reads (api GET only), pr/issue comment and
++          # `gh pr create --draft`, and blocks every other gh call. git is not judged
++          # (protected branches are the host's to refuse); gh started through xargs,
++          # a script or an alias is not seen. Rooted at the project dir (the leaf's
++          # Bash cwd is the project root).
+           command: python3 "$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py"
+ {% endif %}
+ ---
+diff --git a/template/.claude/hooks/builder_guard.py b/template/.claude/hooks/builder_guard.py
+index 87b6686..e14b4fc 100644
+--- a/template/.claude/hooks/builder_guard.py
++++ b/template/.claude/hooks/builder_guard.py
+@@ -1,101 +1,701 @@
+ #!/usr/bin/env python3
+-"""PreToolUse guard for the builder subagent — enforces the STOP discipline.
+-
+-The Do beat MAY push to a feature/draft branch and open a draft PR (useful for
+-CI), but MUST NOT mark a PR ready or merge it — that is the human's Check
+-sign-off step (docs 01/03 §STOP discipline). This is enforced mechanically here
+-rather than asked of the model: scoped to the builder subagent via a PreToolUse
+-hook, so the human and the driver's accept step can still mark PRs ready.
+-
+-Protocol (Claude Code hooks): read the tool call as JSON on stdin; exit 0 to
+-allow, exit 2 to block (stderr is shown to the model). Compound commands are
+-split on shell operators and every segment must pass — matching how Claude Code
+-itself evaluates Bash permission rules.
+-
+-Second protocol (vendor-neutral, used by pdca_harness.guard's `gh` PATH shim so
+-non-claude builders get the SAME single-sourced rules):
+-``builder_guard.py --command "<command line>"`` — exit 0 to allow, 2 to block.
++"""PreToolUse guard for the builder and publisher leaves: the STOP discipline.
++
++A leaf MAY push a feature branch and open a DRAFT PR. Marking a PR ready, merging,
++approving, and changing the repository's settings, secrets, releases or workflows are
++the human's, at Check sign-off (AGENTS.md §STOP discipline). This hook is a backstop
++against a CONFUSED model, not a boundary against an adversary: the real controls are
++the host's branch protection and a token that cannot write protected branches.
++
++It judges `gh` and nothing else, against an allow-list. Every other `gh` call is blocked:
++  gh pr create                                 only with --draft, -d or --draft=true
++  gh pr view|list|checks|diff|comment|status   gh issue view|list|comment|status
++  gh api                                       GET only: no -X/--method other than GET,
++                                               and no -f, -F, --field, --raw-field or
++                                               --input, in any spelling
++  gh auth status · repo view · run view|list|watch · search … · release view|list
++  gh label list · help … · bare gh, gh --version, gh --help
++Before the verb only -R/--repo <v> and --help are accepted; an unknown verb (a gh
++alias) is blocked. `git` is not judged: every git command passes, pushes to protected
++branches included. Refusing those is the host's job (branch protection, a token that
++cannot write them).
++
++The text modes (the Claude Code JSON on stdin, and ``--command "<line>"``) read the
++shell line as bash does: every command of a compound line (; && || | & newline, and
++reserved words such as if, do, ! and coproc; quotes, $'…' escapes and # comments
++respected), past leading VAR=value and a[i]=value assignments and redirections; the
++wrappers timeout, time, nice, nohup, stdbuf, env, setsid, ionice, command and exec with
++their options (an option the hook cannot read, followed by a word naming gh, blocks);
++the -c string of sh/bash/dash/zsh/ksh; the words of eval (after --); a command word
++given as a path (/usr/bin/gh is gh); and the commands inside $(…) and backticks.
++Heredoc bodies are text; a << inside ((…)), $((…)), $[…] or a subscript is a shift, not
++a heredoc. An expansion ($VAR, ${…}, $(…), backticks) is allowed in a gh command only as
++the double-quoted value of --title/-t/--body/-b on pr create, pr comment and issue
++comment, and never "$@" or "${a[@]}", which can make several words. A line that cannot
++be tokenised (an unbalanced quote, a heredoc whose delimiter never comes) and names gh
++is blocked.
++
++Stated limits: the text modes do not see gh started through find -exec, xargs,
++flock -c, env -S, nohup sh script, source / ., a shell reading stdin or a script file,
++aliases and shell functions, python -c or any script, a command word built at run time
++($(which gh) …, "$G" pr merge), or gh via a symlink with another name. On a non-claude
++leaf the gh PATH shim (pdca_harness/guard.py) catches all of these except an absolute
++path to the real gh binary. gh pr comment and gh issue comment are allowed, so a host
++that merges on a comment command (/merge, bors r+) is reachable.
++
++Protocols. Stdin JSON (the Claude Code PreToolUse hook) and ``--command "<line>"``: exit
++0 with EMPTY stdout to allow (Claude Code parses a hook's stdout), exit 2 to block with
++the reason on stderr. ``--argv gh <arg>…`` (the gh shim; the arguments arrive already
++split, so nothing is tokenised): print the allow answer and exit 0, or exit 2. The shim
++runs gh only on that answer, so a hook too old to know --argv fails closed.
+ """
+ 
+ from __future__ import annotations
+ 
++import functools
+ import json
+ import re
+ import sys
+ 
+-# Segments matching these (after stripping leading wrappers) are blocked.
+-BLOCKED = [
+-    re.compile(r"^gh\s+pr\s+ready\b"),
+-    re.compile(r"^gh\s+pr\s+merge\b"),
+-    re.compile(r"^gh\s+pr\s+review\b.*--approve"),
+-]
+-_SEPARATORS = re.compile(r"&&|\|\||;|\|&|\||&|\n")
+-_WRAPPERS = ("timeout", "time", "nice", "nohup", "stdbuf", "env")
+-# A `gh pr` invocation carrying command substitution can't be statically verified —
+-# the substituted text could expand to `ready`/`merge` (e.g. `gh pr $(echo ready)`).
+-# Deny it outright rather than trying to evaluate shell.
+-_GH_PR = re.compile(r"\bgh\s+pr\b")
+-_SUBSTITUTION = re.compile(r"\$\(|`")
+-
+-_BLOCK_MSG = (
+-    "Blocked by the builder STOP discipline: the Do beat must not "
+-    "mark a PR ready or merge it. Push and open a DRAFT PR instead; "
+-    "the ready-mark happens at human Check sign-off (docs 03 §Do)."
+-)
+-_SUBST_MSG = (
+-    "Blocked by the builder STOP discipline: `gh pr` with command substitution "
+-    "cannot be statically verified — write the gh arguments literally."
+-)
+-
+-
+-def _segments(command: str) -> list[str]:
+-    return [s.strip() for s in _SEPARATORS.split(command) if s.strip()]
+-
+-
+-def _strip_wrappers(seg: str) -> str:
+-    parts = seg.split()
+-    while parts and parts[0] in _WRAPPERS:
+-        parts = parts[1:]
+-        # skip a trailing numeric arg to `timeout`/`nice` etc. if present
+-        while parts and parts[0].lstrip("-").replace(".", "").isdigit():
+-            parts = parts[1:]
+-    return " ".join(parts)
++# What --argv prints for an allowed call. The gh shim (pdca_harness/guard.py, _ALLOW)
++# runs gh only on this exact line.
++ALLOW = "pdca-guard: allow"
+ 
++# --- the gh allow-list ---------------------------------------------------------------
+ 
+-def block_reason(command: str) -> str:
+-    """The STOP-discipline violation in ``command``, or "" if it passes."""
+-    for seg in _segments(command):
+-        normalized = _strip_wrappers(seg)
+-        for pat in BLOCKED:
+-            if pat.search(normalized):
+-                return _BLOCK_MSG
+-        if _GH_PR.search(normalized) and _SUBSTITUTION.search(normalized):
+-            return _SUBST_MSG
++# verb -> the sub-verbs allowed (None: any arguments). Everything else is blocked.
++_GH = {
++    "pr": {"create", "view", "list", "checks", "diff", "comment", "status"},
++    "issue": {"view", "list", "comment", "status"},
++    "auth": {"status"},
++    "repo": {"view"},
++    "run": {"view", "list", "watch"},
++    "release": {"view", "list"},
++    "label": {"list"},
++    "search": None,
++    "help": None,
++    "api": None,
++}
++# The commands whose --title/--body value may hold an expansion, and their flags that
++# take a value (gh 2.x), so `--title --draft` is read as a title, as gh reads it.
++_TEXT_CMDS = {("pr", "create"), ("pr", "comment"), ("issue", "comment")}
++_VALUE_LONG = {"--title", "--body", "--body-file", "--base", "--head", "--assignee",
++               "--label", "--milestone", "--project", "--reviewer", "--template",
++               "--recover", "--repo"}
++_VALUE_SHORT = "tbFBHalmprTR"
++_TEXT_EQ = ("--title=", "--body=", "-t=", "-b=")
++
++_WHY = ("A leaf may read with gh, comment, and open a DRAFT PR; ready, merge, approve "
++        "and repository changes are the human's, at Check sign-off (AGENTS.md §STOP "
++        "discipline).")
++_EXPANSION = ("a shell expansion in a gh command cannot be checked, so write the "
++              "arguments literally (an expansion is allowed only as the double-quoted "
++              "value of --title/-t/--body/-b on gh pr create, pr comment and issue comment, "
++              "and never \"$@\" or \"${a[@]}\", which can make several words)")
++_API = ("gh api may only read: no -X/--method other than GET, and no -f/-F/--field/"
++        "--raw-field/--input")
++
++
++def _deny(what: str) -> str:
++    return f"Blocked by the STOP discipline: {what}. {_WHY}"
++
++
++def _gh(args: list[_Word]) -> str:
++    """The reason a `gh` call with these arguments is blocked, or ""."""
++    if [a.text for a in args] == ["--version"]:
++        return ""
++    i = 0
++    while i < len(args):
++        t = args[i].text
++        if t in ("-R", "--repo") and i + 1 < len(args):
++            i += 2
++        elif t.startswith("--repo=") or t == "--help":
++            i += 1
++        else:
++            break
++    if any(a.dynamic for a in args[:i + 2]):            # global flags, verb, sub-verb
++        return _deny(_EXPANSION)
++    if i == len(args):
++        return ""                                       # bare gh, gh --help, gh -R o/r
++    verb, rest, sub = args[i].text, args[i + 1:], ""
++    if verb in _GH and _GH[verb] is not None:
++        sub = rest[0].text if rest else ""
++        rest = rest[1:]
++    if verb not in _GH or (_GH[verb] is not None and sub not in _GH[verb]):
++        name = " ".join(w for w in ("gh", verb, sub) if w)
++        return _deny(f"`{name}` is not on the guard's gh allow-list")
++    if (verb, sub) in _TEXT_CMDS:
++        return _text_args(rest, draft_needed=sub == "create")
++    if any(a.dynamic for a in rest):
++        return _deny(_EXPANSION)
++    return _api(rest) if verb == "api" else ""
++
++
++def _text_args(words: list[_Word], draft_needed: bool) -> str:
++    """pr create / pr comment / issue comment. An expansion only as the double-quoted
++    value of --title/-t/--body/-b, and one word ("$@" is not); pr create only as a
++    draft. Flags are read as gh's pflag reads them: a value flag takes the next word,
++    the last --draft wins."""
++    draft, i = False, 0
++    while i < len(words):
++        w, i = words[i], i + 1
++        t = w.text
++        if w.dynamic:                                   # only `--title="$T"` is left here
++            if w.bare or not w.head.startswith(_TEXT_EQ):
++                return _deny(_EXPANSION)
++            continue
++        if t == "--":
++            if any(x.dynamic for x in words[i:]):
++                return _deny(_EXPANSION)
++            break
++        if t.startswith("--"):
++            name, eq, val = t.partition("=")
++            if name == "--draft":
++                draft = not eq or val == "true"
++            elif name in _VALUE_LONG and not eq and i < len(words):
++                if words[i].dynamic and (name not in ("--title", "--body") or words[i].bare):
++                    return _deny(_EXPANSION)
++                i += 1
++            continue
++        for j in range(1, len(t) if t.startswith("-") else 0):
++            c = t[j]
++            if t[j + 1:j + 2] == "=":                   # -d=false, -t=x
++                if c == "d":
++                    draft = t[j + 2:] == "true"
++                break
++            if c == "d":
++                draft = True
++            elif c in _VALUE_SHORT:
++                if j + 1 == len(t) and i < len(words):  # the value is the next word
++                    if words[i].dynamic and (c not in "tb" or words[i].bare):
++                        return _deny(_EXPANSION)
++                    i += 1
++                break                                   # else the rest of t is the value
++    if draft_needed and not draft:
++        return _deny("`gh pr create` without --draft would open a ready PR; add --draft")
+     return ""
+ 
+ 
+-def _verdict(command: str) -> int:
+-    reason = block_reason(command)
+-    if reason:
+-        print(reason, file=sys.stderr)
+-        return 2
+-    return 0
++def _api(words: list[_Word]) -> str:
++    """gh api: GET only. Every word is looked at, values included, so a flag cannot
++    hide behind another flag's value."""
++    for i, w in enumerate(words):
++        t = w.text
++        nxt = words[i + 1].text if i + 1 < len(words) else ""
++        if t.startswith("--"):
++            name, eq, val = t.partition("=")
++            if name in ("--field", "--raw-field", "--input"):
++                return _deny(_API)
++            if name == "--method" and (val if eq else nxt).upper() != "GET":
++                return _deny(_API)
++            continue
++        for j in range(1, len(t) if t.startswith("-") else 0):
++            c = t[j]
++            if c in "fF":
++                return _deny(_API)
++            if c == "X":                                # -X GET, -XGET, -X=GET
++                v = t[j + 1:]
++                v = v[1:] if v[:1] == "=" and len(v) > 1 else v
++                if (v or nxt).upper() != "GET":
++                    return _deny(_API)
++                break
++            if c in "Hpqt":                             # takes a value: the rest of t
++                break
++    return ""
+ 
+ 
+-def main() -> int:
+-    argv = sys.argv[1:]
+-    if argv and argv[0] == "--command":
+-        # Vendor-neutral CLI mode (the guard.py PATH shim): the command line is
+-        # an argument, no JSON envelope.
+-        return _verdict(argv[1] if len(argv) > 1 else "")
++# --- the shell reader (text modes) ---------------------------------------------------
++
++
++class _Unreadable(Exception):
++    """The line cannot be tokenised (an unbalanced quote or substitution)."""
++
++
++class _Word:
++    """One shell word. ``text``: the word after quote removal, each expansion left as
++    written. ``head``: the text before its first expansion (None: it has none).
++    ``bare``: an expansion can make several words (it sits outside double quotes, or
++    it is "$@"-like)."""
++
++    __slots__ = ("raw", "text", "head", "bare")
++
++    def __init__(self, raw: str, text: str, head: str | None = None, bare: bool = False):
++        self.raw, self.text, self.head, self.bare = raw, text, head, bare
++
++    @property
++    def dynamic(self) -> bool:
++        return self.head is not None
++
++
++_OPS = ("<<<", "<<-", "&>>", "&&", "||", ";;", "|&", "<<", ">>", "<&", ">&", "<>", ">|",
++        "&>", ";", "|", "&", "\n", "(", ")", "<", ">")
++_CONTROL = {"&&", "||", ";;", "|&", ";", "|", "&", "\n", "(", ")"}
++_BREAK = frozenset(" \t\r\n;&|()<>")
++_IO_NUMBER = re.compile(r"\d+(?=[<>])")
++_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
++_PARAM = re.compile(r"[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]")
++# "$@", "${@…}", "${a[@]…}", "${!…}" (and zsh's "${(@)…}", "$a[@]") expand to zero or
++# several words even inside double quotes, so they count as unquoted.
++_SPLAT = re.compile(r"\$(?:@|\{[@!(]|\{?[A-Za-z_][A-Za-z0-9_]*\[@\])")
++# $'…' escapes, decoded as bash decodes them (_ansi_c).
++_ANSI_C = re.compile(r"\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}"
++                     r"|[0-7]{1,3}|c.|.)", re.S)
++_ESCAPES = {"a": "\a", "b": "\b", "e": "\x1b", "E": "\x1b", "f": "\f", "n": "\n", "r": "\r",
++            "t": "\t", "v": "\v", "\\": "\\", "'": "'", '"': '"', "?": "?"}
++
++
++def _lex(s: str, i: int, subs: list, close: bool = False) -> tuple[list, int]:
++    """Tokens of ``s`` from ``i``: ("op", text) or ("word", _Word). With ``close`` it
++    ends after the ``)`` that closes a ``$(``. Each command substitution met on the
++    way is lexed into ``subs``, to be judged as commands of its own."""
++    toks: list = []
++    depth, heredocs = 0, []
++    while i < len(s):
++        c = s[i]
++        if c in " \t\r":
++            i += 1
++        elif s.startswith("\\\n", i):
++            i += 2
++        elif c == "#":                                  # a comment, to the end of the line
++            j = s.find("\n", i)
++            i = len(s) if j < 0 else j
++        elif c == "\n" and heredocs:
++            toks.append(("op", "\n"))
++            i = _heredoc_bodies(s, i + 1, heredocs, subs)
++            heredocs = []
++        elif s.startswith("((", i) and (j := _arith(s, i + 2, subs)) is not None:
++            toks.append(("op", ";"))                    # (( … )), for (( … )): a command
++            i = j                                       # of its own; a << in it is a shift
++        else:
++            m = _IO_NUMBER.match(s, i)
++            if m:
++                i = m.end()                             # the 2 of 2>/dev/null is no word
++            op = next((o for o in _OPS if s.startswith(o, i)), None)
++            if op is None:
++                w, i = _word(s, i, subs)
++                toks.append(("word", w))
++                continue
++            i += len(op)
++            if op == "(":
++                depth += 1
++            elif op == ")":
++                if close and depth == 0:
++                    return toks, i
++                depth -= 1
++            toks.append(("op", op))
++            if op in ("<<", "<<-"):                     # a here-document's delimiter
++                while i < len(s) and s[i] in " \t":
++                    i += 1
++                w, i = _word(s, i, subs)
++                if not w.raw:
++                    raise _Unreadable
++                heredocs.append((w.text, op == "<<-", any(q in w.raw for q in "'\"\\")))
++                toks.append(("word", w))
++    if close:
++        raise _Unreadable                               # $( without its )
++    return toks, i
++
++
++def _heredoc_bodies(s: str, i: int, heredocs: list, subs: list) -> int:
++    """Skip the pending here-document bodies from ``i``: their lines are text, not
++    commands. An unquoted body still runs its substitutions, so those are lexed. A body
++    whose delimiter never comes is read as unreadable: the hook may have taken some
++    other ``<<`` for a here-document, and the lines it would skip could be commands."""
++    for delim, strip_tabs, quoted in heredocs:
++        start = end = i
++        while i < len(s):
++            nl = s.find("\n", i)
++            nl = len(s) if nl < 0 else nl
++            line, end, i = s[i:nl], i, nl + 1
++            if (line.lstrip("\t") if strip_tabs else line) == delim:
++                break
++        else:
++            raise _Unreadable
++        body, k = s[start:end], 0
++        while not quoted and k < len(body):
++            if body[k] == "\\":
++                k += 2
++            elif body[k] in "$`":
++                k = max(_expansion(body, k, subs), k + 1)
++            else:
++                k += 1
++    return min(i, len(s))
++
++
++def _word(s: str, i: int, subs: list) -> tuple[_Word, int]:
++    """The word at ``s[i]`` and the index after it."""
++    start, parts, first, bare = i, [], None, False
++    while i < len(s) and s[i] not in _BREAK:
++        c = s[i]
++        if c == "\\":                                   # \x is x; \<newline> joins lines
++            parts.append(s[i + 1:i + 2].replace("\n", ""))
++            i += 2
++        elif c == "'":
++            j = s.find("'", i + 1)
++            if j < 0:
++                raise _Unreadable
++            parts.append(s[i + 1:j])
++            i = j + 1
++        elif s.startswith("$'", i):                     # $'…' quoting: escapes decoded
++            j = i + 2
++            while j < len(s) and s[j] != "'":
++                j += 2 if s[j] == "\\" else 1
++            if j >= len(s):
++                raise _Unreadable
++            parts.append(_ansi_c(s[i + 2:j]))
++            i = j + 1
++        elif c == '"' or s.startswith('$"', i):
++            i, k, split = _dquote(s, i + (2 if c == "$" else 1), parts, subs)
++            first = k if first is None else first
++            bare = bare or split
++        elif c == "[" and (i == start or _NAME.fullmatch(s, start, i)):
++            # a[1 << 2]=x, and [1 << 2]=x in a=( … ): one word, as bash reads it
++            found: list = []
++            try:
++                j = _matched(s, i + 1, "]", found)
++            except _Unreadable:
++                j = i
++            if s.startswith(("=", "+="), j):            # an assignment's subscript
++                subs.extend(found)
++                parts.append(s[i:j])
++                i = j
++            else:
++                parts.append(c)
++                i += 1
++        else:
++            j = _expansion(s, i, subs) if c in "$`" else i
++            if j > i:
++                first = len(parts) if first is None else first
++                parts.append(s[i:j])
++                bare, i = True, j
++            else:
++                parts.append(c)
++                i += 1
++    head = None if first is None else "".join(parts[:first])
++    return _Word(s[start:i], "".join(parts), head, bare), i
++
++
++def _dquote(s: str, i: int, parts: list, subs: list) -> tuple[int, int | None, bool]:
++    """Read a double-quoted string from just after its opening quote into ``parts``;
++    return the index after the closing quote, the part index of its first expansion,
++    and whether an expansion in it can still make several words ("$@")."""
++    first, split = None, False
++    while i < len(s):
++        c = s[i]
++        if c == '"':
++            return i + 1, first, split
++        if c == "\\" and s[i + 1:i + 2] in ("$", "`", '"', "\\", "\n"):
++            parts.append(s[i + 1].replace("\n", ""))
++            i += 2
++            continue
++        j = _expansion(s, i, subs) if c in "$`" else i
++        if j > i:
++            first = len(parts) if first is None else first
++            split = split or bool(_SPLAT.match(s, i))
++            parts.append(s[i:j])
++            i = j
++        else:
++            parts.append(c)
++            i += 1
++    raise _Unreadable
++
++
++def _expansion(s: str, i: int, subs: list) -> int:
++    """The end of the expansion at ``s[i]`` ($… or a backtick), or ``i`` when the ``$``
++    is literal. A command substitution is lexed into ``subs``."""
++    if s[i] == "`":
++        j = i + 1
++        while j < len(s) and s[j] != "`":
++            j += 2 if s[j] == "\\" else 1
++        if j >= len(s):
++            raise _Unreadable
++        toks, _ = _lex(re.sub(r"\\([$`\\])", r"\1", s[i + 1:j]), 0, subs)
++        subs.append(toks)
++        return j + 1
++    if s.startswith("$((", i):                          # $(( … )), unless bash reads it
++        j = _arith(s, i + 3, subs)                      # as $( ( … ) … )
++        if j is not None:
++            return j
++    if s.startswith("$(", i):
++        toks, j = _lex(s, i + 2, subs, close=True)
++        subs.append(toks)
++        return j
++    if s.startswith("$[", i):                           # $[ … ]: old-style arithmetic
++        return _matched(s, i + 2, "]", subs)
++    if s.startswith("${", i):
++        j = i + 2
++        while j < len(s) and s[j] != "}":
++            if s[j] == "\\":
++                j += 2
++            elif s[j] == '"':
++                j = _dquote(s, j + 1, [], subs)[0]
++            elif s[j] in "$`":
++                j = max(_expansion(s, j, subs), j + 1)
++            else:
++                j += 1
++        if j >= len(s):
++            raise _Unreadable
++        return j + 1
++    m = _PARAM.match(s, i + 1)
++    return m.end() if m else i
++
++
++def _matched(s: str, i: int, close: str, subs: list) -> int:
++    """The index after the ``close`` that ends the bracket pair opened just before
++    ``s[i]``, as bash reads ``((…))``, ``$[…]`` and an assignment's subscript. The
++    substitutions inside are added to ``subs``."""
++    pair = _pair(s, i, close)
++    if pair is None:
++        raise _Unreadable
++    subs.extend(pair[1])
++    return pair[0]
++
++
++@functools.lru_cache(maxsize=None)
++def _pair(s: str, i: int, close: str) -> tuple[int, tuple] | None:
++    """_matched's reading (nesting, quotes and expansions respected): the end and the
++    substitutions, or None when the pair never closes. Cached, so each pair is read
++    once and nested or repeated pairs cost linear time."""
++    opener, found = "[" if close == "]" else "(", []
++    try:
++        while i < len(s) and s[i] != close:
++            c = s[i]
++            if c == "\\":
++                i += 2
++            elif c == "'":
++                j = s.find("'", i + 1)
++                if j < 0:
++                    return None
++                i = j + 1
++            elif c == '"':
++                i = _dquote(s, i + 1, [], found)[0]
++            elif c in "$`":
++                i = max(_expansion(s, i, found), i + 1)
++            elif c == opener:
++                i = _matched(s, i + 1, close, found)
++            else:
++                i += 1
++    except _Unreadable:
++        return None
++    return (i + 1, tuple(found)) if i < len(s) else None
++
++
++def _arith(s: str, i: int, subs: list) -> int | None:
++    """Just after a ``((``: the index after its ``))`` when bash reads it as arithmetic
++    (the ``)`` that closes the inner ``(`` is followed by ``)``), else None (nested
++    subshells). Arithmetic starts no here-document; its command substitutions run, so
++    they are lexed into ``subs``."""
++    found: list = []
++    j = _matched(s, i, ")", found)
++    if not s.startswith(")", j):
++        return None
++    subs.extend(found)
++    return j + 1
++
++
++def _ansi_c(body: str) -> str:
++    """The text of ``$'body'`` as bash decodes it: ``\\n``, ``\\x67``, ``\\147`` and the
++    like become the characters, and a NUL ends the text."""
++    def one(m: re.Match) -> str:
++        e = m.group(1)
++        if e[0] in "xuU" and len(e) > 1:
++            n = int(e[1:], 16)
++            return chr(n & 0xFF if e[0] == "x" else min(n, 0x10FFFF))
++        if e[0] in "01234567":
++            return chr(int(e, 8) & 0xFF)
++        if e[0] == "c" and len(e) > 1:
++            return chr(0x7F if e[1] == "?" else ord(e[1].upper()) & 0x1F)
++        return _ESCAPES.get(e, "\\" + e)
++    return _ANSI_C.sub(one, body).split("\0", 1)[0]
++
++
++def _commands(toks: list) -> list[list[_Word]]:
++    """The simple commands of a token list, as word lists. A redirection's target word
++    (a file, a heredoc delimiter, a here-string) is not an argument and is dropped."""
++    out, cmd, target = [], [], False
++    for kind, v in toks:
++        if kind == "op":
++            if v in _CONTROL:
++                out.append(cmd)
++                cmd = []
++            target = v not in _CONTROL
++        elif target:
++            target = False
++        else:
++            cmd.append(v)
++    out.append(cmd)
++    return [c for c in out if c]
++
++
++# --- what each command runs ----------------------------------------------------------
++
++_RESERVED = {"!", "{", "}", "if", "then", "elif", "else", "fi", "do", "done", "while",
++             "until", "esac"}
++_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\[.*?\])?\+?=", re.S)
++_SHELLS = {"sh", "bash", "dash", "zsh", "ksh"}
++# Wrappers that run the rest of their words as a command: name -> (options alone,
++# options taking a value, words before the command). Any other option is one the hook
++# cannot read.
++_WRAPPERS = {
++    "timeout": ({"-f", "-p", "-v", "--verbose", "--foreground", "--preserve-status"},
++                {"-k", "--kill-after", "-s", "--signal"}, 1),
++    "time": ({"-p"}, set(), 0),
++    "nice": (set(), {"-n", "--adjustment"}, 0),
++    "nohup": (set(), set(), 0),
++    "stdbuf": (set(), {"-i", "-o", "-e", "--input", "--output", "--error"}, 0),
++    "env": ({"-", "-i", "-0", "--ignore-environment", "--null"},
++            {"-u", "--unset", "-C", "--chdir"}, 0),
++    "setsid": ({"-c", "-f", "-w", "--ctty", "--fork", "--wait"}, set(), 0),
++    "ionice": ({"-t", "--ignore"}, {"-c", "-n", "--class", "--classdata"}, 0),
++    "command": ({"-p"}, set(), 0),
++    "exec": ({"-c", "-l"}, {"-a"}, 0),
++}
++
++
++def _base(w: _Word) -> str:
++    return w.text.rsplit("/", 1)[-1]
++
++
++def _simple(words: list[_Word]) -> str:
++    """The reason one simple command is blocked, or ""."""
++    while words:
++        raw = words[0].raw
++        if raw in _RESERVED or _ASSIGNMENT.match(raw):
++            words = words[1:]
++        elif raw == "function":
++            words = words[2:]
++        elif raw == "coproc":                           # coproc [NAME] command
++            words = words[2:] if len(words) > 2 and words[2].raw in _RESERVED else words[1:]
++        else:
++            break
++    if not words:
++        return ""
++    name, args = _base(words[0]), words[1:]
++    if name == "gh":
++        return _gh(args)
++    if name in _WRAPPERS:
++        inner = _unwrap(name, args)
++        if inner is not None:
++            return _simple(inner)
++        if any(_base(w) == "gh" for w in args):
++            return _deny(f"`{name}` has an option the guard cannot read, before gh")
++        return ""
++    if name in _SHELLS:
++        string = _shell_string(args)
++        return "" if string is None else _text(string.text)
++    if name == "eval":
++        if args and args[0].text == "--":               # bash's eval ends its options at --
++            args = args[1:]
++        return _text(" ".join(w.text for w in args))
++    return ""
++
++
++def _unwrap(name: str, words: list[_Word]) -> list[_Word] | None:
++    """The words a wrapper runs as a command ([] when it runs none), or None when one
++    of its options cannot be read."""
++    alone, valued, positional = _WRAPPERS[name]
++    i = 0
++    while i < len(words):
++        t = words[i].text
++        if t == "--":
++            i += 1
++            break
++        if t in alone:
++            i += 1
++        elif not t.startswith("-") or t == "-":
++            break
++        elif name == "command" and t in ("-v", "-V"):
++            return []                                   # describes the command, runs nothing
++        elif name == "nice" and t[1:].isdigit():
++            i += 1                                      # nice -5
++        else:
++            key = t.split("=", 1)[0] if t.startswith("--") else t[:2]
++            if key not in valued:
++                return None
++            i += 1 if t != key else 2                   # -k5, --kill-after=5 / -k 5
++    return words[i + positional:]
++
++
++def _shell_string(words: list[_Word]) -> _Word | None:
++    """The string a shell runs with -c (combined flags such as -lc too), or None when
++    it reads a script file or stdin, which the hook does not see."""
++    has_c, i = False, 0
++    while i < len(words):
++        t = words[i].text
++        if t in ("-", "--"):
++            i += 1
++            break
++        if t.startswith("--"):
++            i += 2 if t in ("--rcfile", "--init-file") else 1
++        elif len(t) > 1 and t[0] in "-+":
++            has_c = has_c or (t[0] == "-" and "c" in t)
++            i += 2 if ("o" in t or "O" in t) else 1     # -o pipefail
++        else:
++            break
++    return words[i] if has_c and i < len(words) else None
++
++
++def _text(s: str) -> str:
++    """The reason the shell text ``s`` is blocked, or ""."""
++    subs: list = []
++    toks, _ = _lex(s, 0, subs)
++    for t in [toks, *subs]:
++        for words in _commands(t):
++            reason = _simple(words)
++            if reason:
++                return reason
++    return ""
++
++
++_WORDISH = re.compile(r"[^\s;&|()<>'\"`$\\{}]+")
++_DOLLAR_SQ = re.compile(r"\$'((?:[^'\\]|\\.)*)'", re.S)
++
++
++def block_reason(command: str) -> str:
++    """The STOP-discipline violation in the shell line ``command``, or "" if it passes."""
++    _pair.cache_clear()
++    try:
++        return _text(command)
++    except Exception:                                   # unbalanced, or too odd to read
++        # Names gh even through quotes: g'h', "g"h, $'\x67h'.
++        flat = re.sub(r"['\"\\]", "", _DOLLAR_SQ.sub(lambda m: _ansi_c(m[1]), command))
++        if any(m.group().rsplit("/", 1)[-1] == "gh" for m in _WORDISH.finditer(flat)):
++            return _deny("the line cannot be tokenised (an unbalanced quote?) and names gh")
++        return ""
++
++
++def argv_reason(argv: list[str]) -> str:
++    """The violation in a command given as already-split words (the gh shim), or ""."""
+     try:
+-        data = json.load(sys.stdin)
++        return _simple([_Word(a, a) for a in argv])
+     except Exception:
+-        return 0  # not a parseable tool call — let other layers decide
+-    command = (data.get("tool_input") or {}).get("command", "")
+-    if not command:
+-        return 0
+-    return _verdict(command)
++        return _deny("the guard could not read this call")
++
++
++def main() -> int:
++    argv = sys.argv[1:]
++    if argv[:1] == ["--argv"]:
++        # The gh shim: the arguments exactly as gh gets them. An allow PRINTS the
++        # answer, and the shim runs gh on nothing less.
++        reason = argv_reason(argv[1:])
++        if not reason:
++            print(ALLOW)
++            return 0
++    elif argv[:1] == ["--command"]:
++        reason = block_reason(argv[1] if len(argv) > 1 else "")
++    else:
++        try:
++            data = json.load(sys.stdin)
++            command = (data.get("tool_input") or {}).get("command") or ""
++        except Exception:
++            return 0  # not a parseable tool call — let other layers decide
++        if not isinstance(command, str):
++            return 0
++        reason = block_reason(command)
++    if reason:
++        print(reason, file=sys.stderr)
++        return 2
++    return 0
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/template/AGENTS.md.jinja b/template/AGENTS.md.jinja
+index 421e611..f26243b 100644
+--- a/template/AGENTS.md.jinja
++++ b/template/AGENTS.md.jinja
+@@ -9,11 +9,20 @@ there. `agents/<name>.md` is the canonical, vendor-neutral source of truth for e
+ 
+ ## STOP discipline (every leaf)
+ 
+-You may open a **draft** PR and `git push`, but you MUST NOT mark a PR ready, merge it, or
+-approve it — `gh pr ready`, `gh pr merge`, and `gh pr review --approve` are the human's
+-Check sign-off, not the model's. This is enforced mechanically too: the driver puts a
+-guarded `gh` shim first on `PATH` that refuses those calls (single-sourced from
+-`.claude/hooks/builder_guard.py`).
++You may open a **draft** PR and `git push`, but you MUST NOT mark a PR ready, merge it,
++approve it, or change the repository's settings, secrets, releases or workflows — those are
++the human's Check sign-off, not the model's. This is enforced mechanically too: the driver
++puts a guarded `gh` shim first on `PATH` (single-sourced from
++`.claude/hooks/builder_guard.py`) that runs only an allow-list — `gh pr create` with
++`--draft`; `gh pr view|list|checks|diff|comment|status`; `gh issue view|list|comment|status`;
++`gh api` reads (GET only, no `-f`/`-F`/`--field`/`--raw-field`/`--input`); `gh auth status`,
++`repo view`, `run view|list|watch`, `search`, `release view|list`, `label list`, `help` —
++and refuses every other `gh` call. `git` is not judged: refusing pushes to protected
++branches is the host's job (branch protection, a token that cannot write them). Limits: the
++shim misses a call to the real `gh` binary by its absolute path; the claude leaves' hook
++reads the command text, so it also misses `gh` started through `xargs`, `find -exec`, a
++script, an alias or function, or a command word built at run time; and `gh pr comment` is
++allowed, so a host that merges on a comment command (`/merge`, `bors r+`) is reachable.
+ 
+ ## Boundaries
+ 
+diff --git a/template/CLAUDE.md.jinja b/template/CLAUDE.md.jinja
+index 69324a1..f7079c4 100644
+--- a/template/CLAUDE.md.jinja
++++ b/template/CLAUDE.md.jinja
+@@ -41,7 +41,13 @@ optional Act; `--no-publish` stops at COMPLETE.
+   (useful for CI). You MUST NOT mark a PR ready or merge it — that is the human's
+   sign-off step. This is enforced mechanically: the `builder` subagent
+   (`.claude/agents/builder.md`) runs a PreToolUse hook
+-  (`.claude/hooks/builder_guard.py`) that blocks `gh pr ready` / `gh pr merge`.
++  (`.claude/hooks/builder_guard.py`) that allows only `gh` reads (`gh api` GET only),
++  `gh pr`/`gh issue comment` and `gh pr create --draft`, and blocks every other `gh`
++  call. `git` is not judged: protected branches are the host's to refuse (branch
++  protection, a token that cannot write them). The hook reads the command text, so `gh`
++  started through `xargs`, `find -exec`, a script, an alias or a command word built at
++  run time is not seen; `gh pr comment` stays allowed, so a merge-on-comment bot is
++  reachable.
+ 
+ ## Check sign-off (human) — not the model's to perform
+ 
+diff --git a/template/PCDA/quality-cycle/08-glossary.md b/template/PCDA/quality-cycle/08-glossary.md
+index a809d75..02bd6aa 100644
+--- a/template/PCDA/quality-cycle/08-glossary.md
++++ b/template/PCDA/quality-cycle/08-glossary.md
+@@ -311,8 +311,14 @@ status: active
+ - **Ready-mark** — the explicit "this is ready to merge" transition; the one action reserved
+   for the human at sign-off.
+ - **builder_guard** — the per-subagent PreToolUse hook (`.claude/hooks/builder_guard.py`)
+-  that mechanically blocks `gh pr ready` / `gh pr merge` for the builder (and publisher),
+-  not a global deny.
++  for the builder (and publisher), not a global deny: an allow-list of `gh` reads (`gh api`
++  GET only), `gh pr`/`gh issue comment` and `gh pr create --draft`; every other `gh` call
++  (ready, merge, approve, repository changes) is blocked. `git` is not judged — protected
++  branches are the host's to refuse (branch protection, a token that cannot write them).
++  It reads command text, so `gh` started through `xargs`, `find -exec`, a script, an alias
++  or a run-time command word is not seen (the driver's `gh` PATH shim covers non-claude
++  leaves, all but an absolute path to the real `gh`); `gh pr comment` stays allowed, so a
++  merge-on-comment bot is reachable.
+ - **Auto-fixable vs decision-level FAIL** — a mechanical FAIL (lint/format/genuinely-red) is
+   auto-fixed and re-run; a FAIL needing a human call goes to §6 NEEDS-HUMAN.
+ 
+diff --git a/template/docs/INTEGRATION.md.jinja b/template/docs/INTEGRATION.md.jinja
+index c59b415..a21f826 100644
+--- a/template/docs/INTEGRATION.md.jinja
++++ b/template/docs/INTEGRATION.md.jinja
+@@ -133,7 +133,7 @@ the harness onto what your host already enforces:
+ | Host gate (governance layer) | PDCA equivalent (supplement) | How they compose |
+ |---|---|---|
+ | require-linked-issue on PRs | `[tracker].issue_trailer` (`Fixes #{id}`) in the publish commit/PR | The trailer satisfies the host's linked-issue rule; `init from brief` maps onto an issue that already passes it. |
+-| DCO / append-only-doc / ready-mark policy | builder/publisher STOP-discipline (`builder_guard.py` PreToolUse hook) | The hook is a *backstop* that blocks `gh pr ready` / `gh pr merge` for the leaves; your host policy is the authority. |
++| DCO / append-only-doc / ready-mark policy | builder/publisher STOP-discipline (`builder_guard.py` PreToolUse hook; the `gh` PATH shim for non-claude leaves) | The hook is a *backstop* against a confused model: the leaves may run only `gh` reads (`gh api` GET only), `gh pr`/`gh issue comment` and `gh pr create --draft`, and every other `gh` call is blocked. It does not judge `git` — refusing pushes to protected branches is your host's job (branch protection, a token that cannot write them) — and it does not see `gh` started through `xargs`, `find -exec`, a script, an alias or a command word built at run time (the shim misses only an absolute path to the real `gh`). `gh pr comment` stays allowed, so a merge-on-comment bot is reachable. Your host policy is the authority. |
+ | Your own CI (`cargo xtask ci`, etc.) | `{{ cli_name }} gates --working-tree` merge re-gate workflow | Delegate gates to your runner (§4) so both run the *same* checks — no second definition. |
+ 
+ If the host already provides one of these, omit the shipped equivalent at render time:
+diff --git a/template/src/pdca_harness/guard.py b/template/src/pdca_harness/guard.py
+index cfda5c1..532678a 100644
+--- a/template/src/pdca_harness/guard.py
++++ b/template/src/pdca_harness/guard.py
+@@ -1,17 +1,28 @@
+-"""Vendor-neutral STOP-discipline guard for the Do beat.
++"""Vendor-neutral STOP-discipline guard for the leaves: the ``gh`` PATH shim.
+ 
+-The claude builder gets the STOP discipline (no ``gh pr ready`` / ``merge`` /
+-``review --approve`` — that is the human's Check sign-off) mechanically from a
+-PreToolUse hook (``.claude/hooks/builder_guard.py``). A builder of any OTHER
+-family has no hook machinery, so it used to run with nothing but cwd confinement
++The claude builder and publisher get the STOP discipline mechanically from a
++PreToolUse hook (``.claude/hooks/builder_guard.py``): a ``gh`` allow-list (reads,
++``pr``/``issue comment``, ``pr create`` only with ``--draft``, ``api`` GET only, and
++the like) that blocks every other ``gh`` call, so ready, merge, approve and
++repository changes stay the human's Check sign-off. A leaf of any OTHER family
++has no hook machinery, so it used to run with nothing but cwd confinement
+ between it and marking its own PR ready.
+ 
+ This module closes that gap without a second rule set: it writes a tiny ``gh``
+ shim into a private directory, prepends that directory to the leaf's ``PATH``,
+-and the shim asks THE SAME ``builder_guard.py`` (its ``--command`` CLI mode) for
+-a verdict before ``exec``-ing the real ``gh``. Blocked calls exit 2 with the
+-guard's explanation on stderr; everything else runs unchanged. The blocklist
+-therefore stays single-sourced in the hook file.
++and the shim hands its arguments, exactly as ``gh`` gets them, to THE SAME
++``builder_guard.py`` (its ``--argv`` mode, stdin at EOF so it never waits for
++JSON) before ``exec``-ing the real ``gh``. It runs ``gh`` only on the hook's
++printed allow answer, never on an exit 0 alone, so a hook too old to know
++``--argv`` fails closed. Blocked calls exit 2 with the guard's explanation on
++stderr. The allow-list therefore stays single-sourced in the hook file.
++
++Because the shim sees the real argv, it also catches ``gh`` run through
++``xargs``, ``find -exec``, a script, an alias or a function, which the claude
++hook (it reads the command text) does not see. It misses an absolute path to the
++real ``gh`` binary. ``git`` is not judged: refusing pushes to protected branches
++is the host's job (branch protection, a token that cannot write them). ``gh pr
++comment`` is allowed, so a host that merges on a comment command is reachable.
+ 
+ Best-effort by design: no real ``gh`` on PATH or no hook file ⇒ the env is
+ returned unchanged (there is nothing to guard / nothing to guard with). The
+@@ -28,11 +39,21 @@ from pathlib import Path
+ 
+ from .config import Config
+ 
++# What builder_guard.py --argv prints for an allowed call (ALLOW in the hook file).
++_ALLOW = "pdca-guard: allow"
++
+ _SHIM = """\
+ #!/bin/sh
+-# pdca guard shim — STOP discipline for the Do beat. Single-sourced verdict:
+-# .claude/hooks/builder_guard.py --command (same rules as the claude PreToolUse hook).
+-"{python}" "{guard}" --command "gh $*" || exit 2
++# pdca guard shim — STOP discipline for the leaves. Single-sourced verdict:
++# .claude/hooks/builder_guard.py --argv (the same gh allow-list as the claude
++# PreToolUse hook), given the arguments exactly as gh gets them and /dev/null as
++# stdin (it never waits for JSON). gh runs only on the hook's allow answer: an exit 0
++# alone is not enough.
++verdict=$("{python}" "{guard}" --argv gh "$@" </dev/null) || exit 2
++if [ "$verdict" != "{allow}" ]; then
++  echo "pdca guard shim: no allow answer from {guard}; gh not run" >&2
++  exit 2
++fi
+ exec "{gh}" "$@"
+ """
+ 
+@@ -50,7 +71,7 @@ def shim_env(cfg: Config, env: dict | None) -> dict:
+     shim_dir = Path(tempfile.mkdtemp(prefix="pdca-guard-"))
+     shim = shim_dir / "gh"
+     shim.write_text(
+-        _SHIM.format(python=sys.executable, guard=guard_py, gh=real_gh),
++        _SHIM.format(python=sys.executable, guard=guard_py, gh=real_gh, allow=_ALLOW),
+         encoding="utf-8",
+     )
+     shim.chmod(0o755)
+diff --git a/template/tests/test_guard_shim.py b/template/tests/test_guard_shim.py
+index b217933..4a42cf7 100644
+--- a/template/tests/test_guard_shim.py
++++ b/template/tests/test_guard_shim.py
+@@ -1,12 +1,14 @@
+ """Vendor-neutral STOP-discipline guard (pdca_harness.guard + builder_guard
+---command): the `gh` PATH shim blocks ready/merge for non-claude builders with the
+-SAME single-sourced rules as the claude PreToolUse hook. Stdlib unittest; a fake
+-`gh` binary stands in for the real CLI (no network, no GitHub).
++--command / --argv): the `gh` PATH shim holds non-claude leaves to the SAME
++single-sourced `gh` allow-list as the claude PreToolUse hook. Stdlib unittest; a
++fake `gh` binary stands in for the real CLI (no network, no GitHub).
+ """
+ 
+ from __future__ import annotations
+ 
++import json
+ import os
++import shlex
+ import shutil
+ import subprocess as sp
+ import sys
+@@ -35,6 +37,226 @@ def _cfg(root: Path) -> Config:
+     )
+ 
+ 
++def _fake_gh(bin_dir: Path, marker: Path) -> None:
++    """A fake "real gh" that appends its argv, exactly, to ``marker``: one JSON list
++    per call, so a test can tell one argument from four."""
++    fake = bin_dir / "gh"
++    fake.write_text(
++        "#!/bin/sh\n"
++        f'exec "{sys.executable}" -c \'import json, sys; '
++        'open(sys.argv[1], "a").write(json.dumps(sys.argv[2:]) + "\\n")\' '
++        f'"{marker}" "$@"\n',
++        encoding="utf-8")
++    fake.chmod(0o755)
++
++
++def _gh_calls(marker: Path) -> list[list[str]]:
++    """The argv of every call the fake gh received, in order."""
++    if not marker.exists():
++        return []
++    return [json.loads(line) for line in marker.read_text(encoding="utf-8").splitlines()]
++
++
++def _hook(*args: str, stdin: str | None = None) -> sp.CompletedProcess:
++    """Run the REAL hook file. Without JSON its stdin is /dev/null, so a hook that
++    falls back to reading JSON cannot wait on the test runner's stdin."""
++    io = {"input": stdin} if stdin is not None else {"stdin": sp.DEVNULL}
++    return sp.run([sys.executable, str(HOOK), *args], capture_output=True, text=True,
++                  timeout=60, **io)
++
++
++def _bash_call(command: str) -> str:
++    return json.dumps({"tool_name": "Bash", "tool_input": {"command": command}})
++
++
++# The `gh` allow-list cells (issue #898). Each runs in both text modes (--command and
++# the Claude Code JSON); the *_ARGV cells also run through --argv, split the way a
++# shell splits them, which is how the gh shim hands them over.
++MUST_BLOCK = (
++    "gh pr ready 5",
++    "gh pr merge 5",
++    "gh pr review 5 --approve",
++    "gh pr review 5 --comment -b x",
++    "gh pr create --title x",
++    "gh pr create --draft=false --title x",
++    "gh pr edit 5 --base main",
++    "gh pr close 5",
++    "gh pr reopen 5",
++    "gh pr update-branch 5",
++    "gh pr checkout 5",
++    "gh issue edit 5 --body x",
++    "gh issue close 5",
++    "gh issue create -t x",
++    "gh api -X PUT repos/o/r/pulls/5/merge",
++    "gh api -XPUT x",
++    "gh api --method=PUT x",
++    "gh api --method delete x",
++    "gh api repos/o/r/issues -f title=x",
++    "gh api x -F a=b",
++    "gh api --field=title=x x",
++    "gh api --raw-field a=b x",
++    "gh api --input f.json x",
++    "gh api graphql -f query=x",
++    "gh -X PUT api x",
++    "gh --method PUT api x",
++    "gh -R o/r secret set X",
++    "gh secret set X",
++    "gh variable set X",
++    "gh release create v1",
++    "gh release delete v1",
++    "gh workflow run x.yml",
++    "gh run rerun 5",
++    "gh run cancel 5",
++    "gh repo create x",
++    "gh repo edit --default-branch x",
++    "gh repo delete o/r",
++    "gh label delete x",
++    "gh label create x",
++    "gh cache delete --all",
++    "gh ssh-key add k.pub",
++    "gh extension install o/x",
++    "gh alias set m 'pr merge'",
++    "gh m 5",
++    "gh auth login",
++    "gh auth token",
++    "gh auth git-credential get",
++    "gh api repos/$O/$R",
++    "gh pr $X 5",
++    "gh $(echo pr) merge 5",
++    "gh pr create --draft $F",
++    'gh pr create --draft --title x "$F"',
++    "timeout -k 5 60 gh pr merge 5",
++    "nice -n 5 gh pr merge 5",
++    "env -i GH_TOKEN=x gh pr merge 5",
++    "env -u A gh pr merge 5",
++    "setsid gh pr merge 5",
++    "command gh pr merge 5",
++    "GH_TOKEN=x gh api -X DELETE x",
++    "2>/dev/null gh pr merge 5",
++    "/usr/bin/gh pr merge 5",
++    "echo hi && gh secret set X",
++    "true; gh pr merge 5",
++    "ls | gh pr merge 5",
++    "bash -c 'gh pr merge 5'",
++    'sh -lc "gh pr merge 5"',
++    'eval "gh pr merge 5"',
++    "git status && bash -c 'cd x; gh pr ready 5'",
++    'echo "$(gh pr merge 5)"',
++    "echo `gh pr merge 5`",
++    'gh pr comment 5 --body "$(gh pr merge 5)"',
++    'gh pr create --draft --title "$(gh pr ready 5)"',
++    'gh pr comment 5 --body="`gh pr merge 5`"',
++    # an allowed expansion in a text-value flag does NOT exempt the commands inside it
++    "gh issue comment 5 -b \"$(bash -c 'gh pr merge 5')\"",
++    "# a comment\ngh pr merge 5",
++    "gh pr merge 'unbalanced",
++)
++MUST_BLOCK_ARGV = (
++    "gh pr ready 5",
++    "gh pr merge 5",
++    "gh pr review 5 --approve",
++    "gh pr create --title x",
++    "gh pr create --draft=false --title x",
++    "gh api -X PUT repos/o/r/pulls/5/merge",
++    "gh api repos/o/r/issues -f title=x",
++    "gh -X PUT api x",
++    "gh -R o/r secret set X",
++    "gh m 5",
++)
++MUST_ALLOW = (
++    "gh",
++    "gh --version",
++    "gh --help",
++    "gh help pr",
++    "gh pr create --draft --title x",
++    "gh pr create -d --title x",
++    "gh pr create --draft=true --fill",
++    'gh pr create --draft --title "$T" --body "$B"',
++    "gh pr create --draft --title x --body \"$(cat <<'EOF'\n"
++    "fixes gh pr merge handling\n"
++    "EOF\n"
++    ")\"",
++    "gh pr view 5",
++    "gh pr list",
++    "gh -R o/r pr checks 5",
++    "gh --repo=o/r pr diff 5",
++    "gh pr status",
++    "gh pr comment 5 --body x",
++    "gh pr comment 5 --body 'x; gh pr merge 5'",   # text, not a command
++    'gh pr comment 5 -b "$MSG"',
++    "gh issue view 5",
++    "gh issue list",
++    "gh issue comment 5 --body x",
++    "gh issue status",
++    "gh api repos/o/r/pulls/5",
++    "gh api -X GET repos/o/r",
++    "gh api --method=get repos/o/r --jq .name",
++    "gh api repos/o/r/pulls --paginate",
++    "gh auth status",
++    "gh repo view o/r",
++    "gh run view 5",
++    "gh run list",
++    "gh run watch 5",
++    "gh search prs x",
++    "gh release list",
++    "gh label list",
++    "timeout 60 gh pr view 5",
++    "GH_PAGER=cat gh pr view 5",
++    "2>/dev/null gh pr list",
++    "git push origin HEAD:main",                    # git is not judged
++    "git -C /repo push origin HEAD",
++    "git commit -m 'refuse gh pr merge now'",
++    "git commit -m \"$(cat <<'EOF'\n"
++    "x gh pr merge\n"
++    "EOF\n"
++    ")\"",
++    "echo 'gh secret set X' | tee f",
++    "grep -rn 'gh pr merge' src/",
++    "which gh",
++    "bash -c 'gh pr view 5'",
++    './run.sh "$X"',
++)
++MUST_ALLOW_ARGV = (
++    "gh --version",
++    "gh pr create --draft --title x",
++    "gh pr create -d --title x",
++    "gh pr view 5",
++    "gh -R o/r pr checks 5",
++    "gh pr comment 5 --body x",
++    "gh pr comment 5 --body 'x; gh pr merge 5'",
++    "gh api repos/o/r/pulls/5",
++    "gh api -X GET repos/o/r",
++)
++# Shell syntax the text modes must read as bash reads it (the Check review of #898).
++# In bash, with a fake gh, every READER_BLOCK line runs a gh call the allow-list
++# refuses, and every READER_ALLOW line runs only calls it accepts.
++READER_BLOCK = (
++    "eval -- 'gh pr merge 5'",                       # eval ends its options at --
++    "eval -- 'gh secret set X'",
++    "(( x = 1 << 2 ))\ngh pr merge 5",               # an arithmetic << is no heredoc
++    "for (( i=0; i < 1<<2; i++ )); do :; done\ngh pr merge 5",
++    "echo $[1<<2]\ngh pr merge 5",
++    "a[1<<2]=x\ngh pr merge 5",
++    "x=( [1<<2]=y )\ngh pr merge 5",
++    "bash -c $'true\\ngh pr merge 5'",               # $'…' escapes are decoded
++    "eval $'true\\ngh pr merge 5'",
++    "$'\\x67h' pr merge 5",
++    'gh pr create --title x --body "$@" --draft',    # "$@" can be no word or several
++    'gh pr create --title x -b "$@" -d',
++    'gh pr create --title x --body "${A[@]}" --draft',
++    "coproc gh pr merge 5",                          # a reserved word, like if or !
++    "coproc N { gh pr merge 5; }",
++    "a[0]=x gh pr merge 5",                          # an assignment with a subscript
++    "g'h' pr merge 5\necho 'x",                      # unreadable, and names gh in quotes
++)
++READER_ALLOW = (
++    "(( x = 1 << 2 ))\ngh pr view 5",
++    "echo $((1<<2)) $[1<<2]\ngh pr view 5",
++    "a[1<<2]=x gh pr view 5",
++    "gh pr comment 5 --body $'line 1\\nline 2'",
++)
++
++
+ class CommandMode(unittest.TestCase):
+     """builder_guard.py --command mirrors the stdin-JSON verdicts."""
+ 
+@@ -57,6 +279,66 @@ class CommandMode(unittest.TestCase):
+                     "git push origin HEAD"):
+             self.assertEqual(self._rc(cmd), 0, cmd)
+ 
++    def test_allow_list_blocks_everything_else(self) -> None:
++        for cmd in MUST_BLOCK:
++            for mode, r in (("--command", _hook("--command", cmd)),
++                            ("json", _hook(stdin=_bash_call(cmd)))):
++                with self.subTest(cmd=cmd, mode=mode):
++                    self.assertEqual(r.returncode, 2, r.stderr)
++                    self.assertIn("STOP discipline", r.stderr)
++
++    def test_allow_list_allows_reads_comments_and_drafts(self) -> None:
++        for cmd in MUST_ALLOW:
++            for mode, r in (("--command", _hook("--command", cmd)),
++                            ("json", _hook(stdin=_bash_call(cmd)))):
++                with self.subTest(cmd=cmd, mode=mode):
++                    self.assertEqual(r.returncode, 0, r.stderr)
++                    self.assertEqual(r.stdout, "")
++
++    def test_text_modes_read_the_line_as_bash_does(self) -> None:
++        for cells, rc in ((READER_BLOCK, 2), (READER_ALLOW, 0)):
++            for cmd in cells:
++                for mode, r in (("--command", _hook("--command", cmd)),
++                                ("json", _hook(stdin=_bash_call(cmd)))):
++                    with self.subTest(cmd=cmd, mode=mode):
++                        self.assertEqual(r.returncode, rc, r.stderr)
++                        if rc:
++                            self.assertIn("STOP discipline", r.stderr)
++                        else:
++                            self.assertEqual(r.stdout, "")
++        # A heredoc whose delimiter never comes may be a << the reader took for one, so
++        # the lines it would skip are not trusted as text: a line naming gh blocks.
++        r = _hook("--command", "cat <<EOF\ngh pr merge 5")
++        self.assertEqual(r.returncode, 2, r.stderr)
++
++    def test_argv_mode_judges_split_arguments(self) -> None:
++        for cmd in MUST_BLOCK_ARGV:
++            with self.subTest(cmd=cmd):
++                r = _hook("--argv", *shlex.split(cmd))
++                self.assertEqual(r.returncode, 2, r.stdout)
++                self.assertIn("STOP discipline", r.stderr)
++                self.assertEqual(r.stdout, "")
++        for cmd in MUST_ALLOW_ARGV:
++            with self.subTest(cmd=cmd):
++                r = _hook("--argv", *shlex.split(cmd))
++                self.assertEqual(r.returncode, 0, r.stderr)
++                self.assertNotEqual(r.stdout.strip(), "")   # the allow answer
++
++    def test_only_argv_mode_prints_an_answer(self) -> None:
++        # Claude Code parses a PreToolUse hook's exit-0 stdout: the text modes stay silent.
++        for cmd in ("gh pr create --draft --fill", "gh pr view 5"):
++            r = _hook(stdin=_bash_call(cmd))
++            self.assertEqual((r.returncode, r.stdout), (0, ""), cmd)
++        r = _hook("--command", "gh pr view 5")
++        self.assertEqual((r.returncode, r.stdout), (0, ""))
++        r = _hook("--argv", "gh", "pr", "view", "5")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertNotEqual(r.stdout.strip(), "")
++        # Not a tool call, or no command: let other layers decide, as before.
++        for stdin in ("not json", json.dumps({"tool_input": {"command": ""}})):
++            r = _hook(stdin=stdin)
++            self.assertEqual((r.returncode, r.stdout), (0, ""), stdin)
++
+ 
+ class ShimEnv(unittest.TestCase):
+     def setUp(self) -> None:
+@@ -72,9 +354,7 @@ class ShimEnv(unittest.TestCase):
+         self.bin = self.tmp / "bin"
+         self.bin.mkdir()
+         self.marker = self.tmp / "gh-ran.txt"
+-        fake = self.bin / "gh"
+-        fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.marker}"\n', encoding="utf-8")
+-        fake.chmod(0o755)
++        _fake_gh(self.bin, self.marker)
+         self._old_path = os.environ.get("PATH", "")
+         os.environ["PATH"] = f"{self.bin}{os.pathsep}{self._old_path}"
+         self.addCleanup(os.environ.__setitem__, "PATH", self._old_path)
+@@ -95,7 +375,8 @@ class ShimEnv(unittest.TestCase):
+ 
+         allowed = self._run(env, "gh pr create --draft --title t")
+         self.assertEqual(allowed.returncode, 0, allowed.stderr)
+-        self.assertIn("pr create --draft", self.marker.read_text(encoding="utf-8"))
++        self.assertTrue(any(c[:3] == ["pr", "create", "--draft"]
++                            for c in _gh_calls(self.marker)))
+ 
+     def test_input_env_is_copied_not_mutated(self) -> None:
+         base = {"PDCA_WORKTREE": "x"}
+@@ -115,11 +396,51 @@ class ShimEnv(unittest.TestCase):
+         finally:
+             os.environ["PATH"] = f"{self.bin}{os.pathsep}{self._old_path}"
+ 
++    def _stand_in_hook(self, source: str) -> dict:
++        """Put a stand-in hook at the root and return a shimmed env that asks it."""
++        (self.tmp / ".claude" / "hooks" / "builder_guard.py").write_text(
++            source, encoding="utf-8")
++        return guard.shim_env(self.cfg, {})
++
++    def test_shim_hands_gh_each_argument_whole(self) -> None:
++        env = guard.shim_env(self.cfg, {})
++        r = self._run(env, "gh pr comment 5 --body 'a; gh pr merge 5'")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertEqual(_gh_calls(self.marker),
++                         [["pr", "comment", "5", "--body", "a; gh pr merge 5"]])
++
++    def test_hook_exit_0_without_an_answer_fails_closed(self) -> None:
++        # An older hook given a flag it does not know reads no JSON and exits 0 silently.
++        env = self._stand_in_hook("import sys\nsys.exit(0)\n")
++        r = self._run(env, "gh pr view 5")
++        self.assertNotEqual(r.returncode, 0)
++        self.assertFalse(self.marker.exists(), "gh ran on a bare exit 0 from the hook")
++
++    def test_hook_exit_2_stops_gh(self) -> None:
++        env = self._stand_in_hook("import sys\nsys.exit(2)\n")
++        r = self._run(env, "gh pr view 5")
++        self.assertNotEqual(r.returncode, 0)
++        self.assertFalse(self.marker.exists(), "blocked call reached the real gh")
++
++    def test_hook_gets_a_closed_stdin(self) -> None:
++        # The hook must read EOF at once, never the leaf's stdin: a hook that falls
++        # back to reading JSON would otherwise wait on it (or read it).
++        seen = self.tmp / "hook-stdin.txt"
++        env = self._stand_in_hook(
++            "import sys\n"
++            f"open({str(seen)!r}, 'w').write(sys.stdin.read() if sys.stdin else '')\n")
++        r = sp.run(["sh", "-c", "gh pr view 5"], env={**os.environ, **env},
++                   input="the leaf's own stdin\n", capture_output=True, text=True,
++                   timeout=60)
++        self.assertEqual(seen.read_text(encoding="utf-8"), "", r.stderr)
++        self.assertFalse(self.marker.exists())
++
+ 
+ class DoBuildWiring(unittest.TestCase):
+     """do_build wraps a non-native-guard command builder with the shim: a fake
+     vendor builder that calls `gh pr ready` sees it blocked, while `gh pr create
+-    --draft` still works — end to end through the real do_build path."""
++    --draft` and a comment whose body quotes a merge still work — end to end
++    through the real do_build path."""
+ 
+     def setUp(self) -> None:
+         self.tmp = Path(tempfile.mkdtemp())
+@@ -130,9 +451,7 @@ class DoBuildWiring(unittest.TestCase):
+         self.marker = self.tmp / "gh-ran.txt"
+         self.bin = self.tmp / "bin"
+         self.bin.mkdir()
+-        fake = self.bin / "gh"
+-        fake.write_text(f'#!/bin/sh\necho "$@" >> "{self.marker}"\n', encoding="utf-8")
+-        fake.chmod(0o755)
++        _fake_gh(self.bin, self.marker)
+         self._old_path = os.environ.get("PATH", "")
+         os.environ["PATH"] = f"{self.bin}{os.pathsep}{self._old_path}"
+         self.addCleanup(os.environ.__setitem__, "PATH", self._old_path)
+@@ -142,7 +461,9 @@ class DoBuildWiring(unittest.TestCase):
+         builder_sh.write_text(
+             "#!/bin/sh\n"
+             "gh pr ready 5; echo \"ready-rc=$?\" > guard-probe.txt\n"
+-            "gh pr create --draft; echo \"draft-rc=$?\" >> guard-probe.txt\n",
++            "gh pr create --draft; echo \"draft-rc=$?\" >> guard-probe.txt\n"
++            "gh pr comment 5 --body 'x; gh pr merge 5'; "
++            "echo \"comment-rc=$?\" >> guard-probe.txt\n",
+             encoding="utf-8")
+         builder_sh.chmod(0o755)
+         cfg = _cfg(self.tmp)
+@@ -156,9 +477,11 @@ class DoBuildWiring(unittest.TestCase):
+         probe = (self.tmp / "guard-probe.txt").read_text(encoding="utf-8")
+         self.assertIn("ready-rc=2", probe)   # STOP discipline enforced
+         self.assertIn("draft-rc=0", probe)   # legitimate draft-PR path intact
+-        gh_log = self.marker.read_text(encoding="utf-8") if self.marker.exists() else ""
+-        self.assertNotIn("pr ready", gh_log)
+-        self.assertIn("pr create --draft", gh_log)
++        self.assertIn("comment-rc=0", probe)  # the quoted `; gh pr merge 5` is text
++        gh_calls = _gh_calls(self.marker)
++        self.assertFalse(any(c[:2] == ["pr", "ready"] for c in gh_calls))
++        self.assertTrue(any(c[:3] == ["pr", "create", "--draft"] for c in gh_calls))
++        self.assertIn(["pr", "comment", "5", "--body", "x; gh pr merge 5"], gh_calls)
+ 
+ 
+ if __name__ == "__main__":

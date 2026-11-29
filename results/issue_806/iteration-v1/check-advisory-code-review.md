@@ -1,0 +1,23 @@
+# Advisory code review: issue 806 / merge-mode-own-repo-only
+
+I found no correctness bug in the production change. The findings below are one test gap and some wording and comment cleanups, all minor. None needs a human decision, so there are no NEEDS-HUMAN items.
+
+## Findings
+
+- **Weak test: the exit-code check is not exercised.** `template/src/pdca_harness/merge.py:356` refuses on a non-zero exit, but the only test for that (`template/tests/test_merge.py`, `test_failed_own_repo_read_is_refused_quoting_the_error`) stubs empty stdout, so the JSON parse would refuse anyway. I removed `if r.returncode == 0 else None` from `_own_repo` in a scratch copy, and all 263 tests matching `test_merge*.py` still passed. Without that check, a failed `gh` call that printed `{"isCrossRepository": false}` would be treated as own-repo. Real `gh` is unlikely to do this, and the production code is correct today. Criterion (b) names non-zero exit, so the fix is one extra case: `_res(1, out='{"isCrossRepository": false}', err="boom")`.
+- **Misleading advice on a fork refusal.** `template/src/pdca_harness/merge.py:873-878` uses one ending for both refusal types, so a PR the host reports as a fork is also told to "fix what stopped the read, then re-run". Nothing stopped the read, and a re-run is refused again unless the PR has been merged by hand. The read-failure case has the opposite problem: it offers "merge it by hand" before anyone knows whether the PR is a fork. Having `_own_repo` return the way out, or choosing the ending on the cross-repo answer, would separate the two.
+- **Hold reason does not fit a fork refusal.** In the pre-wave walk (the pass before wave 0 that merges marked prerequisites), `template/src/pdca_harness/flow.py:1788-1790` records "its PR did not pass the merge gates ... resolve that, then re-run" for any non-zero return from `_merge_one`. A fork PR has nothing to resolve at the PR, so the dependent's hold line conflicts with the `merge:` line above it, which says to merge by hand. This is the existing catch-all, not a line the patch changed, but the new refusal is what makes it wrong. The new test (`template/tests/test_merge_resume_stranded_prereq.py`, `test_a_fork_pr_is_refused_before_the_ready_mark_and_holds_the_dependent`) checks only the `merge:` line. Changing this means touching `flow.py`, which the brief does not list, so it could be a follow-up.
+- **Comments now out of date.** `template/tests/test_merge_retarget.py:15` and `:233` still say a batch-produced target is refused "before the host is asked anything". The patch renamed that test to `..._before_any_gh_write` and its assertion now expects the probe read, but the comments were not updated. `template/src/pdca_harness/merge.py:744` has the same sentence: it is still true of `_target_base` alone, but no longer of `_merge_one` as a whole.
+- **Module docstring does not mention the new rule.** The `template/src/pdca_harness/merge.py` docstring lists the merge-mode rules, including #658 and #500 (lines 108-135), but not #806. It says at `:5` that own-repo targets are what this mode is for, without saying the driver now enforces that. One sentence would keep it current.
+- **Small duplication, best left for now.** `_own_repo` (`template/src/pdca_harness/merge.py:347-367`) repeats the `gh pr view` call and guarded parse from `_pr_head` (`:328-345`). A shared helper would remove about four lines, but the brief asks for this mirroring and puts `_pr_head` out of scope. It only becomes worth doing if a third reader appears.
+
+## Checked, no problem found
+
+- **No test passes for the wrong reason.** A stub missing the new key would now be refused early, so a test expecting a refusal could still pass. I logged every probe refusal across `test_*merge*.py` and `test_flow*.py` in a scratch copy, and only the new #806 tests reached one. I read only the tail of that output, not the final pass/fail lines. The T3 gate log reports the full suite as OK.
+- **Refusal order and marker.** The probe at `template/src/pdca_harness/merge.py:872` comes after the `expected_checks` refusal and before `_target_base`. The `merge_eligible` marker is written before it and stays on a refused PR, as criterion (d) requires.
+- **Fail-closed parse.** Only the literal `False` passes the `cross is False` check. `0`, `"false"`, `null`, a missing key, a non-object and non-JSON are all refused and have tests.
+- **Stub-free gh call counts.** `gh pr view` runs once per attempt, and the tests pin that.
+
+The dropped fork-checkout topology is implemented as the brief describes, so I am not raising it again here. The brief already leaves that confirmation to the human at sign-off.
+
+<!-- pdca:leaf-complete -->

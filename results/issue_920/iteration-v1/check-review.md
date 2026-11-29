@@ -1,0 +1,5 @@
+# Advisory review — SKIPPED (builder-declared external dependency confirmed, #341)
+
+The builder declared an unmet external dependency in build-notes.md and the claim was CONFIRMED deterministically (the named [[doctor.checks]] row's detect cmd exited non-zero), so the Check beat was not spent adjudicating a patch already stated to be unverifiable. Gates are recorded N/A; no reviewer or adversary ran. The bundle is resumable.
+
+- NEEDS-HUMAN — External dependency `issue-919-accepted-result` confirmed absent (detect cmd `test ! -e results/issue_919/close-disposition && git -C ../pdca-harness-0.59 cat-file -e "$(cat results/issue_920/stack-base):template/tests/test_evidence_provenance.py"` exited 1). Install hint: #920 builds on #919's accepted result (quarantine, record, hold marker). #919 was split into #976/#977, which drop those parts. Re-plan #920 against #976/#977, or close it once #977 lands.. Provide it and answer iterate-do to resume the full Do+Check band, or discontinue at sign-off.

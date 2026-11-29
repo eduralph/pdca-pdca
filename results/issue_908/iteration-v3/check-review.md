@@ -1,0 +1,34 @@
+Review task: prevent a Do builder from advancing bundle state with planted evidence or altering protected bundle inputs, while preserving clean builds, retries, and Check resume.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines the protected inputs, ownership boundary, retry behavior, failure cases, and accepted residuals precisely enough to falsify the change; brief.md:2, brief.md:3, brief.md:5. |
+| C2 Reproduction (red pre-fix) | PASS | Independently stashed the production patch and ran the retained regression module: 53 tests executed with 62 assertion failures, including the planted-evidence COMPLETE result; reviewer-red.log:1, target/template/tests/test_evidence_provenance.py:374. |
+| C3 Change | PASS | The patch addresses the specified Do dispatch, retry-input restoration, and human evidence feed, without modifying gates.py; target/template/src/pdca_harness/driver.py:172, target/template/src/pdca_harness/leaves.py:2574, target/template/src/pdca_harness/assemble.py:449. |
+| C4 Verification (red→green) | PASS | Restored the stash successfully and reproduced all 53 regression tests passing; the frozen gate also records assertion-based red and green legs, rather than import failures; reviewer-green.log:3, gate-logs/C4-verify.log:707. |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Restore valid long-name inputs without losing their held bytes, and preserve refusal when marker creation fails but the sweep record is writable — independent probes expose missing original data and CHECKED without gates; target/template/src/pdca_harness/provenance.py:385, target/template/src/pdca_harness/provenance.py:840, reviewer-probes.log:1, reviewer-probes.log:9. |
+| T1 Structure | PASS | The ownership table supplies the archive lists and the separate provenance module handles the boundary; the new owner tests and full driver suite pass; target/template/src/pdca_harness/state.py:217, target/template/src/pdca_harness/state.py:260, target/template/tests/test_evidence_provenance.py:247. |
+| T2 Shape | PASS | Independently reran docs lint, rendered 71 pages with the link audit, and checked ADR indexing and 633 relative links including the new patch files: no errors; target/.github/workflows/docs-check.yml:43, gate-logs/T2-docs.log:16. |
+| T3 Runtime | PASS | Independently reran all 3,008 driver tests: OK, two skips; the frozen root-suite log separately shows 52 passing render/update tests; reviewer-suite.log, gate-logs/T3-suite.log:83, gate-logs/T3-suite.log:2068. |
+| T4 Contribution | N/A | Contribution artifacts are absent by design at Check; the logged deferred row explicitly owes their substantive audit to publish; gate-logs/T4-contribution.log:10. |
+| T5 Judgment | NEEDS-HUMAN | Confirm the added restoration/residual limits and proposed ADR, and complete affected-path prior-art verification — these affect the promised guarantee, while this synthetic checkout cannot establish merged or closed/rejected history; target/docs/04-do.md:364, target/docs/04-do.md:452, target/docs/design/adr/0022-owned-file-bundle-state.md:4, brief.md:33. |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether protection at Do exit is sufficient pending builder confinement — killed drivers, background writers, and writes outside the bundle remain accepted avenues around this boundary; target/docs/04-do.md:443. |
+
+C5 implementation findings:
+
+1. **P2 — A valid long filename prevents restoration and loses the original input on process exit.** `_write` constructs its temporary basename by adding a prefix and suffix to the full destination basename (`target/template/src/pdca_harness/provenance.py:385`). The probe starts with a protected file named `'n' * 249 + '.json'` (254 bytes, valid on this filesystem), then lets the builder rewrite it. The rewritten copy is quarantined, but restoration raises `ENAMETOOLONG`. The original pathname is absent and no file anywhere in the bundle contains its original bytes; the only original copy remains in the in-memory hold. The bundle is held at BUILT, which prevents advancement but does not meet the restoration requirement. Use a bounded temporary basename independent of the destination name and add a regression for a valid near-limit filename. Evidence: `reviewer-probes.log:1`; restore call: `target/template/src/pdca_harness/provenance.py:760`.
+
+2. **P2 — Failed marker creation revives the prior fail-open across runs.** Using the patch's own stuck-sweep fixture, additionally make `_mark` raise. The driver still successfully writes `evidence-quarantine.json`, so this probe is not a bundle that cannot be written at all. With a stuck close marker, state immediately reads CHECKED; the next advance creates a review before failing to read the planted gates directory. Without a close marker, the first beat leaves PLANNED, but the next Do adopts the stuck gates directory as pre-existing and exits CHECKED without running gates. The existing test asserts only an error message for the close-marker variant (`target/template/tests/test_evidence_provenance.py:1167`). Persist and honor the failed-sweep refusal through an available durable channel, rather than depending solely on the marker's existence (`target/template/src/pdca_harness/provenance.py:1012`); add assertions across the next advance. Evidence: `reviewer-probes.log:5` and `reviewer-probes.log:8`.
+
+Both probes are reproducible from this review directory with:
+
+```sh
+TMPDIR="$PWD/review-tmp" PYTHONDONTWRITEBYTECODE=1 \
+  PYTHONPATH="$PWD/target/template/src" python3 reviewer_probes.py
+```
+
+The first independent patched regression run passed, then the stash red leg failed, and the restored patch passed again as part of the full driver suite. `git apply --reverse --check ../patch.diff` also succeeded in the target. No source fixes were made. The production-import scanner independently passed. The instance-scoped gate wrappers are not available here; the root render/update verdict relies on the frozen log's actual 52-test result, not merely the gate's pass label. The deferred contribution check is not an unmet dependency. The brief declares no external dependencies.
+
+The C5 capability-probe smell-test found no optional-capability/load-time workaround of the specified kind. The human scope decision includes the new 8 MiB snapshot limit (changes are detected but original bytes cannot be restored) and the bundle-directory replacement exception, beyond the brief's enumerated residuals. ADR-0022 correctly remains Proposed; acceptance belongs to the maintainer. The affected-path history investigation returned only synthetic commit `73b6cba`, with no remotes; the brief reports a path-based merged-history search and closed/rejected work, but those claims cannot be independently settled from these artifacts. This is a prior-art caveat, not a stale-target or compilation failure.
+
+<!-- pdca:leaf-complete -->

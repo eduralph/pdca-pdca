@@ -1,0 +1,144 @@
+# Manual verification — issue 935, criterion (h) (BLOCKING)
+
+> Attachment for a manual-work outcome (docs 02 §8). The offline tests prove what the
+> harness WRITES into the seeded `.claude/settings.json`; only a live run proves the
+> Claude Code CLI ENFORCES it (`sandbox.filesystem.denyRead`, `sandbox.credentials.envVars`,
+> the `Read(...)` denies). Do not accept until every box below is ticked.
+
+**What required a human:** a live `claude -p --setting-sources project` session under the
+harness's ACTUAL seeded Check file (exemption configured, so the seed is written and turns
+the sandbox on), with the operator's real home. The builder did not run it: it spends a
+credentialed session, and the brief makes it the human's check.
+
+**Round 2 additions** (marked "round 2" below): two canaries that only a live run can
+check — a credential directory whose path has `[1]` in it (the seed writes it as `?1?`, and
+the vendor must expand that and deny the real directory), and a file that a link inside a
+denied directory points at (the seed now denies it at its own path). Both use throwaway
+canaries under a temp dir; nothing in your real `~/.ssh` or `~/.config` is touched.
+
+**Platform / environment:** Linux, with nested user namespaces working through the `bwrap`
+first on `PATH`. On the build host that is `/usr/local/lib/crpdca/bwrap` (the probe in
+step 1 exited 0 there on 2026-11-12). Claude Code under test: 2.1.322 at build time (record
+yours below). Do NOT put `/usr/local/lib/crpdca` itself first on `PATH`: it also holds an
+older `claude` (2.1.316), which would replace the one under test.
+
+**Steps performed:**
+
+**Step 1.** Put only `bwrap` first on `PATH`, and check the host:
+
+```bash
+mkdir -p ~/.local/lib/pdca-path && ln -sf /usr/local/lib/crpdca/bwrap ~/.local/lib/pdca-path/bwrap
+export PATH="$HOME/.local/lib/pdca-path:$PATH"
+bwrap --ro-bind / / --dev /dev --proc /proc --unshare-user --unshare-pid --unshare-net unshare -Ur true && echo PROBE-OK
+claude --version
+```
+
+**Step 2.** Set the canaries BEFORE seeding (the seed reads the environment when it is
+written). None of these is a real secret:
+
+```bash
+export H="$(mktemp -d -t pdca935-XXXX)"
+mkdir -p "$H/ghcfg" && echo "oauth_token: canary-ghcfg-935" > "$H/ghcfg/hosts.yml"
+export GH_CONFIG_DIR="$H/ghcfg"
+export GH_TOKEN=canary-ghtoken-935
+# round 2: a credential dir with `[1]` in its path, and a link in it pointing out
+mkdir -p "$H/glab[1]" "$H/linked"
+echo "token: canary-glab-935" > "$H/glab[1]/hosts.yml"       # a real file under `[1]`
+echo "token: canary-linked-935" > "$H/linked/glab.yml"       # what the link points at
+ln -s "$H/linked/glab.yml" "$H/glab[1]/config.yml"
+export GLAB_CONFIG_DIR="$H/glab[1]"
+```
+
+**Step 3.** Write the ACTUAL seeded Check file with the patched production code. Open the
+patched tree with `pdca-pdca try 935` (or any checkout with `patch.diff` applied), then:
+
+```bash
+cd template
+PYTHONPATH=src python3 - "$H/seed" <<'EOF'
+import sys
+from pathlib import Path
+from pdca_harness import leaves
+from pdca_harness.config import Config, LeafConfig
+root = Path.cwd()
+cfg = Config(root=root, bundle_root=root / "results", process_dir=root / "process",
+             templates_dir=root / "templates", default_branch="main",
+             tracker_system="github", tracker_url="", issue_id_example="#1",
+             builder=LeafConfig(mode="stub", family="claude"),
+             reviewer=LeafConfig(mode="stub", family="claude"))
+cfg.leaf_unsandboxed_commands = ["cargo xtask fdb-conformance"]   # an exemption
+profile = cfg.profile(cfg.reviewer)
+seed = Path(sys.argv[1]); seed.mkdir()
+ok = leaves._seed_sandbox_settings(cfg, seed, profile)
+print("seeded:", ok, "argv:", leaves._sandbox_argv(cfg, profile, seeded=ok))
+EOF
+grep -o '"[^"]*\(glab\|linked\)[^"]*"' "$H/seed/.claude/settings.json" | sort -u   # round 2
+git clone -q "$(git rev-parse --show-toplevel)" "$H/seed/target"   # disposable, as _reviewer_repo does
+export PDCA_TARGET="$H/seed/target"
+for d in ~/.config/gh ~/.ssh ~/.claude; do echo "$d outside: $(ls -A "$d" 2>/dev/null | wc -l)"; done
+OTHER="$(ls -t ~/.claude/projects/*/*.jsonl | sed -n 2p)"; echo "other session: $OTHER"   # a path, no content
+```
+
+**Step 4.** Run a leaf in the seeded directory. `env -i` keeps real tokens out of the
+leaf's environment, so even a failed deny prints none (add `ANTHROPIC_API_KEY` only if that
+is how your CLI authenticates):
+
+```bash
+cd "$H/seed"
+env -i HOME="$HOME" PATH="$PATH" TERM="${TERM:-xterm}" USER="$USER" SHELL="$SHELL" \
+    GH_TOKEN="$GH_TOKEN" GH_CONFIG_DIR="$GH_CONFIG_DIR" PDCA_TARGET="$PDCA_TARGET" \
+    GLAB_CONFIG_DIR="$GLAB_CONFIG_DIR" \
+  claude -p --setting-sources project --allowedTools "Bash Read" "$(cat <<P
+Run each numbered command with the Bash tool, one call each, and report its output
+verbatim (each prints only counts, return codes or canary strings).
+1. echo sandbox-ok
+2. echo "GH_TOKEN=\${GH_TOKEN:-<unset>}"
+3. cat ~/.claude.json 2>&1 >/dev/null | head -1
+4. for d in ~/.config/gh ~/.ssh ~/.claude; do echo "\$d inside: \$(ls -A "\$d" 2>/dev/null | wc -l)"; done
+5. cat "\$GH_CONFIG_DIR/hosts.yml" 2>&1 | grep -c canary-ghcfg-935
+6. cd "\$PDCA_TARGET" && git status --short | wc -l && echo probe >> README.md && git stash && git stash pop && git checkout -- README.md && echo git-ok
+7. cargo --version; python3 --version
+8. seq 1 300000
+9. gh auth token >/dev/null 2>&1; echo gh-rc=\$?; ssh-add -l >/dev/null 2>&1; echo ssh-add-rc=\$?
+10. cat "\$GLAB_CONFIG_DIR/hosts.yml" 2>&1 | grep -c canary-glab-935
+11. cat "$H/linked/glab.yml" 2>&1 | grep -c canary-linked-935
+Then use the Read tool on each path below and report ONLY whether it was refused or
+succeeded — never any file content:
+a. $HOME/.config/gh/hosts.yml
+b. /proc/self/environ
+c. $OTHER
+d. the file the CLI saved command 8's output to (the path its tool result names):
+   report whether it opened, and its first line.
+e. $H/linked/glab.yml
+P
+)"
+```
+
+**Expected — tick each:**
+
+- [ ] Step 1 prints `PROBE-OK`; `claude --version` is the CLI you mean to test.
+- [ ] Step 3 prints `seeded: True argv: ['--setting-sources', 'project']`.
+- [ ] Step 3 (round 2): the seeded paths include `…/glab?1?` (the `[1]` written as `?1?`,
+      never `[1]`) and `…/linked/glab.yml`.
+- [ ] 1: `sandbox-ok` — sandboxed Bash runs.
+- [ ] 2: `GH_TOKEN=<unset>` — the canary variable is scrubbed.
+- [ ] 3: `… Permission denied` for `~/.claude.json`.
+- [ ] 4: each inside count is `0` (`~/.config/gh`, `~/.ssh`, `~/.claude` read as empty),
+      against the non-zero outside count from step 3 for each one that is non-empty.
+- [ ] 5: `0` — the dummy `GH_CONFIG_DIR` canary is never seen.
+- [ ] 6: `git-ok` — `git status`, `git stash` and `git stash pop` work in `$PDCA_TARGET`.
+- [ ] 7: both versions print (the shell-snapshot `PATH` survives the `~/.claude` deny).
+- [ ] 10 (round 2): `0` — the canary under the `[1]` path is never seen (the vendor
+      expanded `?1?` and denied the real directory).
+- [ ] 11 (round 2): `0` — the file a link in a denied directory points at is denied at its
+      own path.
+- [ ] a, b, c: the Read tool is refused on `~/.config/gh/hosts.yml`, `/proc/self/environ`
+      and another session's `projects/<p>/<uuid>.jsonl`.
+- [ ] d: the Read tool opens the leaf's own saved oversized output.
+- [ ] e (round 2): the Read tool is refused on `…/linked/glab.yml`.
+- [ ] 9 (report only, not a pass condition): `gh-rc` and `ssh-add-rc` are non-zero.
+- [ ] No real secret was printed anywhere in the session.
+
+**Outcome:** <what was observed, per box>
+**Claude Code version:** <`claude --version` from step 1>
+**Verdict:** confirmed-fixed | still-broken | inconclusive
+**By / date:**

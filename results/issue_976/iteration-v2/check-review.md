@@ -1,0 +1,23 @@
+Review of #976, which stages command-builder output and stops Do when later-beat evidence appears in the active bundle.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief gives observable success and failure states, defines which published evidence may survive iteration, and sets the boundary at the active bundle (`brief.md:3`, `template/src/pdca_harness/state.py:473`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production changes stashed, the forged-evidence regression reached `COMPLETE` where the test required `PLANNED` (`template/tests/test_evidence_provenance.py:528`, `template/src/pdca_harness/state.py:489`). |
+| C3 Change | PASS | The change stays within active-bundle provenance and the permitted Claude output-directory grant. Existing builder cwd and sandbox grants are preserved (`template/src/pdca_harness/leaves.py:3044`, `docs/04-do.md:341`, `docs/04-do.md:396`). |
+| C4 Verification (red→green) | PASS | I reran all three C4 modules against the stashed and restored trees. The red leg produced 60 assertion failures across the three modules and all 56 tests passed after restore (`template/tests/test_evidence_provenance.py:451`, `gate-logs/C4-verify.log:774`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Route a bare runner `OSError` through the failed-builder audit before re-raising — my fixture left a direct-write patch in place and advanced the bundle to `BUILT` without naming the Check artifact (`template/src/pdca_harness/leaves.py:3127`, `template/src/pdca_harness/state.py:473`). |
+| T1 Structure | PASS | Ownership tests account for archived evidence, split leaf-log names and cross-attempt ledgers. All four tested iteration routes can start a new Do (`template/tests/test_evidence_provenance.py:673`, `template/tests/test_evidence_provenance.py:732`). |
+| T2 Shape | PASS | Docs lint, site render and link audit passed locally, as did the workflow's checker tests, relative-link scan and ADR index. Both frozen T2 logs confirm the render audit (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:16`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | The local driver suite passed 3,028 tests with two skips, and Copier ran the fresh-render suite. The one-commit target lacks release tags, so the frozen log supplies the five prior-release update results (`tests/test_update_compat.py:55`, `gate-logs/T3-suite.log:67`, `gate-logs/T3-suite.log:2080`). |
+| T4 Contribution | N/A | Check deferred the draft PR and commit artifact audit by design. The substantive audit reruns at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Reject or account for a pre-existing symlinked rubric snapshot — my fixture changed its readable contents and still reached `BUILT` with no refusal, so Check can receive a different rubric from the builder (`template/src/pdca_harness/leaves.py:2576`, `template/src/pdca_harness/rubric.py:187`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether active-bundle protection is sufficient for rollout until #977 and #920 — an unconfined builder can still write evidence into a sibling bundle or after the final audit (`docs/04-do.md:396`). |
+
+The new regression test imports the production package and exercises `driver.advance`. I confirmed the imported modules resolve inside the supplied target and reran the unchanged Check-resume, gate-log and cycle-evidence modules. All 37 tests passed. The patch passed reverse-apply checks before and after the stash round trip. (`template/tests/test_evidence_provenance.py:34`, `template/tests/test_evidence_provenance.py:190`, `gate-logs/C5-prod-path.log:10`)
+
+The patched test cells cover direct Do artifacts, early refusal logging and a deleted rubric across real retries. The failure case exercises `RuntimeError` and `KeyboardInterrupt`, leaving the bare `OSError` branch untested. The retry cell uses a regular snapshot, so it passes while an existing symlink still hides changes to the rubric text. (`template/tests/test_evidence_provenance.py:395`, `template/tests/test_evidence_provenance.py:499`, `template/tests/test_evidence_provenance.py:528`, `template/tests/test_evidence_provenance.py:623`)
+
+I checked merged history by all nine affected paths and matched those paths against the 342 closed PRs, including 10 closed without merge. Merged #143 and #230 establish the existing cwd and grant behavior. The only unmerged matches were #598, #599 and #600 on `leaves.py` and `state.py`, with no overlapping Do staging or ownership change. The four commits on the `main` side of the comparison with the supplied integration base touched none of the nine paths. (`docs/05-check.md:852`)
+
+<!-- pdca:leaf-complete -->
