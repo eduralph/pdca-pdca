@@ -1,0 +1,602 @@
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 0123cb2..be79026 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -418,6 +418,11 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+             # so the `no_verdict` callback above is never called for it.
+             found = [it._replace(no_verdict=True) for it in found]
+         items += found
++    # The sandbox posture each Check leaf was SPAWNED under (#917), read from its record and
++    # never from live config: a weaker one with no recorded reason reaches the human. HUMAN
++    # (a rebuild cannot change the sandbox) and no verdict (every Check spawns and records it
++    # again, so it is never deferred, #409).
++    items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _posture_items(d, cfg)]
+     # A gate that COULD NOT RUN is not builder-fixable — a rebuild cannot supply the missing
+     # mechanic — so it is HUMAN regardless of its (gate-kind) element: it never causes an
+     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check
+@@ -474,6 +479,87 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+     return items
+ 
+ 
++def _posture_records(d: Path) -> dict[str, Path]:
++    """``{leaf: record path}`` for every sandbox posture record this bundle holds (#917): the
++    reviewer's, then each Check advisory's. A stub leaf spawns nothing and writes none."""
++    paths = [("reviewer", d / state.REVIEW_POSTURE)] + [
++        (f"advisory:{p.name.removeprefix('check-advisory-').removesuffix('.posture.json')}", p)
++        for p in sorted(d.glob(state.ADVISORY_POSTURE_GLOB))]
++    return {leaf: p for leaf, p in paths if p.is_file()}
++
++
++def _weaker_posture(path: Path) -> tuple[str, str]:
++    """``(gap, reason)`` for one posture record: ``gap`` is :func:`state.posture_gap` (``""``
++    for a clean record, and for a leaf that was NOT spawned, whose ``_FAIL_STARTUP``
++    placeholder is already its §6 item); ``reason`` the ``[leaves.sandbox] posture_reason``
++    recorded at spawn. Fail closed: a record that cannot be read is a gap with no reason."""
++    try:
++        record = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return "the posture record is unreadable", ""
++    gap = state.posture_gap(record)
++    reason = record.get("posture_reason") if isinstance(record, dict) else None
++    return gap, (" ".join(reason.split()) if isinstance(reason, str) else "")
++
++
++def _ran_nothing(d: Path, leaf: str) -> bool:
++    """Whether ``leaf``'s artifact is a placeholder saying nothing it tried ran: it was never
++    launched (``startup-empty``), or its vendor sandbox could not start (``sandbox-empty``,
++    #934). That placeholder is the leaf's §6 report; no test ran under its posture (#917)."""
++    name = ("check-review.md" if leaf == "reviewer"
++            else f"check-advisory-{leaf.removeprefix('advisory:')}.md")
++    try:
++        text = (d / name).read_text(encoding="utf-8")
++    except OSError:
++        return False
++    return leaf_status(text) in (LEAF_STATUS_STARTUP, LEAF_STATUS_SANDBOX)
++
++
++def _reviewer_spawned_unrecorded(d: Path, cfg: Config) -> bool:
++    """A command-mode Check reviewer left this round's account (a review, or a settled error
++    log) but no posture record (#917). Live config decides only that a record was EXPECTED —
++    a stub writes none — never what the posture was: that is read from the record alone."""
++    if cfg.reviewer.mode != "command" or (d / state.REVIEW_POSTURE).exists():
++        return False
++    return ((d / "check-review.md").exists()
++            or state.leaf_ran_and_failed(d / state.REVIEW_ERROR_LOG))
++
++
++def _posture_item(leaf: str, gap: str) -> str:
++    return (f"reviewer sandbox posture ({leaf}): {gap} — weaker than the harness's own "
++            f"({state.POSTURE_CLEAN}), so the patch's tests this leaf re-ran could read this "
++            "host's credentials. Confirm they did not, then remove the cause or record why it "
++            "is accepted in `[leaves.sandbox] posture_reason` (docs 05).")
++
++
++def _posture_items(d: Path, cfg: Config) -> list[str]:
++    """One §6 text per Check leaf that ran under a weaker sandbox posture with no reason
++    recorded, and one for a command-mode reviewer that ran with no record at all."""
++    out = []
++    if _reviewer_spawned_unrecorded(d, cfg) and not _ran_nothing(d, "reviewer"):
++        out.append(_posture_item("reviewer", "no posture record was written for this run"))
++    for leaf, path in _posture_records(d).items():
++        gap, reason = _weaker_posture(path)
++        if gap and not reason and not _ran_nothing(d, leaf):
++            out.append(_posture_item(leaf, gap))
++    return out
++
++
++def _posture_line(d: Path, leaf: str, path: Path | None) -> str:
++    """The one §5 line for a weaker posture the operator accepted with a recorded reason
++    (#917): stated, never a tick. ``""`` for a clean posture, no record, no reason, or a leaf
++    under which nothing ran (:func:`_ran_nothing`)."""
++    if path is None or _ran_nothing(d, leaf):
++        return ""
++    gap, reason = _weaker_posture(path)
++    if not (gap and reason):
++        return ""
++    # The reason is operator text: it must not open an HTML comment that hides what follows.
++    line = (f"> **Sandbox posture:** {gap} — accepted by `[leaves.sandbox] posture_reason`: "
++            f"\"{reason}\"").replace("<!--", "<! --")
++    return line + "\n\n"
++
++
+ # The plan-advisory findings the human ticked in §6 at an iterate-do (#603). It lives under
+ # the `plan-advisory-` prefix, so it goes exactly when that evidence does: the iterate-plan
+ # archive (`driver._archive_iteration`) and a plan-advisory re-run (`leaves.py`, which
+@@ -596,8 +682,15 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     # the ledger once its round's SUMMARY is archived.
+     needs_human += _deferred_needs_human(d, needs_human)
+ 
++    # A weaker sandbox posture the operator accepted (#917) is STATED above the review it
++    # shaped — one line, no tick; without a reason it is a §6 item instead (above).
++    postures = _posture_records(d)
++    review_text = _posture_line(d, "reviewer", postures.get("reviewer")) + review_text.strip()
+     advisory_block = "\n".join(
+-        f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"
++        f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n"
++        + _posture_line(d, f"advisory:{p.stem.removeprefix('check-advisory-')}",
++                        postures.get(f"advisory:{p.stem.removeprefix('check-advisory-')}"))
++        + t.strip()
+         for p, t in zip(advisory_paths, advisory_texts)
+     )
+ 
+diff --git a/template/src/pdca_harness/config.py b/template/src/pdca_harness/config.py
+index 2e9ca18..92c1196 100644
+--- a/template/src/pdca_harness/config.py
++++ b/template/src/pdca_harness/config.py
+@@ -248,6 +248,14 @@ class Config:
+     # actually does instead. Also grants codex api.github.com, so the reviewer's prior-art check
+     # (#277) can be settled mechanically too. Empty/False (the default) ⇒ today's behaviour.
+     leaf_network_access: bool = False
++    # Why this instance accepts a Check reviewer sandbox weaker than the harness's own posture
++    # ([leaves.sandbox] posture_reason, issue #917). A reviewer / advisory leaf re-runs the
++    # patch's tests; when its family has no read deny (codex, gemini) or `unsandboxed_commands`
++    # / `network_access` widens its sandbox, those tests can reach this host's credentials.
++    # `pdca doctor` reports that MISSING and every bundle it ran for gets a §6 item; a reason
++    # here turns both into a WARN / a §5 line quoting it. It changes nothing the sandbox DOES.
++    # Instance-wide. Empty (the default), or anything but a non-empty string ⇒ absent.
++    leaf_posture_reason: str = ""
+     # Builder escalation ladder (issue #135): an OPEN list of stronger Do backends keyed
+     # on the attempt number ([[leaves.builder_escalation]] in pdca.toml). Each:
+     # {min_iteration, family, mode, argv}. On iterate, do_build picks the entry with the
+@@ -675,6 +683,18 @@ class Config:
+                   f"{_net!r} — treating it as FALSE (the grant stays closed). Write "
+                   "`network_access = true`, unquoted.", file=sys.stderr)
+         leaf_network_access = _net is True
++        # …and why a weaker reviewer sandbox posture is accepted (issue #917). Strict and fail
++        # CLOSED like `network_access` above: this key SILENCES a required doctor row and a §6
++        # item, so it counts only as a string with something in it. Anything else is reported
++        # and read as absent, which leaves the row MISSING and the item in §6.
++        _sandbox = leaves.get("sandbox", {})
++        _reason = _sandbox.get("posture_reason", "")
++        if "posture_reason" in _sandbox and not (isinstance(_reason, str) and _reason.strip()):
++            print(f"config: [leaves.sandbox] posture_reason must be a non-empty string, got "
++                  f"{_reason!r} — treating it as ABSENT (the reviewer sandbox posture stays "
++                  "MISSING in `pdca doctor` and NEEDS-HUMAN on every bundle it touches).",
++                  file=sys.stderr)
++        leaf_posture_reason = _reason.strip() if isinstance(_reason, str) else ""
+ 
+         # Builder escalation ladder (issue #135) — stronger Do backends keyed on attempt
+         # number. PDCA_LEAVES_MODE forces their mode too (CI / offline determinism); ""
+@@ -854,6 +874,7 @@ class Config:
+             advisory_leaves=advisory_leaves,
+             leaf_unsandboxed_commands=leaf_unsandboxed_commands,
+             leaf_network_access=leaf_network_access,
++            leaf_posture_reason=leaf_posture_reason,
+             advisory_selection=advisory_selection,
+             plan_advisory_leaves=plan_advisory_leaves,
+             plan_advisory_selection=plan_advisory_selection,
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index b51a1df..dea635c 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -5,10 +5,12 @@ edits automatically: every distinct command-leaf ``argv[0]`` must be on PATH
+ (with a per-family auth probe where one exists), ``gh`` must be present and
+ authenticated for publish/merge, the bundle root must be writable, and the
+ tracker ``notes_cmd``'s tool must resolve. When the harness will actually seed a
+-**bounded leaf sandbox** — a `[leaves.sandbox]` exemption, on a leaf whose family
++**fail-closed leaf sandbox** — any command-mode reviewer / advisory leaf whose family
+ can be confined to it — its dependencies are checked too, because a sandbox that
+-cannot start does not fail: it silently does not confine (#289). On Linux the leaf's
+-``bwrap`` is also probed for the nested user namespace the sandbox needs (#950).
++cannot start leaves that leaf unrun (#289, #936). On Linux the leaf's ``bwrap`` is
++also probed for the nested user namespace the sandbox needs (#950). Each reviewer /
++advisory leaf's **sandbox posture** gets a row too (#917): MISSING when the patch's
++tests it re-runs could read this host's credentials, unless the instance recorded why.
+ Instance-specific prerequisites
+ (a Docker engine image, sibling checkouts, a scraper browser, …) are declared
+ as data in ``pdca.toml``::
+@@ -37,6 +39,8 @@ idempotent — the doctor never installs or changes anything.
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import io
+ import os
+ import shutil
+ import subprocess
+@@ -220,14 +224,16 @@ def _nested_userns_probe() -> tuple[str, str]:
+ 
+ 
+ def _sandbox_expected(cfg: Config) -> bool:
+-    """True iff the harness will actually SEED a bounded sandbox into a leaf — so a missing
+-    dependency is a false security claim, not merely an absent feature.
++    """True iff the harness will actually SEED a fail-closed sandbox into a leaf — so a missing
++    dependency is not an absent feature but a leaf that refuses to run.
+ 
+-    That is exactly: a `[leaves.sandbox] unsandboxed_commands` exemption is configured, AND at
+-    least one **sandboxed** leaf (reviewer / advisory) runs in command mode on a family that can
+-    be confined to the harness's own settings (`settings_scope_argv` — claude). Those are the
+-    only runs where `leaves._seed_sandbox_settings` writes `sandbox.enabled` and the harness
+-    promises "only the named commands escape".
++    That is exactly: at least one **sandboxed** Check leaf (reviewer / advisory) runs in command
++    mode on a family that can be confined to the harness's own settings (`settings_scope_argv`
++    — claude), or that the harness confines anyway (#936: a leaf in an allowed claude shape on
++    any family but codex / gemini). Since #936 `leaves._seed_sandbox_settings` seeds
++    `sandbox.enabled` + `failIfUnavailable` into EVERY such leaf, exemption or none. These rows
++    used to ride on a `[leaves.sandbox] unsandboxed_commands` exemption, as the seed did; with
++    the seed unconditional, so are they (#917), and so is #950's nested-namespace row below.
+ 
+     Two earlier signals were WRONG, and both are gone (PR #290 review):
+ 
+@@ -235,9 +241,9 @@ def _sandbox_expected(cfg: Config) -> bool:
+       leaf. The leaf runs from a **temp cwd**, so it never loads the project's settings at all —
+       only the file the harness seeds there. Reading it told the operator to install bwrap/socat
+       for a leaf sandbox that was never going to exist.
+-    * ignoring the family made the rows fire for a **codex** reviewer, whose exemption
+-      `_seed_sandbox_settings` REFUSES (it cannot be bounded) and whose sandbox is its own —
+-      demanding claude's dependencies for a run that never uses them, as a REQUIRED failure.
++    * ignoring the family made the rows fire for a **codex** reviewer, whose sandbox is its own
++      (it reads none of the seeded file) — demanding claude's dependencies for a run that never
++      uses them, as a REQUIRED failure.
+ 
+     The operator's own ambient sandbox (their user-scope `~/.claude/settings.json`) is theirs,
+     not the harness's claim, so it is not checked here.
+@@ -252,11 +258,57 @@ def _sandbox_expected(cfg: Config) -> bool:
+     if any(cfg.profile(leaf).settings_scope_argv
+            for role, leaf in leaves_map.items() if role.startswith("plan-advisory:")):
+         return True
+-    if not getattr(cfg, "leaf_unsandboxed_commands", None):
+-        return False
+-    return any(cfg.profile(leaf).settings_scope_argv
+-               for role, leaf in leaves_map.items()
+-               if role == "reviewer" or role.startswith("advisory:"))
++    return any(cfg.profile(leaf).settings_scope_argv or posture["denies_reads"]
++               for role, (leaf, posture) in _check_postures(cfg, quiet=True).items())
++
++
++def _check_postures(cfg: Config, *, quiet: bool = False) -> dict[str, tuple[LeafConfig, dict]]:
++    """``{role: (leaf, posture)}`` for every command-mode Check reviewer / advisory, the posture
++    being the record its spawn will write (:func:`leaves.sandbox_posture`, #917). ``quiet``
++    swallows the notes that reading prints, for a caller that is not the one reporting it."""
++    from . import leaves  # lazy: doctor stays import-light
++    out = {}
++    with contextlib.redirect_stderr(io.StringIO()) if quiet else contextlib.nullcontext():
++        for role, leaf in _command_leaves(cfg).items():
++            if role == "reviewer" or role.startswith("advisory:"):
++                out[role] = (leaf, leaves.sandbox_posture(cfg, leaf))
++    return out
++
++
++def _posture_rows(r: _Report, cfg: Config) -> None:
++    """One "reviewer sandbox posture" row per command-mode Check reviewer / advisory and plan
++    advisory (#917): what the record its spawn writes will say, so the row says before a run
++    what the bundle says after it (§6 / §5, ``assemble``).
++
++    OK for a posture that is seeded, read-denying (a NAMED-MINIMUM deny: a fixed list of
++    credential locations, not all of ``$HOME``), env-scrubbed and un-widened. MISSING
++    (required) for anything else — a family with no read deny (codex, gemini), or a sandbox
++    `unsandboxed_commands` / `network_access` widened — unless `[leaves.sandbox]
++    posture_reason` records why, which makes it a WARN quoting the reason. A leaf the harness
++    will not spawn at all is MISSING whatever the reason: that is no posture to accept. A plan
++    advisory takes none of the Check grants, so only its family can make it weaker."""
++    from . import leaves, state  # lazy: doctor stays import-light
++    rows = {role: posture for role, (_leaf, posture) in _check_postures(cfg).items()}
++    rows.update({role: leaves.sandbox_posture(cfg, leaf, plan=True)
++                 for role, leaf in _command_leaves(cfg).items()
++                 if role.startswith("plan-advisory:")})
++    for role, posture in rows.items():
++        label = f"reviewer sandbox posture ({role})"
++        gap = state.posture_gap(posture)
++        if posture.get("spawned") is False:
++            r.row(MISSING, label,
++                  f"the harness will NOT spawn this leaf: {posture.get('not_spawned', '')} "
++                  "— every review it should give is a placeholder (docs 05)", required=True)
++        elif not gap:
++            r.row(OK, label, f"{posture['family']} leaf: {state.POSTURE_CLEAN}")
++        elif posture["posture_reason"]:
++            r.row(WARN, label, f"{gap} — accepted, [leaves.sandbox] posture_reason = "
++                               f"{posture['posture_reason']!r}")
++        else:
++            r.row(MISSING, label,
++                  f"{gap} — the patch's tests this leaf re-runs could read this host's "
++                  "credentials; use a claude leaf / drop the widening key, or record why in "
++                  "[leaves.sandbox] posture_reason (docs 05)", required=True)
+ 
+ 
+ def _auth_probe(family: str) -> tuple[str, str] | None:
+@@ -807,8 +859,8 @@ def run(cfg: Config, *, strict: bool = False) -> int:
+         for tool, (why, package) in _SANDBOX_DEPS.items():
+             r.row(OK if _have(tool) else MISSING, f"{tool} ({why})",
+                   "" if _have(tool) else
+-                  f"sudo apt install {package} — without it the leaf sandbox silently does NOT "
+-                  "engage and the bounded exemption does not hold",
++                  f"sudo apt install {package} — without it the leaf sandbox cannot start, "
++                  "and every claude reviewer leaf refuses to run (failIfUnavailable)",
+                   required=True)
+         # Present is not enough on an AppArmor host that restricts user namespaces: the
+         # sandbox then cannot START (#950). Linux only (bwrap is Linux's); no bwrap ⇒ the
+@@ -820,6 +872,12 @@ def run(cfg: Config, *, strict: bool = False) -> int:
+             status, hint = _nested_userns_probe()
+             r.row(status, "nested user namespaces (bwrap)", hint, required=True)
+ 
++    if any(role == "reviewer" or role.startswith(("advisory:", "plan-advisory:"))
++           for role in _command_leaves(cfg)):
++        print()
++        print("== reviewer sandbox posture ==")
++        _posture_rows(r, cfg)
++
+     print()
+     print("== workspace ==")
+     # Footprint preflight (issue #297): quota exhaustion mid-`cargo test` produces an
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 05693a8..21e17d0 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -3681,6 +3681,9 @@ def run_review(d: Path, cfg: Config) -> None:
+     if cfg.reviewer.mode == "command":
+         _run_review_sandboxed(d, cfg)
+         return
++    # A stub spawns nothing, so it runs under no sandbox posture: a record an earlier
++    # command-mode round left would describe a leaf that did not run this time (#917).
++    (d / state.REVIEW_POSTURE).unlink(missing_ok=True)
+     _stub_review(d, cfg)
+ 
+ 
+@@ -4720,11 +4723,18 @@ def _sandbox_argv(cfg: Config, profile: families.FamilyProfile, *,
+     (``allowedDomains``, #277), which is strictly better where it exists.
+     """
+     argv = _settings_scope_argv(cfg, profile, confined=confined) if seeded else []
+-    if cfg.leaf_network_access and profile.network_argv:
++    if _network_widened(cfg, profile):
+         argv += list(profile.network_argv)
+     return argv
+ 
+ 
++def _network_widened(cfg: Config, profile: families.FamilyProfile) -> bool:
++    """Whether ``[leaves.sandbox] network_access`` takes effect for a leaf on ``profile``: only
++    a family with a ``network_argv`` (codex) is handed the grant (:func:`_sandbox_argv`), so only
++    there does it widen the sandbox (#917's posture record reads this same predicate)."""
++    return bool(cfg.leaf_network_access and profile.network_argv)
++
++
+ def _settings_scope_argv(cfg: Config, profile: families.FamilyProfile, *,
+                          confined: bool = False) -> list[str]:
+     """Flags confining the leaf to the settings the harness SEEDS — nothing of the operator's.
+@@ -5037,22 +5047,112 @@ def _seed_plan_sandbox_settings(sandbox: Path, profile: families.FamilyProfile,
+         return False
+ 
+ 
++def _leaf_family(leaf: LeafConfig) -> str:
++    """The family key a Check leaf is judged by (:func:`_check_leaf_confinement`): none is
++    claude."""
++    return (leaf.family or "").strip().lower() or "claude"
++
++
++def _posture_record(cfg: Config, leaf: LeafConfig, *, spawned: bool, seeded: bool,
++                    denies_reads: bool, scrubs_env: bool, widened_by: list[str]) -> dict:
++    """One sandbox posture record (#917): the shape the spawn writes, ``doctor`` judges and
++    ``assemble`` reads (:func:`state.posture_gap`)."""
++    return {"spawned": spawned, "family": _leaf_family(leaf), "seeded": seeded,
++            "denies_reads": denies_reads, "scrubs_env": scrubs_env, "widened_by": widened_by,
++            "posture_reason": cfg.leaf_posture_reason}
++
++
++def _seeded_posture(cfg: Config, leaf: LeafConfig, confine: _Confinement,
++                    sandbox: Path) -> dict:
++    """The posture a Check leaf is about to be spawned under (#917), read off the policy file
++    :func:`_seed_sandbox_settings` left in ``sandbox`` — never re-derived from config. The
++    deny counts only for a leaf the harness CONFINES to that file (#936: the built-in profile
++    and the scope flag); any other family may never read it, so for it the deny binds nothing.
++    """
++    try:
++        policy = json.loads((sandbox / ".claude" / "settings.json").read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        policy = None
++    box = policy.get("sandbox") if isinstance(policy, dict) else None
++    box = box if isinstance(box, dict) else {}
++    filesystem = box.get("filesystem") if isinstance(box.get("filesystem"), dict) else {}
++    credentials = box.get("credentials") if isinstance(box.get("credentials"), dict) else {}
++    held = confine.confined
++    widened = []
++    if held and box.get("excludedCommands"):
++        widened.append("unsandboxed_commands")
++    if _network_widened(cfg, confine.profile):
++        widened.append("network_access")
++    return _posture_record(
++        cfg, leaf, spawned=True, seeded=bool(filesystem.get("denyRead")),
++        denies_reads=held and bool(filesystem.get("denyRead")),
++        scrubs_env=held and bool(credentials.get("envVars")), widened_by=widened)
++
++
++def _write_posture(path: Path, record: dict) -> None:
++    """Write ``record`` at ``path``. A failed write takes any stale record with it: no record
++    is read as a weaker posture (``assemble``), a stale clean one would not be."""
++    try:
++        path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
++    except OSError as exc:
++        print(f"leaves: could not write {path.name} ({exc}); the bundle will report this "
++              "leaf's sandbox posture as unknown", file=sys.stderr)
++        with contextlib.suppress(OSError):
++            path.unlink(missing_ok=True)
++
++
++def sandbox_posture(cfg: Config, leaf: LeafConfig, *, plan: bool = False) -> dict:
++    """The posture a command-mode leaf WILL be spawned under, for ``pdca doctor`` (#917): the
++    same record shape a Check spawn writes, from the same reading of the leaf
++    (:func:`_check_leaf_confinement`), with no file written. A confined leaf is always seeded
++    with the deny or not spawned at all (#936), so its seed is taken as landing; one the
++    harness will not spawn reads ``spawned: false`` with ``not_spawned`` saying why.
++
++    ``plan``: a plan-advisory leaf, seeded by :func:`_seed_plan_sandbox_settings` for a family
++    with a scope flag, with the same deny and none of the Check grants, so never widened."""
++    if plan:
++        held = bool(cfg.profile(leaf).settings_scope_argv)
++        return _posture_record(cfg, leaf, spawned=True, seeded=held, denies_reads=held,
++                               scrubs_env=held, widened_by=[])
++    try:
++        confine = _check_leaf_confinement(cfg, leaf)
++    except _LeafNotSpawned as exc:
++        return {**_posture_record(cfg, leaf, spawned=False, seeded=False, denies_reads=False,
++                                  scrubs_env=False, widened_by=[]),
++                "not_spawned": str(exc)}
++    held = confine.confined
++    widened = []
++    if held and cfg.leaf_unsandboxed_commands:
++        widened.append("unsandboxed_commands")
++    if _network_widened(cfg, confine.profile):
++        widened.append("network_access")
++    return _posture_record(cfg, leaf, spawned=True, seeded=held or confine.deny_always,
++                           denies_reads=held, scrubs_env=held, widened_by=widened)
++
++
+ def _confine_and_seed(cfg: Config, leaf: LeafConfig, sandbox: Path, error_log: Path,
+-                      unavailable: Callable[[str, str], None]):
++                      unavailable: Callable[[str, str], None], posture: Path):
+     """Both Check sites' one reading of ``leaf`` (#936): seed ``sandbox`` and return the
+     profile the leaf spawns with and its sandbox flags; or ``None`` when it is NOT spawned.
+     That is filed as a leaf that never ran: ``_FAIL_STARTUP`` through the site's own
+     ``unavailable``, as a spawn's ``OSError`` is (:func:`_failure_class`), never
+     ``_FAIL_SANDBOX`` (only the vendor's evidence sets it), the error log written FIRST and
+     SETTLED, so ``review_never_ran``, the CHECKED-resume skip and the §6 placeholder take
+-    their existing routes; a stale memory log is cleared, as the retry loop does."""
++    their existing routes; a stale memory log is cleared, as the retry loop does.
++
++    Either way the leaf's sandbox posture record is written at ``posture`` (#917): what was
++    seeded for a leaf about to be spawned, ``spawned: false`` for one that is not."""
+     try:
+         confine = _check_leaf_confinement(cfg, leaf)
+         seeded = _seed_sandbox_settings(cfg, sandbox, confine.profile, confined=confine.confined,
+                                         deny_always=confine.deny_always)
++        _write_posture(posture, _seeded_posture(cfg, leaf, confine, sandbox))
+         return confine.profile, _sandbox_argv(cfg, confine.profile, seeded=seeded,
+                                               confined=confine.confined)
+     except _LeafNotSpawned as exc:
++        _write_posture(posture, _posture_record(cfg, leaf, spawned=False, seeded=False,
++                                                denies_reads=False, scrubs_env=False,
++                                                widened_by=[]))
+         reason = (f"{exc}; so the harness did NOT spawn the leaf: it would have re-run the "
+                   "bundle's code outside the sandbox policy that keeps your credentials from it"
+                   ).replace("<!--", "<! --")
+@@ -5099,7 +5199,8 @@ def _run_review_sandboxed(d: Path, cfg: Config) -> None:
+         def unavailable(reason: str, failure: str) -> None:
+             _review_unavailable(d, reason, failure=failure, error_log=error_log)
+ 
+-        if (got := _confine_and_seed(cfg, cfg.reviewer, sandbox, error_log, unavailable)) is None:
++        if (got := _confine_and_seed(cfg, cfg.reviewer, sandbox, error_log, unavailable,
++                                     d / state.REVIEW_POSTURE)) is None:
+             return
+         profile, flags = got
+         # Ground citations on the brief's target checkout (#75): name it via $PDCA_TARGET
+@@ -5361,6 +5462,12 @@ def advisory_error_log(d: Path, leaf_id: str) -> Path:
+     return d / f"check-advisory-{leaf_id}.error.log"
+ 
+ 
++def advisory_posture(d: Path, leaf_id: str) -> Path:
++    """The sandbox posture record an advisory leaf's spawn writes (#917), the twin of the
++    reviewer's ``state.REVIEW_POSTURE`` (:data:`state.ADVISORY_POSTURE_GLOB` matches it)."""
++    return d / f"check-advisory-{leaf_id}.posture.json"
++
++
+ def _advisory_leaf(spec: dict, table: str, leaf_id: str) -> LeafConfig:
+     """The :class:`LeafConfig` for one ARRAY-form advisory spec — ``[[leaves.advisory]]``
+     (#64) and ``[[leaves.plan_advisory]]`` (#301) alike.
+@@ -5504,6 +5611,7 @@ def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) ->
+         if leaf.mode == "command":
+             _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
+         else:
++            advisory_posture(d, leaf_id).unlink(missing_ok=True)   # see `run_review` (#917)
+             _stub_advisory(d, spec, leaf_id)
+ 
+ 
+@@ -5527,7 +5635,8 @@ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict,
+         def unavailable(reason: str, failure: str) -> None:
+             _advisory_unavailable(d, leaf_id, reason, failure=failure, error_log=error_log)
+ 
+-        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable)) is None:
++        if (got := _confine_and_seed(cfg, leaf, sandbox, error_log, unavailable,
++                                     advisory_posture(d, leaf_id))) is None:
+             return
+         profile, flags = got
+         # Same #419 shape as _run_review_sandboxed: a bundle with a patch gets a
+diff --git a/template/src/pdca_harness/state.py b/template/src/pdca_harness/state.py
+index c6817c4..258e947 100644
+--- a/template/src/pdca_harness/state.py
++++ b/template/src/pdca_harness/state.py
+@@ -95,6 +95,15 @@ SAME_WAVE_PARKED = "same-wave-replan-parked"
+ # log MEANS is :func:`leaf_ran_and_failed` below — never the path's existence.
+ REVIEW_ERROR_LOG = "check-review.error.log"
+ 
++# The sandbox posture the reviewer leaf was SPAWNED under (#917): its family, whether the
++# harness's deny policy was seeded, whether that policy denies credential reads and scrubs
++# credential env vars, what widened it, and `[leaves.sandbox] posture_reason` — written by
++# ``leaves`` at spawn, read by ``assemble`` for §5/§6 (never live config, so the bundle
++# reports what the leaf RAN under). An advisory leaf's twin is
++# ``check-advisory-<id>.posture.json`` (:data:`ADVISORY_POSTURE_GLOB`).
++REVIEW_POSTURE = "check-review.posture.json"
++ADVISORY_POSTURE_GLOB = "check-advisory-*.posture.json"
++
+ # The settlement marker (#540) — the ONE point of truth for what an ``*.error.log`` means,
+ # and what makes it safe for one to exist before its leaf has finished.
+ #
+@@ -148,6 +157,9 @@ DOWNSTREAM_OF_BRIEF = [
+     "check-gates.json",
+     "check-gates.md",
+     "check-review.md",
++    # The posture the reviewer ran under (#917): Check-owned and rewritten at every spawn, so
++    # it archives with the review it describes. Each advisory's twin is in DOWNSTREAM_GLOBS.
++    REVIEW_POSTURE,
+     "SUMMARY.md",
+     # The rubric snapshot (#314): a Do/Check-era artifact, so an iterate archives it and
+     # the rebuild takes a fresh one — a rubric that changed between attempts SHOULD apply
+@@ -186,7 +198,8 @@ DOWNSTREAM_OF_BRIEF = [
+ # a cycle ran), so those two answers cannot drift apart. `*.memory.jsonl` is a leaf run's
+ # scope telemetry (`leaves._MemoryTelemetry`): per-attempt like its `*.error.log` twin, so
+ # it archives with the round it describes — and a bundle can only hold one if a leaf ran.
+-DOWNSTREAM_GLOBS = ("check-advisory-*.md", "*.error.log", "*.memory.jsonl")
++DOWNSTREAM_GLOBS = ("check-advisory-*.md", ADVISORY_POSTURE_GLOB, "*.error.log",
++                    "*.memory.jsonl")
+ 
+ # Cycle evidence that must NOT be archived — the one set where "what the archive moves"
+ # and "what proves a cycle ran" deliberately differ, so it is deliberately NOT read by
+@@ -263,6 +276,8 @@ EVIDENCE_OWNERS: dict[str, str] = {
+     GATE_LOGS_DIR: OWNER_CHECK,
+     "check-review.md": OWNER_CHECK,
+     "check-advisory-*.md": OWNER_CHECK,
++    REVIEW_POSTURE: OWNER_CHECK,
++    ADVISORY_POSTURE_GLOB: OWNER_CHECK,
+     "check-*.error.log": OWNER_CHECK,
+     "check-*.memory.jsonl": OWNER_CHECK,
+     "size-signal.json": OWNER_CHECK,
+@@ -299,6 +314,42 @@ def evidence_owners(name: str) -> set[str]:
+             if fnmatch.fnmatchcase(folded, pattern.casefold())}
+ 
+ 
++#: What a clean posture (:func:`posture_gap` ``""``) is, in words. "Named-minimum": the deny
++#: is a fixed list of credential locations, not all of ``$HOME`` (#855 sign-off).
++POSTURE_CLEAN = ("seeded policy, named-minimum deny of credential reads, credential env "
++                 "scrubbed, un-widened")
++
++
++def posture_gap(record: object) -> str:
++    """How a sandbox posture record (:data:`REVIEW_POSTURE`, #917) falls short of the harness's
++    own posture, or ``""`` when it is seeded, read-denying, env-scrubbed and un-widened. Fail
++    closed: only a positive ``true`` / an empty list counts, so a record that does not state a
++    field, or is not a record at all, has a gap. A record of a leaf that was NOT spawned
++    (``"spawned": false``) has none: nothing ran under it."""
++    if not isinstance(record, dict):
++        return "the posture record is unreadable"
++    if record.get("spawned") is False:
++        return ""
++    gaps = []
++    if record.get("seeded") is not True:
++        gaps.append("no deny policy seeded")
++    if record.get("denies_reads") is not True:
++        gaps.append("credential reads NOT denied")
++    if record.get("scrubs_env") is not True:
++        gaps.append("credential env NOT scrubbed")
++    widened = record.get("widened_by")
++    if not isinstance(widened, list):
++        gaps.append("widening not stated")
++    elif widened:
++        gaps.append("widened by " + ", ".join(str(w) for w in widened))
++    if not gaps:
++        return ""
++    family = record.get("family")
++    text = (f"{family if isinstance(family, str) and family else 'unknown-family'} leaf: "
++            + "; ".join(gaps))
++    return " ".join(text.split())   # one line, whatever the record held
++
++
+ def survives_iterate(name: str) -> bool:
+     """True if ``name`` is one of :data:`SURVIVES_ITERATE` (case-insensitively)."""
+     return name.casefold() in {n.casefold() for n in SURVIVES_ITERATE}
