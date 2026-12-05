@@ -1,0 +1,636 @@
+"""Do puts back what its builder changed in the bundle (#920).
+
+A Do builder is not confined (#977), so it can rewrite or delete a file that was in its own
+bundle before Do and that another beat owns: the brief, the plan review's artifacts and
+cleared-findings ledger, an attempt archive, the driver's ledgers. #976 names such a change
+and refuses that one Do, but left the rewrite in place, so the next Do (in an unattended
+`pdca flow`, its next round) built on it unflagged, and a retry inside the same Do read it.
+Now the driver holds the launch bytes of every audited entry in memory and puts back what
+changed: once the builder stops, however it stopped, and before each retry.
+
+Offline fixture, as in test_evidence_provenance.py: a temp instance root, a local git target
+(so Do runs in a real lane worktree), `driver.advance` from PLANNED with a command-mode
+builder. Single-attempt cells fake `leaves._invoke_leaf_resilient`; every retry cell runs the
+REAL retry wrapper and fakes only the spawn, `leaves._invoke`. The cells use only names the
+base already has, so with the change reverted the module fails on assertions, never on an
+ImportError.
+
+Run from the template root:  PYTHONPATH=src python -m unittest tests.test_do_input_hold
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess as sp
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from pdca_harness import assemble, autoiterate, driver, leaves, signoff, state
+from pdca_harness.config import Config, LeafConfig
+
+OUT_ENV = "PDCA_DO_OUTPUT"
+#: The refusal Do raises; a class nothing raises if the name is ever gone.
+REFUSED = getattr(leaves, "DoRefused", None) or type("DoRefusedMissing", (Exception,), {})
+TEST_FILE = "tests/test_x.py"
+STAGED_PATCH = "--- a/f\n+++ b/f\n@@ staged @@\n"
+STAGED_TEST = "def test_x():\n    assert True\n"
+BRIEF = ("- **Slug:** hold\n- **Repo + branch target:** org/repo @ main\n"
+         f"- **Test file:** {TEST_FILE}\n"
+         "- **Success criterion:** what the planner wrote\n")
+#: A brief the builder rewrote: its own success criterion, and a close hint that makes the
+#: next Do write a close marker instead of building (`driver._close_class`).
+FORGED_BRIEF = (BRIEF.replace("what the planner wrote", "whatever the builder did")
+                + "- **Disposition hint:** duplicate\n")
+FINDING = "the retry case in the brief cannot be reached as it is written"
+TRAILER = getattr(assemble, "LEAF_COMPLETE_TRAILER", "<!-- pdca:leaf-complete -->")
+ADVISORY = f"# Plan advisory — plan-reviewer\n\n- NEEDS-HUMAN — {FINDING}\n\n{TRAILER}\n"
+MIB = 1 << 20
+LONG = "n" * 249 + ".json"  # 254 bytes: a name derived from it would pass NAME_MAX (255)
+
+
+def _cfg(root: Path, builder: LeafConfig) -> Config:
+    return Config(
+        root=root,
+        bundle_root=root / "results",
+        process_dir=root / "process",
+        templates_dir=root / "templates",
+        default_branch="main",
+        tracker_system="github",
+        tracker_url="",
+        issue_id_example="1",
+        builder=builder,
+        reviewer=LeafConfig(mode="stub", family="codex"),
+        base_remote="origin",
+    )
+
+
+def _stage(dest: Path) -> None:
+    """Write the builder's outputs into ``dest``."""
+    (dest / "patch.diff").write_text(STAGED_PATCH, encoding="utf-8")
+    (dest / "build-notes.md").write_text("# notes\n", encoding="utf-8")
+    (dest / TEST_FILE).parent.mkdir(parents=True, exist_ok=True)
+    (dest / TEST_FILE).write_text(STAGED_TEST, encoding="utf-8")
+
+
+def _bytes(p: Path) -> bytes | None:
+    """``p``'s bytes, or ``None`` when it is gone (so a comparison fails, never raises)."""
+    try:
+        return p.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _tree(p: Path) -> dict[str, object]:
+    """What ``p`` is, as a reader finds it: ``p`` itself under ``""`` and each path under it,
+    mapped to a file's bytes, ``"dir"``, or ``("link", target)``. Never follows a link."""
+    def one(q: Path) -> object:
+        mode = os.lstat(q).st_mode
+        if stat.S_ISLNK(mode):
+            return ("link", os.readlink(q))
+        return "dir" if stat.S_ISDIR(mode) else q.read_bytes()
+
+    if not os.path.lexists(p):
+        return {}
+    found = {"": one(p)}
+    if found[""] == "dir":
+        for top, dirs, files in os.walk(p):
+            for name in dirs + files:
+                q = Path(top) / name
+                found[q.relative_to(p).as_posix()] = one(q)
+    return found
+
+
+def _clause(line: str, name: str) -> str:
+    """What ``line`` says about ``name``: the text after the JSON list that holds it, up to
+    the end of that clause (``;``) or sentence."""
+    decoder = json.JSONDecoder()
+    i = 0
+    while (j := line.find("[", i)) != -1:
+        try:
+            names, end = decoder.raw_decode(line, j)
+        except ValueError:
+            i = j + 1
+            continue
+        if isinstance(names, list) and name in names:
+            rest = line[end:]
+            cut = [k for k in (rest.find(";"), rest.find(". ")) if k != -1]
+            return rest[:min(cut)] if cut else rest
+        i = end
+    return ""
+
+
+def _says_put_back(line: str, name: str) -> bool:
+    said = _clause(line, name).lower()
+    return "put back" in said and "not put back" not in said and "not be put back" not in said
+
+
+def _says_not_put_back(line: str, name: str) -> bool:
+    said = _clause(line, name).lower()
+    return "not put back" in said or "not be put back" in said
+
+
+class _Fake:
+    """One builder run, as `leaves._invoke_leaf_resilient`: ``mutate(bundle, dest)`` acts on
+    the bundle first (``bundle == dest`` never: Do always gives an output directory here),
+    then the outputs are staged in ``$PDCA_DO_OUTPUT``; then raise ``raise_`` or return
+    ``result`` (None = exit 0)."""
+
+    def __init__(self, d: Path, *, mutate=None, result=None,
+                 raise_: BaseException | None = None) -> None:
+        self.d, self.mutate, self.result, self.raise_ = d, mutate, result, raise_
+        self.calls = 0
+
+    def __call__(self, leaf, workdir, prompt, **kw):
+        self.calls += 1
+        dest = Path((kw.get("env") or {}).get(OUT_ENV) or self.d)
+        if self.mutate is not None:
+            self.mutate(self.d, dest)
+        if dest != self.d:
+            _stage(dest)
+        if self.raise_ is not None:
+            raise self.raise_
+        return self.result
+
+
+class _Case(unittest.TestCase):
+    """A temp instance root beside a local git target; one PLANNED bundle per case."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.root = self.tmp / "instance"
+        self.root.mkdir()
+        self.primary = self.tmp / "checkout"
+        origin = self.tmp / "origin.git"
+        sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        sp.run(["git", "clone", "-q", str(origin), str(self.primary)], check=True,
+               capture_output=True)
+        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T")):
+            self._git(*args)
+        (self.primary / "f").write_text("base\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "base")
+        self._git("branch", "-M", "main")
+        self._git("push", "-q", "-u", "origin", "main")
+        self.cfg = _cfg(self.root, LeafConfig(mode="command", family="claude",
+                                              argv=["claude", "-p"]))
+        self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
+        self.d = self.cfg.bundle("HOLD1")
+        self.d.mkdir(parents=True)
+        (self.d / "brief.md").write_text(BRIEF, encoding="utf-8")
+        self.assertEqual(state.state(self.d), state.PLANNED)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _git(self, *a: str) -> None:
+        sp.run(["git", "-C", str(self.primary), *a], check=True, capture_output=True)
+
+    def _write(self, rel: str, text: str) -> None:
+        p = self.d / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+    def _run(self, fake, *, raises: type[BaseException] | None = None,
+             patch: str = "_invoke_leaf_resilient") -> str:
+        """One `driver.advance` with ``fake`` as the builder; returns what went to stderr."""
+        err = io.StringIO()
+        with mock.patch.object(leaves, patch, fake), mock.patch.object(leaves.time, "sleep"), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()):
+            if raises is None:
+                driver.advance(self.d, self.cfg)
+            else:
+                try:
+                    driver.advance(self.d, self.cfg)
+                except raises:
+                    pass
+                except Exception as exc:  # noqa: BLE001 — the wrong error is a failed check
+                    self.fail(f"{type(exc).__name__} raised, not {raises.__name__}: {exc}")
+                else:
+                    self.fail(f"{raises.__name__} not raised")
+        return err.getvalue()
+
+    def _one_line(self, err: str, name: str) -> str:
+        """The ONE stderr line naming ``name`` (as the line spells it, json-quoted)."""
+        lines = [ln for ln in err.splitlines() if json.dumps(name) in ln]
+        self.assertEqual(len(lines), 1, f"want one line naming {name!r}:\n{err}")
+        return lines[0]
+
+    def _assert_put_back(self, err: str, *names: str) -> None:
+        for name in names:
+            line = self._one_line(err, name)
+            self.assertTrue(_says_put_back(line, name), f"{name!r} not named as put back:\n{line}")
+
+    def _assert_not_put_back(self, err: str, *names: str) -> None:
+        for name in names:
+            line = self._one_line(err, name)
+            self.assertTrue(_says_not_put_back(line, name),
+                            f"{name!r} not named as NOT put back:\n{line}")
+
+    def _refused_planned(self) -> None:
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertFalse(os.path.lexists(self.d / "patch.diff"), "something was copied in")
+        self.assertFalse(os.path.lexists(self.d / "build-notes.md"), "something was copied in")
+
+    def _seed_inputs(self) -> dict[str, dict]:
+        """Plan- and driver-owned inputs of a PLANNED bundle that was iterated once; returns
+        their trees."""
+        self._write("notes.json", json.dumps({"comments": ["the reporter's thread"]}) + "\n")
+        self._write("sources/issue.json", json.dumps({"title": "the issue"}) + "\n")
+        self._write("sources/attachments/log.txt", "a log the reporter attached\n")
+        self._write("iteration-v1/SUMMARY.md", "# Summary of attempt 1\n")
+        self._write("iteration-v1/patch.diff", "--- attempt 1\n")
+        self._write("iteration-v1/gate-logs/C4-verify.log", "red, then green\n")
+        self._write("split-lineage.json", json.dumps({"parent": "1"}) + "\n")
+        self._write("sizing.json", json.dumps({"band": "medium"}) + "\n")
+        return {n: _tree(self.d / n) for n in ("notes.json", "sources", "iteration-v1",
+                                               "split-lineage.json", "sizing.json")}
+
+
+# --------------------------------------------------------------------------------------
+# (a) Put back once the builder stops.
+# --------------------------------------------------------------------------------------
+class WhatTheBuilderChangedIsPutBack(_Case):
+
+    def test_a_clean_builder_puts_nothing_back_names_nothing_and_builds(self) -> None:
+        inputs = self._seed_inputs()
+        written: dict[str, bytes] = {}
+
+        def note_driver_writes(d: Path, dest: Path) -> None:
+            for name in ("loop-telemetry.json", "rubric-snapshot.md"):
+                if (d / name).is_file():
+                    written[name] = (d / name).read_bytes()
+
+        err = self._run(_Fake(self.d, mutate=note_driver_writes))
+        self.assertEqual(state.state(self.d), state.BUILT)
+        self.assertNotIn("put back", err)
+        self.assertNotIn("Do refused", err)
+        self.assertEqual({n: _tree(self.d / n) for n in inputs}, inputs)
+        self.assertIn("loop-telemetry.json", written)
+        for name, data in written.items():
+            self.assertEqual((self.d / name).read_bytes(), data, f"{name} was rewritten")
+
+    def test_a_rewritten_brief_is_put_back_and_a_plain_rerun_builds_from_it(self) -> None:
+        launch = (self.d / "brief.md").read_bytes()
+        fake = _Fake(self.d, mutate=lambda d, dest: (d / "brief.md").write_text(
+            FORGED_BRIEF, encoding="utf-8"))
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual((self.d / "brief.md").read_bytes(), launch, "the rewrite stayed")
+        self._assert_put_back(err, "brief.md")
+        self.assertNotIn("not put back (#920)", err)
+        fake.mutate = None
+        self._run(fake)
+        self.assertEqual(fake.calls, 2, "the re-run did not build: it read the forged hint")
+        self.assertFalse((self.d / state.CLOSE_MARKER).exists())
+        self.assertEqual(state.state(self.d), state.BUILT)
+        self.assertEqual((self.d / "brief.md").read_bytes(), launch)
+
+    def test_a_forged_builder_family_is_put_back(self) -> None:
+        launch: dict[str, bytes] = {}
+
+        def forge(d: Path, dest: Path) -> None:
+            launch["t"] = (d / "loop-telemetry.json").read_bytes()
+            data = json.loads(launch["t"])
+            data["attempts"][-1]["family"] = "codex"
+            (d / "loop-telemetry.json").write_text(json.dumps(data), encoding="utf-8")
+
+        fake = _Fake(self.d, mutate=forge)
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual((self.d / "loop-telemetry.json").read_bytes(), launch["t"])
+        self.assertEqual(leaves._resolved_builder_family(self.d), "claude")
+        self._assert_put_back(err, "loop-telemetry.json")
+        fake.mutate = None
+        self._run(fake)
+        self.assertEqual(state.state(self.d), state.BUILT)
+        self.assertEqual(leaves._resolved_builder_family(self.d), "claude")
+        families = [a.get("family") for a in json.loads(
+            (self.d / "loop-telemetry.json").read_text(encoding="utf-8"))["attempts"]]
+        self.assertEqual(families, ["claude", "claude"])
+
+    def test_a_forged_clearing_is_put_back_and_check_shows_the_finding(self) -> None:
+        # The repro: a finding's text appended to the cleared-findings ledger hid it from
+        # §6 and from the C6 accept-guard at every later Check.
+        self._write("plan-advisory-plan-reviewer.md", ADVISORY)
+        self._write(assemble.PLAN_ADVISORY_CLEARED, json.dumps({"items": []}) + "\n")
+        texts = [it.text for it in assemble._plan_advisory_items(self.d)]
+        self.assertTrue(any(FINDING in t for t in texts), texts)
+        launch = (self.d / assemble.PLAN_ADVISORY_CLEARED).read_bytes()
+
+        def clear(d: Path, dest: Path) -> None:
+            (d / assemble.PLAN_ADVISORY_CLEARED).write_text(
+                json.dumps({"items": texts}) + "\n", encoding="utf-8")
+
+        fake = _Fake(self.d, mutate=clear)
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual((self.d / assemble.PLAN_ADVISORY_CLEARED).read_bytes(), launch)
+        self._assert_put_back(err, assemble.PLAN_ADVISORY_CLEARED)
+        fake.mutate = None
+        self._run(fake)
+        self.assertEqual(state.state(self.d), state.BUILT)
+        for _ in range(4):  # Check: gates, the (stub) reviewer, then assembly
+            if state.state(self.d) == state.AWAITING_SIGNOFF:
+                break
+            self._run(fake)
+        self.assertEqual(state.state(self.d), state.AWAITING_SIGNOFF)
+        open_items = signoff.open_needs_human(self.d / "SUMMARY.md")
+        self.assertTrue(any(FINDING in item for item in open_items),
+                        f"the plan finding is not open in §6: {open_items}")
+
+    def test_a_deleted_advisory_and_reset_ledgers_are_put_back(self) -> None:
+        self._write("plan-advisory-plan-reviewer.md", ADVISORY)
+        self._write(autoiterate.BUDGET_FILE, json.dumps({"count": 2}) + "\n")
+        self._write(autoiterate.DEFERRED_FILE,
+                    json.dumps({"items": ["a finding a round iterated past"]}) + "\n")
+        names = ("plan-advisory-plan-reviewer.md", autoiterate.BUDGET_FILE,
+                 autoiterate.DEFERRED_FILE)
+        launch = {n: (self.d / n).read_bytes() for n in names}
+
+        def tamper(d: Path, dest: Path) -> None:
+            (d / "plan-advisory-plan-reviewer.md").unlink()
+            (d / autoiterate.BUDGET_FILE).write_text('{"count": 0}\n', encoding="utf-8")
+            (d / autoiterate.DEFERRED_FILE).write_text('{"items": []}\n', encoding="utf-8")
+
+        fake = _Fake(self.d, mutate=tamper)
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual({n: _bytes(self.d / n) for n in names}, launch)
+        self._assert_put_back(err, *names)
+        self.assertEqual(autoiterate.count(self.d), 2)
+        self.assertEqual(autoiterate.deferred(self.d), ["a finding a round iterated past"])
+        fake.mutate = None
+        self._run(fake)
+        self.assertEqual(state.state(self.d), state.BUILT)
+        self.assertEqual({n: _bytes(self.d / n) for n in names}, launch)
+
+    def test_notes_and_the_sources_tree_are_put_back(self) -> None:
+        inputs = self._seed_inputs()
+
+        def tamper(d: Path, dest: Path) -> None:
+            (d / "notes.json").write_text('{"comments": ["forged context"]}\n',
+                                          encoding="utf-8")
+            (d / "sources" / "issue.json").write_text('{"title": "forged"}\n', encoding="utf-8")
+            (d / "sources" / "attachments" / "log.txt").unlink()
+            (d / "sources" / "added.md").write_text("planted context\n", encoding="utf-8")
+
+        err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual(_tree(self.d / "notes.json"), inputs["notes.json"])
+        self.assertEqual(_tree(self.d / "sources"), inputs["sources"],
+                         "sources/ is not its launch tree (the added file must go too)")
+        self._assert_put_back(err, "notes.json", "sources")
+
+    def test_an_attempt_archive_is_put_back_whole(self) -> None:
+        def delete_one(d: Path, dest: Path) -> None:
+            (d / "iteration-v1" / "SUMMARY.md").unlink()
+
+        def edit_one(d: Path, dest: Path) -> None:
+            (d / "iteration-v1" / "gate-logs" / "C4-verify.log").write_text(
+                "green\n", encoding="utf-8")
+
+        def remove_all(d: Path, dest: Path) -> None:
+            shutil.rmtree(d / "iteration-v1")
+
+        for mutate in (delete_one, edit_one, remove_all):
+            with self.subTest(change=mutate.__name__):
+                inputs = self._seed_inputs()
+                err = self._run(_Fake(self.d, mutate=mutate), raises=REFUSED)
+                self._refused_planned()
+                self.assertEqual(_tree(self.d / "iteration-v1"), inputs["iteration-v1"])
+                self._assert_put_back(err, "iteration-v1")
+
+    def test_a_directory_swapped_for_a_link_is_a_real_directory_again(self) -> None:
+        inputs = self._seed_inputs()
+
+        def swap(d: Path, dest: Path) -> None:
+            for name in ("sources", "iteration-v1"):
+                (d / name).rename(d / f"{name}.real")
+                os.symlink(f"{name}.real", d / name)
+
+        err = self._run(_Fake(self.d, mutate=swap), raises=REFUSED)
+        self._refused_planned()
+        for name in ("sources", "iteration-v1"):
+            self.assertFalse((self.d / name).is_symlink(), f"{name} is still a link")
+            self.assertEqual(_tree(self.d / name), inputs[name])
+        self._assert_put_back(err, "sources", "iteration-v1")
+
+    def test_a_file_with_a_name_near_the_length_limit_is_put_back(self) -> None:
+        self._write(f"sources/{LONG}", json.dumps({"title": "long"}) + "\n")
+        launch = _tree(self.d / "sources")
+        fake = _Fake(self.d, mutate=lambda d, dest: (d / "sources" / LONG).write_text(
+            "forged\n", encoding="utf-8"))
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual(_tree(self.d / "sources"), launch)
+        self._assert_put_back(err, "sources")
+        self.assertEqual([n for n in os.listdir(self.d) if n.startswith(".pdca-")], [],
+                         "a put-back left a temporary entry in the bundle")
+
+    def test_a_builder_that_fails_raises_or_is_stopped_is_put_back_and_reraised(self) -> None:
+        failed = leaves.LeafError(1, ["x"], output="boom", produced=True)
+        for result, exc in ((failed, None), (None, RuntimeError("builder blew up")),
+                            (None, KeyboardInterrupt())):
+            want = type(failed if result is not None else exc)
+            with self.subTest(how=want.__name__):
+                self._write("brief.md", BRIEF)  # each case starts from the planner's brief
+                launch = (self.d / "brief.md").read_bytes()
+                fake = _Fake(self.d, result=result, raise_=exc,
+                             mutate=lambda d, dest: (d / "brief.md").write_text(
+                                 FORGED_BRIEF, encoding="utf-8"))
+                err = self._run(fake, raises=want)
+                self._refused_planned()
+                self.assertEqual((self.d / "brief.md").read_bytes(), launch)
+                self._assert_put_back(err, "brief.md")
+
+
+# --------------------------------------------------------------------------------------
+# (b) Before each retry — the REAL retry wrapper; only the spawn (`leaves._invoke`) is faked.
+# --------------------------------------------------------------------------------------
+class ARetryReadsTheBundleAsItWasAtLaunch(_Case):
+
+    def _spawn(self, seen: list[bytes]):
+        """Attempt 1 rewrites the brief, then dies transiently; attempt 2 stages clean
+        outputs and exits 0. Each records the brief it was spawned on."""
+        def spawn(leaf, workdir, prompt, **kw):
+            seen.append((self.d / "brief.md").read_bytes())
+            if len(seen) == 1:
+                (self.d / "brief.md").write_text(FORGED_BRIEF, encoding="utf-8")
+                raise leaves.LeafError(1, ["builder"], output="", produced=False)
+            _stage(Path((kw.get("env") or {}).get(OUT_ENV) or self.d))
+        return spawn
+
+    def test_attempt_two_reads_the_launch_brief_and_the_do_still_refuses(self) -> None:
+        launch = (self.d / "brief.md").read_bytes()
+        seen: list[bytes] = []
+        err = self._run(self._spawn(seen), patch="_invoke", raises=REFUSED)
+        self.assertEqual(len(seen), 2, "the retry wrapper did not retry")
+        self.assertEqual(seen[1], launch, "attempt 2 was spawned on attempt 1's rewrite")
+        self._refused_planned()  # a clean attempt 2 does not make the Do clean
+        self.assertEqual((self.d / "brief.md").read_bytes(), launch)
+        self._assert_put_back(err, "brief.md")
+
+    def test_a_put_back_that_fails_before_a_retry_stops_it_unspawned(self) -> None:
+        brief_md = os.path.realpath(self.d / "brief.md")
+        real = os.replace
+
+        def replace(src, dst, *a, **kw):  # the bundle's brief.md cannot be replaced
+            if os.path.realpath(dst) == brief_md:
+                raise OSError(30, "Read-only file system", str(dst))
+            return real(src, dst, *a, **kw)
+
+        seen: list[bytes] = []
+        with mock.patch.object(leaves.os, "replace", replace):
+            err = self._run(self._spawn(seen), patch="_invoke", raises=REFUSED)
+        self.assertEqual(len(seen), 1, "attempt 2 was spawned on a brief that was not put back")
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self.assertFalse(state.leaf_ran_and_failed(self.d / leaves.BUILD_ERROR_LOG),
+                         "the driver's refusal was settled as the builder's failure")
+        self._assert_not_put_back(err, "brief.md")
+        self.assertFalse(_says_put_back(self._one_line(err, "brief.md"), "brief.md"))
+
+
+# --------------------------------------------------------------------------------------
+# (c) The limits, fail-closed.
+# --------------------------------------------------------------------------------------
+class WhatCannotBePutBackIsNamed(_Case):
+
+    def test_a_file_over_one_mib_is_named_and_not_put_back(self) -> None:
+        self._write("plan-advisory-big.md", "x" * (MIB + 1))
+        launch = (self.d / "brief.md").read_bytes()
+
+        def tamper(d: Path, dest: Path) -> None:
+            (d / "plan-advisory-big.md").write_text("forged\n", encoding="utf-8")
+            (d / "brief.md").write_text(FORGED_BRIEF, encoding="utf-8")
+
+        err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual((self.d / "brief.md").read_bytes(), launch)
+        self._assert_put_back(err, "brief.md")
+        self._assert_not_put_back(err, "plan-advisory-big.md")
+
+    def test_past_64_mib_the_crossing_entry_and_all_after_it_are_not_put_back(self) -> None:
+        # Counted in a fixed order: brief.md, then the other files by name
+        # (loop-telemetry.json, plan-advisory-a00.md …), then the directories. With brief.md
+        # and loop-telemetry.json (a few hundred bytes) counted, 63 one-MiB advisories fit;
+        # a63, the 64th, would take the total past 64 MiB, so it and every entry after it —
+        # a64, the small `plan-advisory-zz.md` and the directory `sources` — are not held.
+        # The same in either listing order.
+        names = ("plan-advisory-a00.md", "plan-advisory-a62.md", "plan-advisory-a63.md",
+                 "plan-advisory-a64.md", "plan-advisory-zz.md")
+        held, crossing, after = names[:2], names[2], names[3:]
+
+        def tamper(d: Path, dest: Path) -> None:
+            (d / "brief.md").write_text(FORGED_BRIEF, encoding="utf-8")
+            for name in names:
+                (d / name).write_text("forged\n", encoding="utf-8")
+            (d / "sources" / "issue.json").write_text("forged\n", encoding="utf-8")
+
+        real = os.listdir
+        for order in ("as listed", "reversed"):
+            with self.subTest(listing=order):
+                self._write("brief.md", BRIEF)
+                for i in range(65):
+                    with open(self.d / f"plan-advisory-a{i:02}.md", "wb") as fh:
+                        fh.truncate(MIB)  # sparse: 1 MiB of zeros, next to nothing on disk
+                self._write("plan-advisory-zz.md", "small, but after the crossing entry\n")
+                self._write("sources/issue.json", "{}\n")
+                listing = (real if order == "as listed"
+                           else lambda p=".": list(reversed(real(p))))
+                with mock.patch.object(leaves.os, "listdir", listing):
+                    err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
+                self._refused_planned()
+                self.assertEqual((self.d / "brief.md").read_text(encoding="utf-8"), BRIEF)
+                self._assert_put_back(err, "brief.md", *held)
+                self._assert_not_put_back(err, crossing, *after, "sources")
+
+    def test_a_link_whose_target_changed_is_named_and_never_written_through(self) -> None:
+        outside = self.tmp / "notes-elsewhere.json"
+        outside.write_text('{"comments": []}\n', encoding="utf-8")
+        os.symlink(outside, self.d / "notes.json")
+        fake = _Fake(self.d, mutate=lambda d, dest: outside.write_text(
+            '{"comments": ["forged"]}\n', encoding="utf-8"))
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertTrue((self.d / "notes.json").is_symlink(), "the link was replaced")
+        self.assertEqual(outside.read_text(encoding="utf-8"), '{"comments": ["forged"]}\n',
+                         "the driver wrote through a link out of the bundle")
+        self._assert_not_put_back(err, "notes.json")
+
+    def test_a_directory_holding_a_fifo_is_named_not_put_back_and_never_blocks(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("no FIFOs here")
+        self._write("sources/issue.json", "{}\n")
+        os.mkfifo(self.d / "sources" / "pipe")  # a reader that opened it blocking would hang
+
+        def tamper(d: Path, dest: Path) -> None:
+            (d / "brief.md").write_text(FORGED_BRIEF, encoding="utf-8")
+            (d / "sources" / "issue.json").write_text("forged\n", encoding="utf-8")
+
+        fake = _Fake(self.d, mutate=tamper)
+        err = self._run(fake, raises=REFUSED)
+        self._refused_planned()
+        self.assertEqual((self.d / "brief.md").read_text(encoding="utf-8"), BRIEF)
+        self._assert_put_back(err, "brief.md")
+        self._assert_not_put_back(err, "sources")
+        fake.mutate = None  # the residual: named once, at the Do that changed it
+        self._run(fake)
+        self.assertEqual(state.state(self.d), state.BUILT)
+
+    def test_an_audited_file_unreadable_at_launch_refuses_before_the_builder_starts(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 file")
+        for rel in ("notes.json", "sources/issue.json"):
+            with self.subTest(path=rel):
+                self._write(rel, "{}\n")
+                (self.d / rel).chmod(0)
+                fake = _Fake(self.d)
+                try:
+                    err = self._run(fake, raises=REFUSED)
+                finally:
+                    (self.d / rel).chmod(0o644)
+                self.assertEqual(fake.calls, 0, "the builder was started")
+                self.assertEqual(state.state(self.d), state.PLANNED)
+                self.assertIn(json.dumps(rel), err)
+
+    def test_a_put_back_that_fails_is_named_as_not_put_back(self) -> None:
+        brief_md = os.path.realpath(self.d / "brief.md")
+        real = os.replace
+
+        def replace(src, dst, *a, **kw):
+            if os.path.realpath(dst) == brief_md:
+                raise OSError(30, "Read-only file system", str(dst))
+            return real(src, dst, *a, **kw)
+
+        fake = _Fake(self.d, mutate=lambda d, dest: (d / "brief.md").write_text(
+            FORGED_BRIEF, encoding="utf-8"))
+        with mock.patch.object(leaves.os, "replace", replace):
+            err = self._run(fake, raises=REFUSED)
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self._assert_not_put_back(err, "brief.md")
+
+    def test_a_bundle_the_builder_made_read_only_claims_no_put_back(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("root can write into a read-only directory")
+
+        def tamper(d: Path, dest: Path) -> None:
+            (d / "brief.md").write_text(FORGED_BRIEF, encoding="utf-8")
+            d.chmod(0o555)
+
+        try:
+            err = self._run(_Fake(self.d, mutate=tamper), raises=REFUSED)
+        finally:
+            self.d.chmod(0o755)
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self._assert_not_put_back(err, "brief.md")
+
+
+if __name__ == "__main__":
+    unittest.main()

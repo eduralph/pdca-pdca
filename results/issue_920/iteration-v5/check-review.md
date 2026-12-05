@@ -1,0 +1,5 @@
+# Advisory review — SKIPPED (builder-declared external dependency confirmed, #341)
+
+The builder declared an unmet external dependency in build-notes.md and the claim was CONFIRMED deterministically (the named [[doctor.checks]] row's detect cmd exited non-zero), so the Check beat was not spent adjudicating a patch already stated to be unverifiable. Gates are recorded N/A; no reviewer or adversary ran. The bundle is resumable.
+
+- NEEDS-HUMAN — External dependency `issue_1029-folded` confirmed absent (detect cmd `git -C ../pdca-harness cat-file -e "origin/$(cat results/issue_920/stack-base):template/tests/test_builder_sandbox.py" 2>/dev/null` exited 128). Install hint: #920 builds on a fold holding #1029's accepted result (brief: Depends on 1029). Publish #1029, fold it into the wave's integration branch, record that branch in results/issue_920/stack-base, then re-run #920's Do (or apply results/issue_920/.scratch/patch-on-1029-fold.diff there).. Provide it and answer iterate-do to resume the full Do+Check band, or discontinue at sign-off.
