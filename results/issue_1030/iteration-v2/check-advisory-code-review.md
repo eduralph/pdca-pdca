@@ -1,0 +1,22 @@
+# Advisory code review: issue_1030 (claude builder seeded sandbox)
+
+Lens: correctness bugs the patch introduces, plus reuse, simplification and efficiency. Every `path:line` is on the patched target at `$PDCA_TARGET`.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — `template/src/pdca_harness/leaves.py:5055-5057`: in `_shebang_refusal`, the `env` branch never checks the `env` binary's own path. It only takes its basename (`os.path.basename(words[0]) == "env"`). By contrast, the non-`env` branch at `:5060` runs `_hook_file_refusal` on `words[0]`. So a seeded hook script whose first line is `#!bin/env python3` (relative, so the kernel resolves it from the hook's cwd, which is the builder's writable output directory) or `#!/tmp/x/env python3` (inside a place the `writable` list names) passes the screen. I checked this directly against the patched module: `_shebang_refusal` returned `''` for both spellings, while `_hook_file_refusal('/tmp/x/python3', …)` with the same `writable=[/tmp]` refuses. This contradicts the screen's own contract (docstring at `:5043`, "by bare name behind `env` from a safe PATH"; hook-screen preamble "may run only code the builder cannot write"). The fix: run `words[0]` through `_hook_file_refusal(words[0], "its `env`", seed, writable)` in the `env` branch too, and add a red cell for each spelling next to `TheCarriedHooks` in `template/tests/test_builder_sandbox_claude.py`. The exposure is narrow, because the script has to be in the instance's own `.claude/hooks/`. But this is a fail-closed screen, so the hole should be closed.
+
+- `template/src/pdca_harness/leaves.py:5504` (with `_BUILDER_READ_ARGV`, `:4543`), not a blocker: the launch appends a second `--allowedTools Read,Grep,Glob` after the template argv's own `--allowedTools Read,Edit,Write,Bash,Grep,Glob` (`template/pdca.toml.jinja:505`). Claude Code's option parser appends repeated variadic values, so this works, but it depends on that parser behaviour. If a repeated `--allowedTools` replaced the earlier one instead, the builder would lose `Bash`/`Edit`/`Write` in `-p` mode. The live cell's must-succeed `git add`/`git commit` step is what proves this. The human's sign-off re-run of `RealClaudeSandbox` should confirm it, and nothing else is needed.
+
+- Gate evidence, not a patch defect: T3 (advisory) failed on exactly one test, `test_leaf_workspace_admission.PublisherLeafEnvironment.test_publisher_git_check_asks_with_the_environment_the_leaf_gets` (`gate-logs/T3-suite.log:1466`, `['PATH'] != []`). The root-suite `test_render_then_slice` failure is the same driver-suite run inside a rendered instance. I re-ran `tests.test_leaf_workspace_admission.PublisherLeafEnvironment` on a scratch copy with the patch reversed, and it fails the same way (1 failure of 17), so the failure was already there before this patch. The publisher path is not in this diff. The patch's own suites (`test_builder_sandbox_claude`, `test_do_confine`, `test_builder_sandbox`, `test_do_input_hold`, `test_builder_retry`, `test_build_error_log`) pass on head: 188 tests, OK, 3 skipped (the opt-in live cell).
+
+## Checked and clean
+
+- **Partial state:** a refused seed (`_builder_launch` at `leaves.py:5649`) is inside the `try` whose `except BaseException` calls `_drop_output_dir(cfg, out)` (full `rmtree`), so a refused Do leaves no seeded `.claude/` behind. `_builder_sandbox_hold` (`:2548`) runs before the lane lock, any git work or attempt counting.
+- **`_drop_output_dir` / `_builder_left`** (`:2730-2749`): a listing error stays inside the existing `try` and is never raised. "Only seeded entries" is removed, and anything else of the builder's is kept. The new "is removed" wording in `_bring_in` matches the `only_if_empty=True` call at `:5743`.
+- **Fail-closed seed:** `_seed_builder_project` raises on missing sources and on copy errors instead of copying `_seed_sandbox_agents`' best-effort handling. Unreadable instance settings, an output base that cannot be listed, and a git dir that cannot be listed each refuse before launch.
+- **Doctor:** `_builder_sandbox_expected` matches the `variant:` / `escalation:` labels that `_command_leaves` emits, and does not match `sizer-escalation:`. The `bwrap`/`socat` rows are now Linux-only.
+- **Template in step:** the new `[leaves.builder] sandbox` key is in `template/pdca.toml.jinja` (using `{{ cli_name }} doctor`) and in docs 09.
+- **Reuse:** the seed builds on `_seed_sandbox_settings(confined=True)`, `_unconfinable_argv` and `doctor._nested_userns_probe` rather than duplicating them.
+
+<!-- pdca:leaf-complete -->
