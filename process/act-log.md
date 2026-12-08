@@ -2542,3 +2542,125 @@ Open Act items (owner: the human; revisit at the next review):
   overrides); until then, count overrides per wave.
 - #123 / #124: as stated in the 2026-11-09 entry (target median 2 or fewer rounds).
 - #984–#992: closed by a PR, or re-milestoned with a reason.
+
+# Act review — 2026-12-05 — cycles considered: issue_917, issue_920, issue_932, issue_950, issue_977, issue_1029, issue_1030, issue_1052, issue_1053, issue_1054
+
+Twenty-second Act review (held 2026-12-08 against the index frozen 2026-12-05). Ten
+bundles, all `merged-wider`. Eight have draft PRs on eduralph/pdca-harness: 917 → #1034,
+920 → #1051, 932 → #1021, 950 → #1022, 1029 → #1039, 1052 → #1062, 1053 → #1063,
+1054 → #1065. 977 and 1030 are split closes (children 1029, then 1052/1053/1054 with
+1031/1032 still in Plan). The index lists 174 bundles; the rest were handled at earlier
+reviews. **No instance delta.** One process delta goes upstream as an evidence comment on
+#636. 22 issues filed upstream.
+
+## What the cycles' records exposed
+
+- **A test that fails on main reddened T3 in 6 of 10 cycles** (917, 977 v3–v5, 1029,
+  1052, 1053, 1054): `test_publisher_git_check_asks_with_the_environment_the_leaf_gets`.
+  It is at `template/tests/test_leaf_workspace_admission.py:1431` on main `0304352` and
+  is cited as `:1462` in the patched trees. It is a `PATH` mismatch that also fails on
+  the base. 917's sign-off asked for it to be filed (§10 B.2). Nobody filed it, and it
+  then recurred in five more cycles.
+- **It cost 1053 two wasted rounds and a false backstop.** The patch is 13 KB and the
+  sizer said `ok`, yet it took 4 rounds. Rounds 2 and 3 were auto-iterated only for the
+  reviewer's T3 NEEDS-HUMAN row. That row is about the advisory `T3-suite` row
+  (`pdca.toml:1440`, `gating = false`) and is phrased as a decision for the human
+  (`results/issue_1053/iteration-v2/SUMMARY.md`, `iteration-v3/SUMMARY.md`). The size
+  backstop then fired as a false positive.
+- **Follow-ups accepted at sign-off are still not filed. This is the third review in a
+  row** (2026-11-09: #998–#1009; 2026-11-12: #984–#992). This wave: about 20 §10
+  "Follow-up" lines, plus two §6 rows on 950 (C5, T5) cleared with no record. None had a
+  tracker issue.
+- **920's telemetry is wrong.** `results/issue_920/loop-telemetry.json` has 60 attempt
+  records, 51 of them a duplicate `n=2`, for 9 `iteration-v*` rounds. So
+  `iterations_to_pass` reads 60. Cause not established.
+- **A host problem on this machine:** `test_leaf_sandbox_install.py:1299` (installed-bwrap
+  trust check) fails on the base in local reruns of 917, 1052, 1053 and 1054, because
+  the sandbox-bin copy is not owned by root.
+- **Rounds to pass:** 917: 6, 932: 4, 950: 4, 1029: 3, 1052: 6, 1053: 4, 1054: 4. Median
+  4 without 920 (2026-11-12 wave: 8). Two of 1053's four rounds were the PATH artefact
+  above. #123 / #124 are still OPEN, so they cannot be judged yet.
+- **Expected repeats, no action:** T5 / C1 prior-art rows (pending #575 / #586);
+  fitness-to-purpose rows (only the human decides these); plan-advisory counts 4–7, every
+  brief revised (telemetry); the plan reviewer missing `notes.json` / `sources/` on 1052
+  (#761); split-close confirmations on 977 and 1030 (by design); size backstop on 950
+  (a true positive, overridden on purpose, #719).
+
+## Process deltas
+
+1. **File follow-ups at publish, not at Act.** At publish, turn every §10 line that
+   starts with `Follow-up` into a tracker issue, cross-linked to the parent issue and the
+   PR, and record the numbers in `publish.json`. Act then checks them and does not file
+   them. This is harness machinery (publish leaf / `publish.py`), so it goes upstream.
+   Evidence and proposal posted on the existing issue #636:
+   https://github.com/eduralph/pdca-harness/issues/636#issuecomment-7499041481
+   No local change.
+
+No instance delta (`pdca.toml`, ruleset, agents): the recurring signals all trace to
+harness code or harness tests.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness. A and B are on Milestone 0.59.1, because they redden or
+waste rounds on every current 0.59.1 child. All others are on Milestone 0.60.0.
+
+Recurring / process-adjacent:
+
+- A. A test that fails on main reddens T3 in every cycle (`test_leaf_workspace_admission.py:1431`)
+  → https://github.com/eduralph/pdca-harness/issues/1066
+- B. Auto-iterate rebuilds for a reviewer T3 row about a non-gating, base-failing failure
+  (1053) → https://github.com/eduralph/pdca-harness/issues/1067
+- D. 920 loop telemetry: 51 duplicate `n=2` attempts → https://github.com/eduralph/pdca-harness/issues/1068
+
+Sign-off follow-ups (§10 / cleared §6):
+
+- 917 B.3: plan-advisory runner hardening (env refusal + argv screen, `leaves.py:6023`)
+  → https://github.com/eduralph/pdca-harness/issues/1069
+- 920: set-id bit lost on put-back → https://github.com/eduralph/pdca-harness/issues/1070
+- 920: Ctrl-C during rollback leaves `sources/` missing → https://github.com/eduralph/pdca-harness/issues/1071
+- 920: socket in an audited entry refuses Do → https://github.com/eduralph/pdca-harness/issues/1072
+- 932: gitlink missing from the publisher copy's diff → https://github.com/eduralph/pdca-harness/issues/1073
+- 932: `--ref-format=files` for Git 3.0 → https://github.com/eduralph/pdca-harness/issues/1074
+- 932: whole object store copied per publish (`--shared`?) → https://github.com/eduralph/pdca-harness/issues/1075
+- 932: `sweep` imports all of `leaves` → https://github.com/eduralph/pdca-harness/issues/1076
+- 932: sweep can delete a running publisher's copy → https://github.com/eduralph/pdca-harness/issues/1077
+- 932: native Windows evidence for the publisher copy → https://github.com/eduralph/pdca-harness/issues/1078
+- 950 §6 C5: replaceable managed PATH dir still trusted → https://github.com/eduralph/pdca-harness/issues/1079
+- 950 §6 T5: installer rollback disturbs host state (+ `create=True` in `test_doctor.py:344`)
+  → https://github.com/eduralph/pdca-harness/issues/1080
+- 1029: linked-worktree target falsely refused → https://github.com/eduralph/pdca-harness/issues/1081
+- 1029: lane accepts a target under `cfg.root`, contrary to docs 04 → https://github.com/eduralph/pdca-harness/issues/1082
+- 1029: empty link file read as tampering → https://github.com/eduralph/pdca-harness/issues/1083
+- 1052: `config.worktree` refusal missing on overflow / pre-push trees → https://github.com/eduralph/pdca-harness/issues/1084
+- 1052: GNU `env -S --` / `--split-string=` shebang forms → https://github.com/eduralph/pdca-harness/issues/1085
+- 1052: headless Do with wrapper exit 0 before the probe (+ docs 04/07 over-claim)
+  → https://github.com/eduralph/pdca-harness/issues/1086
+- 1054: non-claude `cwd_discovery` builder not granted the bundle (check against #1032)
+  → https://github.com/eduralph/pdca-harness/issues/1087
+
+Not filed:
+
+- 917 B.1 (macOS gate for the bwrap/socat doctor rows) is #1053, already built.
+- 1053's §10 item is B above.
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **Host bwrap ownership:** re-run `sudo make sandbox-install` from
+  `../pdca-harness/template` so the sandbox-bin copy is owned by root. That clears the
+  local `test_leaf_sandbox_install.py:1299` failure. The new, uncommitted
+  `claude-builder-sandbox-start` doctor check (`pdca.toml`) probes the same host.
+- **Apply #123 and #124.** Still open after two reviews.
+- **Uncommitted Act state:** commit this entry with `process/act-ledger.json` and the
+  `pdca.toml` doctor checks when you commit the 1031/1032 work.
+- Carried, open upstream, no new filing: #575, #586, #636, #641, #719, #761, #984–#992,
+  #998–#1009.
+
+## How effectiveness will be judged
+
+- #1066: T3 is not red on this test in the next wave. Count bundles whose T3 row cites
+  `test_leaf_workspace_admission`.
+- #1067: no auto-iterate round whose only reason is a non-gating row.
+- #636 delta: at the next review, the §10 follow-ups already have issue numbers in
+  `publish.json`, and Act files zero of them by hand.
+- #1068: `iterations_to_pass` equals the number of `iteration-v*` archives + 1 in every
+  bundle.
