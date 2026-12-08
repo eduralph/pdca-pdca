@@ -1,0 +1,21 @@
+Review #1053 — stop `pdca doctor` from falsely requiring `bwrap` and `socat` on macOS while preserving the sandbox diagnostics on other platforms.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief gives a falsifiable macOS header-only outcome, preserves the existing Linux and Windows results, and leaves sandbox launch policy out of scope (`template/tests/test_doctor.py:895`, `docs/05-check.md:959`). |
+| C2 Reproduction (red pre-fix) | PASS | With only the production fix stashed, 78 tests ran and only the Darwin case failed, showing both false MISSING rows and the REQUIRED failure message (`template/tests/test_doctor.py:899`, `gate-logs/C4-verify.log:19`). |
+| C3 Change | PASS | Darwin alone loses the two dependency rows. The section, posture checks, Linux namespace probe, and fail-closed leaf policy retain their existing behavior (`template/src/pdca_harness/doctor.py:945`, `template/src/pdca_harness/doctor.py:970`, `template/src/pdca_harness/doctor.py:983`). |
+| C4 Verification (red→green) | PASS | The same 78 doctor tests went from one expected Darwin failure to all passing, and all four platform regression tests passed in a fresh Copier render (`template/tests/test_doctor.py:895`, `gate-logs/C4-verify.log:10`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Protect the header-only contract in the Darwin test — the patch removes the false requirement at its source, but the test still passed when I inserted a differently named REQUIRED MISSING row under that header (`template/src/pdca_harness/doctor.py:970`, `template/tests/test_doctor.py:895`). |
+| T1 Structure | PASS | The change stays in the existing doctor and its CI-discovered test suite, with both operator docs updated and no driver, configuration, or workflow change (`template/src/pdca_harness/doctor.py:956`, `template/tests/test_doctor.py:313`, `.github/workflows/render-check.yml:43`). |
+| T2 Shape | PASS | Both guides distinguish macOS from the retained checks. Independent lint, the 72-page render and link audit, and the host workflow’s relative-link and ADR checks passed (`docs/05-check.md:972`, `docs/08-command-reference.md:405`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | NEEDS-HUMAN | Decide whether to refresh the broad runtime evidence on a clean host — both frozen legs failed the publisher PATH assertion, while the local suite failed only an untrusted host `bwrap` check that also fails on the unpatched base (`template/tests/test_leaf_workspace_admission.py:1462`, `template/tests/test_leaf_sandbox_install.py:1299`, `gate-logs/T3-suite.log:3519`). |
+| T4 Contribution | N/A | The contribution artifacts are absent by design at Check. The gate deferred the substantive audit to publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm that no merged fix or closed/rejected PR supersedes this approach — the path-scoped log over all four affected files returned only the synthetic base and the bundle supplies no closed-PR corpus (`docs/05-check.md:1058`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm the macOS-only exception is the intended reading of #1030 — making the rows Linux-only would remove the existing warning signal on native Windows, where Claude sandboxed leaves cannot start (`docs/05-check.md:959`, `template/src/pdca_harness/doctor.py:970`). |
+
+The production-path scanner reported no new test file and made no substantive assertion (`gate-logs/C5-prod-path.log:10`). I traced the existing suite to `doctor.run`, verified the actual Darwin sandbox section has an empty body, and tested the replacement-row case in memory without editing the patch (`template/tests/test_doctor.py:299`, `template/tests/test_doctor.py:883`).
+
+The frozen T3 root render and offline runs failed on the same `PATH` mismatch (`gate-logs/T3-suite.log:1466`, `gate-logs/T3-suite.log:3495`). That test passed locally on both the base and patch, including with `PATH=/usr/bin:/bin`. The local offline run executed 3,409 tests and failed only because the reviewer host's installed `bwrap` directory and executable are not root-owned. The same trust assertion failed on the base, before the live namespace probe could run. Neither failure implicates the Darwin change.
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,22 @@
+# Advisory code review — issue_1030 (iteration 7)
+
+Two lenses on `patch.diff`: correctness bugs the patch introduces, and reuse, simplification or efficiency. Every cited line is in `$PDCA_TARGET`.
+
+## Gate evidence (adjudicated from gate-logs/)
+
+- T3 (`gate-logs/T3-suite.log`): the driver suite fails on one test only, `test_leaf_workspace_admission.PublisherLeafEnvironment.test_publisher_git_check_asks_with_the_environment_the_leaf_gets` (`['PATH'] != []`). That is the pre-existing publisher PATH failure that v2 sign-off already ruled out of scope. The root-suite `test_render_then_slice` fails because it runs the same rendered driver suite, so it is the same failure. The patch causes no T3 failure.
+
+## Findings
+
+- NEEDS-HUMAN [impl] — **Do's lane reuse keeps stale tracked-then-ignored files** (`template/src/pdca_harness/worktree.py:201-219`, `:222-229`, used at `:673`; also `reattach` `:722-730`). `_checkout` deletes the lane index before `read-tree --reset -u`. A file the old index tracked that the new tree lacks therefore stays on disk as an untracked file. The docstring says "for the caller's clean" (`:208-209`). But `ensure` cleans with `-ffdq` and `reattach` cleans with `clean -ffdq`, and neither uses `-x`. So such a file survives if the new tree's `.gitignore` ignores it. The old `reset --hard` removed it. A common way to get one: a newer base stops tracking a generated file and adds it to `.gitignore`. Another: a builder force-adds an ignored artifact and commits it in its lane. I reproduced this in a scratch repo. After `rm .git/index; git read-tree --reset -u B2; git clean -ffdq`, `gen.out` is still there. After `reset --hard B2; clean -ffdq`, it is gone. The gate read and `stage()` are not affected, because they clean with `-ffdxq`. Only the tree Do's builder starts from, and a lane put back after a refused launch, can hold such a stale file. That breaks the docstring's contract and the "return to a clean base" comment (`:672`). Options: (a) before deleting the index, list the paths the previous HEAD commit tracked (from `ls-tree`, not from the untrusted index) and remove those the new tree lacks; or (b) state this as a residual in the `ensure` and `reattach` docstrings and in docs 04. Add a cell either way.
+- **Efficiency, P3, no action needed:** `_not_base` (`worktree.py:279-337`) hashes every file of the base on each gate read, `stage()`, overflow add and `for_publish`. It runs `hash-object` once over all paths, then a second time with filters on the mismatches only, and works out the tree id in Python. On a very large repository each gate read costs O(repo size). This follows from the v5 ruling (remedy (b)) and is noted only so the cost is known. The v6 optional cleanups are done: `got.pop(0)` is gone, `_git` now delegates to `_git_out` (`:92-111`), and `detach` delegates to `detach_at` (`:697-703`).
+- **Test nit, P3:** `_holds_the_suite` (`template/tests/test_builder_sandbox_claude.py:1711`) checks for skip-worktree with `assertNotIn("S ", flags)` on the whole `ls-files -t` output. A path that contains `"S "` would match falsely. Testing whether any line starts with `"S "` would be exact. The fixture paths here do not trigger it.
+
+## Checked and clean
+
+- Unreadable instance policy (v6 item 4): `_instance_rules` (`leaves.py:4934-4976`) raises on a dangling link, a non-regular file, a `.claude` that is not a directory, and on JSON or decode errors (`ValueError`). An unreadable file raises `OSError`. The caller catches both and refuses before launch (`leaves.py:5735-5739`).
+- Put-back on a refused Do (v6 item 2): both pre-launch `except` paths call `_put_back_branch` (`leaves.py:5976-5978`, `:6045-6046`). `reattach` restores the index and files as well as HEAD. The cells assert an empty `git status --porcelain` for a detach refusal and for a seed-write refusal (`test_builder_sandbox_claude.py:1567-1595`).
+- Skip-worktree (v6 item 1) and CRLF/filters (v6 item 3): `_not_base` treats any `S` entry as a mismatch. It accepts a file whose unfiltered or filtered hash matches its entry. Both have cells (`test_builder_sandbox_claude.py:1732-1752`, `:1755+`).
+- `_tree_id` sorts tree entries the way git does (a directory's name compares as if it ended in `/`). `_c_quoted` produces lines that `hash-object --stdin-paths` unquotes. `_clear_head_log` unlinks only a non-directory `logs` or a non-regular `logs/HEAD`, and fails closed on a directory there.
+
+<!-- pdca:leaf-complete -->

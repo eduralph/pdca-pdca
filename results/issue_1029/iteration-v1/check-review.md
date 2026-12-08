@@ -1,0 +1,21 @@
+Review #1029’s builder working-directory rules, fail-closed lane metadata audit, and suppression of hooks and fsmonitor in driver Git calls.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines which checkouts may be edited, when Do must refuse, which metadata it must audit, and which driver Git calls this child covers (`brief.md:6`, `brief.md:39`). |
+| C2 Reproduction (red pre-fix) | PASS | Five launch and diagnostic tests on the stashed base produced eight assertion failures. The frozen red leg also records the refusal and Git cases failing their behavior assertions (`template/tests/test_builder_sandbox.py:230`, `gate-logs/C4-verify.log:409`, `gate-logs/C4-verify.log:688`). |
+| C3 Change | NEEDS-HUMAN | Decide whether to retain the documented custom-family `cwd_discovery=true` behavior in Do. It permits a non-Claude builder to run at the instance root without a worktree, contrary to the brief’s stated boundary (`template/pdca.toml.jinja:719`, `template/src/pdca_harness/leaves.py:3864`, `brief.md:5`). |
+| C4 Verification (red→green) | PASS | The rerun launch and diagnostic fixtures passed after restoration. The frozen gate also ran all 34 sandbox tests green and recorded 39 red-leg assertion failures, including the Git-specific cases (`gate-logs/C4-verify.log:65`, `gate-logs/C4-verify.log:409`, `gate-logs/C4-verify.log:688`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Make the pre-Do hold validate every existing worktree’s backlink under the lane lock. A readable but incorrect backlink outside the active lane passes the hold, and a hold made before waiting on the lock can go stale before Git runs (`template/src/pdca_harness/leaves.py:3532`, `template/src/pdca_harness/leaves.py:3591`, `template/src/pdca_harness/leaves.py:2541`, `template/src/pdca_harness/leaves.py:2565`). |
+| T1 Structure | PASS | Do admission and copy-in remain deterministic driver decisions, using the existing ownership and copy-in path (`template/src/pdca_harness/leaves.py:2530`, `template/src/pdca_harness/leaves.py:3970`, `AGENTS.md:63`). |
+| T2 Shape | PASS | Docs lint, the 72-page render and internal-link audit, the tracked relative-link check, and the ADR index check passed locally (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | NEEDS-HUMAN | Resolve the host’s Claude interactive publisher `PATH` mismatch before relying on the full-suite result. It was the sole underlying frozen failure and the same test passed locally on both trees (`template/tests/test_leaf_workspace_admission.py:1462`, `gate-logs/T3-suite.log:1466`, `gate-logs/T3-suite.log:3495`). |
+| T4 Contribution | N/A | The gate ran before the contribution artifacts were drafted. The required substantive audit runs at publish (`check-gates.json:96`, `gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Complete the prior-art search for the affected paths before sign-off. The path-scoped Git query returned only the synthetic base and the supplied evidence includes no closed or rejected work for those paths (`template/docs/INTEGRATION.md.jinja:83`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm that this main-only first child is safe to ship with the documented raw-Git and builder-confinement residuals pending the follow-ups (`brief.md:31`, `docs/04-do.md:382`, `docs/04-do.md:493`). |
+
+The pre-Do check also needs to enforce no-follow reads when `O_NOFOLLOW` is unavailable. The new capability probe silently drops the flag on those hosts. Can the metadata read enforce no-follow directly on supported hosts and fail closed otherwise? The audit depends on that guarantee when opening metadata (`template/src/pdca_harness/leaves.py:3360`).
+
+The local runtime checks covered the seven updated companion test modules, evidence provenance, Do confinement, the focused builder fixtures, and the publisher test identified by the frozen T3 log. I used the frozen log for the Git-specific reproduction cases and for the complete T3 run. A separate local check with Git 2.53.0 and Git LFS 3.7.1 produced identical smudged contents in both worktrees. Stock Git made the lockable file read-only, while the driver helper left it writable (`docs/04-do.md:370`, `template/src/pdca_harness/worktree.py:84`).
+
+<!-- pdca:leaf-complete -->

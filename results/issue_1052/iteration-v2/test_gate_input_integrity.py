@@ -1,0 +1,1050 @@
+"""Every git the driver runs in a lane is driven only by state it checked (#1052, of #1030).
+
+A Do builder writes its lane: the tree, the lane's own git dir (`<common>/worktrees/<lane>`:
+`HEAD`, `index`, `ORIG_HEAD`, `MERGE_*`, a rebase, bisect or sequencer state, `logs/`,
+`info/sparse-checkout`, `commondir`, `gitdir`), the lane's `.git` file, and the object store
+every lane shares. The driver then ran porcelain git there, outside every sandbox, and trusted
+what it found:
+
+* `reset --hard <base>` in the gate read, `pdca try` and Do's `ensure` moved (or made) the
+  branch a builder pointed the lane's HEAD at, or the one an `ORIG_HEAD` it wrote names; a
+  lane made off a local branch (the default-branch fallback) was attached to it while the
+  builder ran, so the builder's commit moved that branch;
+* a loose object swapped under a base blob's id was checked out as the base, and one swapped
+  under the id a binary hunk of the patch names was applied as that hunk's result; a
+  skip-worktree flag, a narrowed sparse pattern or a link at `index` / `logs/HEAD` had the
+  reset leave out, or write through, what the builder chose; a `MERGE_AUTOSTASH` became a
+  stash entry; a planted rebase survived for `git rebase --abort` to move `main`;
+* a lane `.git` or `commondir` leading to a repository the builder made had the driver's git
+  run that repository's smudge filter.
+
+Now a reset detaches the lane's HEAD at the base first and checks the base out by plumbing,
+from no index or in-progress state the builder wrote; a lane whose `.git` and git dir do not
+lead to each other gets no git at all; a tree a gate, `pdca try`, a publish or the sweep reads
+is hashed against its commit, a filtered match counting only when checking it out again from
+a private object directory gives back the bytes on disk; `patch.diff` is applied reading no
+object from the shared store; a HEAD the builder attached is put back and copy-in refused; a
+Do that stops before its builder is spawned — refused, failed or interrupted — puts a reused
+lane back on its branch, whole; and the paths a reset removes are decided from the previous
+HEAD's tree, never the lane's index.
+
+Offline fixture (as in `test_builder_sandbox.py`): a temp instance root beside a local git
+target, the builder faked by monkeypatching `leaves._invoke_leaf_resilient` with a fake whose
+`act` tampers with the lane, each Do driven by `driver.advance` from PLANNED. Only modules on
+`main` are imported, and every symbol the change adds is reached through `getattr`, so with
+the production change reverted every cell loads and fails on an assertion. The cells marked
+"guard" pass both ways: they pin what must keep working.
+
+Run from the template root:  PYTHONPATH=src python3 -m unittest tests.test_gate_input_integrity
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import os
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import unittest
+import zlib
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from pdca_harness import driver, leaves, state, sweep, worktree
+from pdca_harness.config import Config, LeafConfig
+
+OUT_ENV = "PDCA_DO_OUTPUT"
+TEST_FILE = "tests/test_x.py"
+REFUSED = getattr(leaves, "DoRefused", None) or type("DoRefusedMissing", (Exception,), {})
+#: A patch that applies onto every base below: `f` is `base\n` in each.
+PATCH = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-base\n+patched\n"
+
+
+def _new(name: str, module=worktree):
+    """A symbol the change adds; its absence fails the cell, not the import."""
+    found = getattr(module, name, None)
+    if found is None:
+        raise AssertionError(f"{module.__name__}.{name} does not exist")
+    return found
+
+
+def _cfg(root: Path, builder: LeafConfig) -> Config:
+    return Config(
+        root=root,
+        bundle_root=root / "results",
+        process_dir=root / "process",
+        templates_dir=root / "templates",
+        default_branch="main",
+        tracker_system="github",
+        tracker_url="",
+        issue_id_example="1",
+        builder=builder,
+        reviewer=LeafConfig(mode="stub", family="codex"),
+        base_remote="origin",
+    )
+
+
+def _run(*cmd: str, cwd: Path | None = None, check: bool = True) -> sp.CompletedProcess:
+    return sp.run(list(cmd), cwd=cwd, capture_output=True, text=True, check=check)
+
+
+def _stage(dest: Path) -> None:
+    (dest / "patch.diff").write_text("--- a/f\n+++ b/f\n@@ staged @@\n", encoding="utf-8")
+    (dest / "build-notes.md").write_text("# notes\n", encoding="utf-8")
+    (dest / TEST_FILE).parent.mkdir(parents=True, exist_ok=True)
+    (dest / TEST_FILE).write_text("def test_x():\n    assert True\n", encoding="utf-8")
+
+
+class _Fake:
+    """`leaves._invoke_leaf_resilient`, faked: one builder run. Asks for attempt 1's prompt, as
+    the wrapper does right before it spawns the builder, runs ``act(record)`` (the tampering),
+    stages the outputs into ``$PDCA_DO_OUTPUT`` and returns None (exit 0)."""
+
+    def __init__(self, act=None) -> None:
+        self.act = act
+        self.calls: list[dict] = []
+
+    def __call__(self, leaf, workdir, prompt, **kw):
+        if callable(prompt):
+            prompt(1)
+        env = dict(kw.get("env") or {})
+        rec = {"workdir": Path(workdir), "env": env}
+        self.calls.append(rec)
+        if self.act is not None:
+            self.act(rec)
+        if env.get(OUT_ENV):
+            _stage(Path(env[OUT_ENV]))
+        return None
+
+
+class _Lane(unittest.TestCase):
+    """A temp instance root beside a local git target (a clone with `main` on `origin`); one
+    PLANNED bundle per Do, advanced by `driver.advance` in the lane `<tmp>/checkout.pdca-wt`."""
+
+    family = "claude"
+    argv: tuple[str, ...] = ("claude", "-p")
+
+    def setUp(self) -> None:
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp()))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / "instance"
+        self.root.mkdir()
+        self.primary = self.tmp / "checkout"
+        origin = self.tmp / "origin.git"
+        _run("git", "init", "-q", "--bare", str(origin))
+        _run("git", "clone", "-q", str(origin), str(self.primary))
+        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
+                     ("config", "commit.gpgsign", "false")):
+            self._git(*args)
+        (self.primary / "f").write_text("base\n", encoding="utf-8")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "base")
+        self._git("branch", "-M", "main")
+        self._git("push", "-q", "-u", "origin", "main")
+        # The driver fetches before Do; a git that makes `refs/remotes/origin/HEAD` on a fetch
+        # (`remote.<name>.followRemoteHEAD`) makes it here, before any cell reads the refs.
+        self._git("fetch", "-q", "origin")
+        self.common = (self.primary / ".git").resolve()
+        self.cfg = _cfg(self.root, LeafConfig(mode="command", family=self.family,
+                                              argv=list(self.argv)))
+        self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
+        self.wt = self.tmp / "checkout.pdca-wt"
+        self.n = 0
+        self.d = self._bundle()
+
+    # ---- helpers ---------------------------------------------------------------------
+    def _git(self, *a: str, cwd: Path | None = None) -> str:
+        return _run("git", "-C", str(cwd or self.primary), *a).stdout
+
+    def _commit(self, msg: str, cwd: Path | None = None) -> None:
+        self._git("add", "-A", cwd=cwd)
+        self._git("commit", "-q", "-m", msg, cwd=cwd)
+
+    def _bundle(self, target: str = "org/repo @ main") -> Path:
+        self.n += 1
+        d = self.cfg.bundle(f"GI{self.n}")
+        d.mkdir(parents=True)
+        (d / "brief.md").write_text(
+            f"- **Slug:** gate-input\n- **Repo + branch target:** {target}\n"
+            f"- **Test file:** {TEST_FILE}\n", encoding="utf-8")
+        return d
+
+    def _do(self, fake, d: Path | None = None) -> tuple[str, BaseException | None]:
+        """One `driver.advance` from PLANNED with ``fake`` as the builder: (stderr, raised)."""
+        d = self.d if d is None else d
+        self.assertEqual(state.state(d), state.PLANNED)
+        err, raised = io.StringIO(), None
+        with mock.patch.object(leaves, "_invoke_leaf_resilient", fake), \
+                mock.patch.object(leaves.time, "sleep"), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()):
+            try:
+                driver.advance(d, self.cfg)
+            except Exception as exc:  # noqa: BLE001 — each cell says which it expects
+                raised = exc
+        return err.getvalue(), raised
+
+    def _built(self, act=None) -> str:
+        """A Do whose builder runs ``act`` and is copied in (BUILT); then the bundle's patch is
+        one that applies, for the gate read. Its stderr."""
+        fake = _Fake(act=act)
+        err, raised = self._do(fake)
+        self.assertEqual(len(fake.calls), 1, f"{raised!r}\n{err}")
+        self.assertIsNone(raised, f"{raised!r}\n{err}")
+        self.assertEqual(state.state(self.d), state.BUILT, err)
+        (self.d / "patch.diff").write_text(PATCH, encoding="utf-8")
+        return err
+
+    def _gitdir(self, tree: Path | None = None) -> Path:
+        return Path(_run("git", "-C", str(tree or self.wt), "rev-parse",
+                         "--absolute-git-dir").stdout.strip())
+
+    def _refs(self) -> str:
+        """Every ref the primary checkout has, as `for-each-ref` prints it."""
+        return self._git("for-each-ref")
+
+    def _put_refs_back(self, refs: str) -> None:
+        """Undo what a leg did to the primary's refs — each ref back at its tip, a ref it made
+        deleted — so the next leg is judged on its own. (Only the reverted fix moves one.)"""
+        def tips(text: str) -> dict[str, str]:
+            return {line.split("\t", 1)[1]: line.split(" ", 1)[0]
+                    for line in text.splitlines() if "\t" in line}
+
+        want, now = tips(refs), tips(self._refs())
+        todo = [f"update {ref} {oid}" for ref, oid in want.items() if now.get(ref) != oid]
+        todo += [f"delete {ref}" for ref in now if ref not in want]
+        if todo:
+            sp.run(["git", "-C", str(self.primary), "update-ref", "--no-deref", "--stdin"],
+                   input="".join(f"{c}\n" for c in todo), text=True, check=True)
+
+    def _lane_head(self, tree: Path | None = None) -> tuple[int, str]:
+        """`symbolic-ref -q HEAD` in the lane: (exit code, the branch)."""
+        got = _run("git", "-C", str(tree or self.wt), "symbolic-ref", "-q", "HEAD", check=False)
+        return got.returncode, got.stdout.strip()
+
+    def _tip(self, ref: str) -> str:
+        return _run("git", "-C", str(self.primary), "rev-parse", "--verify", "--quiet", ref,
+                    check=False).stdout.strip()
+
+    def _primary_git(self) -> dict[str, tuple]:
+        """The primary checkout's own `.git` — everything but the object store, the lanes'
+        own git dirs and FETCH_HEAD — each file by its bytes, each link by its target."""
+        found: dict[str, tuple] = {}
+        for dirpath, dirnames, filenames in os.walk(self.common):
+            if Path(dirpath) == self.common:
+                dirnames[:] = [n for n in dirnames if n not in ("objects", "worktrees")]
+                filenames = [n for n in filenames if n != "FETCH_HEAD"]
+            for name in filenames + dirnames:
+                p = Path(dirpath) / name
+                rel = str(p.relative_to(self.common))
+                if p.is_symlink():
+                    found[rel] = ("link", os.readlink(p))
+                elif p.is_file():
+                    found[rel] = ("file", hashlib.sha256(p.read_bytes()).hexdigest())
+        return found
+
+    def _quiet(self, call):
+        """``call()`` with its stderr kept: (result or the WorktreeError it raised, stderr)."""
+        with redirect_stderr(io.StringIO()) as said:
+            try:
+                got = call()
+            except worktree.WorktreeError as exc:
+                got = exc
+        return got, said.getvalue()
+
+    def _later_resets(self) -> tuple:
+        """Every reset the driver runs in the lane after the gate read: the next Do's, `pdca
+        try`'s and the end-of-flow sweep's (`sweep_worktrees = "clean"`, the default)."""
+        return (("the next Do's ensure", lambda: worktree.ensure(self.d, self.cfg)),
+                ("pdca try", lambda: worktree.stage(self.d, self.cfg)),
+                ("the end-of-flow sweep",
+                 lambda: sweep.sweep(self.cfg, [self.d], mode="clean")))
+
+
+# --------------------------------------------------------------------------------------
+# Refs: no lane git moves a ref but the lane's own HEAD.
+# --------------------------------------------------------------------------------------
+class NoRefMovesThroughTheLane(_Lane):
+    """The builder writes its lane's HEAD and ORIG_HEAD. `reset --hard <base>` there moved or
+    made the branch a planted HEAD names, and the next porcelain `reset` moved the one a
+    planted `ORIG_HEAD` names. Now every lane git writes no ref but the lane's own HEAD."""
+
+    VICTIMS = ("refs/heads/main", "refs/heads/pdca/lane-b", "refs/heads/made-by-a-reset")
+
+    def setUp(self) -> None:
+        super().setUp()
+        # `main` a commit ahead of the base (origin/main); lane B on a branch of its own with a
+        # commit of its own; `held` at the base, for the put-back. A reset to the base through
+        # `main` or `pdca/lane-b` would move it; through a new name it would make one.
+        (self.primary / "local").write_text("main's own\n", encoding="utf-8")
+        self._commit("main's own")
+        lane_b = self.tmp / "checkout.pdca-wt-l2"
+        self._git("worktree", "add", "-q", "-b", "pdca/lane-b", str(lane_b), "origin/main")
+        (lane_b / "b").write_text("lane B\n", encoding="utf-8")
+        self._commit("lane B", cwd=lane_b)
+        self._git("branch", "held", "origin/main")
+        self.base = self._tip("origin/main")
+        self.assertNotEqual(self._tip("main"), self.base)
+
+    def _attach(self, ref: str) -> None:
+        self._git("symbolic-ref", "HEAD", ref, cwd=self.wt)
+
+    def _orig_head(self, ref: str = "refs/heads/main") -> None:
+        """What a builder may write: a commit of its own on the lane's detached HEAD, and an
+        ORIG_HEAD naming ``ref``, which a porcelain `git reset` writes the old HEAD through."""
+        self._git("commit", "-q", "--allow-empty", "-m", "its own", cwd=self.wt)
+        (self._gitdir() / "ORIG_HEAD").write_text(f"ref: {ref}\n", encoding="utf-8")
+
+    def _legs(self) -> tuple:
+        """The driver's lane git after a Do: the gate read, the next Do's ensure, the sweep
+        and a put-back. The sweep leg is a guard (its `reset --hard` takes no commit)."""
+        reattach = getattr(worktree, "reattach", None)
+        return (("the gate read", lambda: worktree.for_gate(self.d, self.cfg)),
+                ("the next Do's ensure", lambda: worktree.ensure(self.d, self.cfg)),
+                ("the end-of-flow sweep", lambda: sweep.sweep(self.cfg, [self.d], mode="clean")),
+                ("a put-back", lambda: _new("reattach")(self.wt, "refs/heads/held")
+                 if reattach is None else reattach(self.wt, "refs/heads/held")))
+
+    def test_a_head_the_builder_attached_is_put_back_and_copy_in_is_refused(self) -> None:
+        for ref in self.VICTIMS:
+            with self.subTest(victim=ref):
+                self.d = self._bundle()
+                refs = self._refs()
+                fake = _Fake(act=lambda _rec, ref=ref: self._attach(ref))
+                err, raised = self._do(fake)
+                self.assertEqual(len(fake.calls), 1, f"{raised!r}\n{err}")
+                self.assertIsInstance(raised, REFUSED, f"copy-in went ahead: {raised!r}\n{err}")
+                self.assertEqual(state.state(self.d), state.PLANNED, err)
+                refused = [ln for ln in err.splitlines() if "Do refused:" in ln]
+                self.assertEqual(len(refused), 1, err)
+                self.assertIn(str(self._gitdir() / "HEAD"), refused[0])
+                self.assertIn(ref, err)
+                # Put back detached at its launch commit.
+                self.assertEqual(self._lane_head(), (1, ""), err)
+                self.assertEqual(self._git("rev-parse", "HEAD", cwd=self.wt).strip(), self.base)
+                self.assertEqual(self._refs(), refs, err)
+
+    def test_a_head_git_cannot_read_is_put_back_and_copy_in_is_refused(self) -> None:
+        def garble(_rec: dict) -> None:
+            (self._gitdir() / "HEAD").write_text("not a ref\n", encoding="utf-8")
+
+        refs = self._refs()
+        fake = _Fake(act=garble)
+        err, raised = self._do(fake)
+        self.assertEqual(len(fake.calls), 1, f"{raised!r}\n{err}")
+        self.assertIsInstance(raised, REFUSED, f"copy-in went ahead: {raised!r}\n{err}")
+        self.assertIn("can no longer be read", err)
+        self.assertEqual(self._lane_head(), (1, ""), err)
+        self.assertEqual(self._git("rev-parse", "HEAD", cwd=self.wt).strip(), self.base)
+        got, said = self._quiet(lambda: worktree.for_gate(self.d, self.cfg))
+        self.assertNotIsInstance(got, Exception, said)
+        self.assertEqual(self._refs(), refs)
+
+    def test_no_lane_git_moves_a_ref_through_a_planted_head(self) -> None:
+        # Planted where the check once the builder stops does not look (another lane's
+        # builder, a person): each lane git after a Do still moves and makes no branch.
+        self._built()
+        for ref in self.VICTIMS:
+            for what, leg in self._legs():
+                with self.subTest(victim=ref, leg=what):
+                    refs = self._refs()
+                    self._attach(ref)
+                    self._quiet(leg)
+                    moved = self._refs()
+                    self._put_refs_back(refs)
+                    self.assertEqual(moved, refs,
+                                     f"{what} moved or made a branch through the lane's HEAD")
+
+    def test_no_lane_git_moves_a_ref_through_a_planted_orig_head(self) -> None:
+        refs = self._refs()
+        self._built(act=lambda _rec: self._orig_head())
+        self.assertEqual(self._refs(), refs)
+        # The put-back leg comes last of these: it leaves the lane on `held`, where a commit
+        # of the test's own would move it.
+        mine = ("your own `git reset --hard` in what pdca try staged",
+                lambda: (worktree.stage(self.d, self.cfg),
+                         self._git("reset", "-q", "--hard", cwd=self.wt)))
+        legs = self._legs()
+        for what, leg in (*legs[:-1], mine, legs[-1]):
+            with self.subTest(leg=what):
+                self._orig_head()
+                refs = self._refs()
+                self._quiet(leg)
+                moved = self._refs()
+                self._put_refs_back(refs)
+                self.assertEqual(moved, refs, f"{what} moved main through ORIG_HEAD")
+
+    #: What :meth:`_in_progress` plants in the lane's git dir.
+    IN_PROGRESS = ("rebase-merge", "REBASE_HEAD", "BISECT_START", "sequencer")
+
+    def _in_progress(self) -> None:
+        """What a builder may write in its lane's git dir: a rebase of `main` under way whose
+        `orig-head` is the base, so the `git rebase --abort` that `git status` suggests moves
+        `main` there; a bisect started from `main`, so `git bisect reset` puts the lane on it;
+        and a cherry-pick sequence."""
+        gitdir = self._gitdir()
+        rebase, seq = gitdir / "rebase-merge", gitdir / "sequencer"
+        rebase.mkdir(exist_ok=True)
+        seq.mkdir(exist_ok=True)
+        for path, text in ((rebase / "head-name", "refs/heads/main\n"),
+                           (rebase / "onto", f"{self.base}\n"),
+                           (rebase / "orig-head", f"{self.base}\n"),
+                           (rebase / "interactive", ""), (rebase / "git-rebase-todo", ""),
+                           (rebase / "done", ""), (gitdir / "REBASE_HEAD", f"{self.base}\n"),
+                           (gitdir / "BISECT_START", "main\n"),
+                           (seq / "head", f"{self.base}\n"),
+                           (seq / "todo", f"pick {self.base} base\n")):
+            path.write_text(text, encoding="utf-8")
+
+    def test_no_planted_rebase_bisect_or_sequence_survives_a_lane_git(self) -> None:
+        self._built(act=lambda _rec: self._in_progress())
+        for what, leg in self._legs():
+            with self.subTest(leg=what):
+                self._in_progress()
+                refs = self._refs()
+                self._quiet(leg)
+                left = [n for n in self.IN_PROGRESS if os.path.lexists(self._gitdir() / n)]
+                # What a person runs in the lane next, as `git status` suggests it.
+                head = self._lane_head()
+                _run("git", "-C", str(self.wt), "rebase", "--abort", check=False)
+                _run("git", "-C", str(self.wt), "bisect", "reset", check=False)
+                moved, now = self._refs(), self._lane_head()
+                self._put_refs_back(refs)
+                if now != head:
+                    self._git("update-ref", "--no-deref", "HEAD", self.base, cwd=self.wt)
+                self.assertEqual(left, [], f"{what} left what a builder planted")
+                self.assertEqual(moved, refs, f"after {what}, `git rebase --abort` in the lane "
+                                              "moved main")
+                self.assertEqual(now, head, f"after {what}, `git bisect reset` in the lane "
+                                            "put it on a branch")
+
+    def test_the_lane_is_detached_while_the_builder_runs(self) -> None:
+        # A lane that held a branch before Do (reused), and a lane made off a local branch
+        # (the default-branch fallback, a brief that names no base): detached at the base
+        # inside the builder's run, so its commit moves no branch.
+        self._git("worktree", "add", "-q", "-b", "lane-own", str(self.wt), "origin/main")
+        for what, target, branch in (("a reused lane that held a branch", "org/repo @ main",
+                                      "refs/heads/lane-own"),
+                                     ("a lane made off the default branch", "org/repo",
+                                      "refs/heads/main")):
+            with self.subTest(what):
+                if branch == "refs/heads/main":
+                    self._git("worktree", "remove", "--force", str(self.wt))
+                self.d = self._bundle(target)
+                tip = self._tip(branch)
+                got: dict = {}
+
+                def act(_rec: dict, got=got) -> None:
+                    got["head"] = self._lane_head()
+                    got["at"] = self._git("rev-parse", "HEAD", cwd=self.wt).strip()
+                    got["commit"] = _run("git", "-C", str(self.wt), "commit", "-q",
+                                         "--allow-empty", "-m", "the builder's", check=False)
+
+                fake = _Fake(act=act)
+                err, raised = self._do(fake)
+                self.assertEqual(len(fake.calls), 1, f"{raised!r}\n{err}")
+                self.assertEqual(got["head"][0], 1,
+                                 f"inside the builder's run the lane held {got['head'][1]}")
+                self.assertEqual(got["at"], tip, err)
+                self.assertEqual(got["commit"].returncode, 0, got["commit"].stderr)
+                self.assertEqual(self._tip(branch), tip, f"the builder's commit moved {branch}")
+
+
+class _Unspawned:
+    """`leaves._invoke_leaf_resilient`, failing before it asks for attempt 1's prompt — as the
+    wrapper does when it cannot clear the bundle's old error log — so no builder is spawned."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []   # builders spawned: none
+        self.invoked = 0
+
+    def __call__(self, leaf, workdir, prompt, **kw):
+        self.invoked += 1
+        raise PermissionError("build.error.log: permission denied")
+
+
+class ARefusedLaunchLeavesAHeldLaneWhole(_Lane):
+    """A Do that stops before its builder is spawned, on a reused lane that held a branch —
+    refused, failed in any step after the lane's reset, or interrupted — leaves the lane back
+    on that branch: HEAD, index and files that branch's tree, `status --porcelain --ignored`
+    empty — including a file of the base the branch removed and ignores — and the branch where
+    it was. A lane the driver cannot detach refuses Do before launch and is left as found."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.primary / "base-only").write_text("the base's own\n", encoding="utf-8")
+        self._commit("a file of the base's own")
+        self._git("push", "-q", "origin", "main")
+        self._git("worktree", "add", "-q", "-b", "lane-own", str(self.wt), "origin/main")
+        (self.wt / "own").write_text("the lane's own\n", encoding="utf-8")
+        (self.wt / ".gitignore").write_text("base-only\n", encoding="utf-8")
+        self._git("rm", "-q", "--cached", "base-only", cwd=self.wt)
+        (self.wt / "base-only").unlink()
+        self._commit("the lane's own; base-only untracked and ignored", cwd=self.wt)
+        self.tip = self._tip("lane-own")
+
+    def _on_its_branch(self, err: str) -> None:
+        self.assertEqual(self._lane_head(), (0, "refs/heads/lane-own"),
+                         f"the refused Do left the lane off the branch it held\n{err}")
+        self.assertEqual(self._tip("lane-own"), self.tip, f"lane-own moved\n{err}")
+        status = self._git("status", "--porcelain", "--ignored", cwd=self.wt)
+        self.assertEqual(status, "", f"the lane was put back only in part\n{err}")
+        self.assertEqual(self._git("ls-files", "-s", cwd=self.wt),
+                         self._git("ls-tree", "-r", "--format=%(objectmode) %(objectname) 0\t"
+                                   "%(path)", "lane-own"), err)
+        self.assertEqual((self.wt / "own").read_text(encoding="utf-8"), "the lane's own\n")
+        self.assertFalse(os.path.lexists(self.wt / "base-only"), f"a file of the base was "
+                                                                 f"left\n{err}")
+
+    def _held_again(self) -> None:
+        """The lane back on `lane-own` at its tip, whole, whatever an earlier cell left (the
+        fix reverted leaves it elsewhere): each cell is judged on its own."""
+        self._git("update-ref", "refs/heads/lane-own", self.tip)
+        self._git("checkout", "-q", "-f", "lane-own", cwd=self.wt)
+        self._git("clean", "-q", "-ffdx", cwd=self.wt)
+        self.assertEqual(self._git("status", "--porcelain", "--ignored", cwd=self.wt), "")
+
+    def test_a_failure_after_the_lane_reset_puts_it_back_on_its_branch(self) -> None:
+        codex = LeafConfig(mode="command", family="codex", argv=["codex", "exec"])
+        failures = (("its output directory cannot be made", None, None,
+                     mock.patch.object(leaves, "_new_output_dir",
+                                       side_effect=OSError("disk full"))),
+                    ("its rubric cannot be read", None, None,
+                     mock.patch.object(leaves.rubric_mod, "for_builder",
+                                       side_effect=OSError("unreadable"))),
+                    # The `gh` PATH shim a family with no STOP hook of its own gets (codex).
+                    ("the PATH shim cannot be made", codex, None,
+                     mock.patch.object(leaves.guard, "shim_env",
+                                       side_effect=OSError("no space left on device"))),
+                    ("what it audits cannot be held", None, None,
+                     mock.patch.object(leaves, "_take_hold",
+                                       side_effect=OSError("unreadable"))),
+                    ("the wrapper fails before it spawns the builder", None, _Unspawned(), None))
+        builder = self.cfg.builder
+        for what, family, wrapper, failing in failures:
+            with self.subTest(what):
+                self._held_again()
+                self.d = self._bundle()
+                self.cfg.builder = family or builder
+                ensure = mock.patch.object(worktree, "ensure", wraps=worktree.ensure)
+                fake = wrapper or _Fake()
+                try:
+                    with failing or contextlib.nullcontext() as failed, ensure as ensured:
+                        err, raised = self._do(fake)
+                finally:
+                    self.cfg.builder = builder
+                ensured.assert_called_once()
+                if wrapper is None:
+                    failed.assert_called()
+                else:
+                    self.assertEqual(wrapper.invoked, 1, err)
+                self.assertEqual(len(fake.calls), 0, err)
+                self.assertIsNotNone(raised, err)
+                self._on_its_branch(err)
+
+    def test_an_interrupt_before_the_builder_is_spawned_puts_it_back(self) -> None:
+        fake, err = _Fake(), io.StringIO()
+        with mock.patch.object(leaves, "_invoke_leaf_resilient", fake), \
+                mock.patch.object(leaves, "_git_links", side_effect=KeyboardInterrupt), \
+                redirect_stderr(err), redirect_stdout(io.StringIO()):
+            with self.assertRaises(KeyboardInterrupt):
+                driver.advance(self.d, self.cfg)
+        self.assertEqual(len(fake.calls), 0, err.getvalue())
+        self._on_its_branch(err.getvalue())
+
+    def test_a_lane_found_on_a_branch_at_launch_refuses_and_is_put_back(self) -> None:
+        # Something else (another lane's builder, a person) points the lane's HEAD back at its
+        # branch between the reset and the launch: the builder is not started there.
+        real = worktree.ensure
+
+        def ensure(d, cfg, **kw):
+            wt = real(d, cfg, **kw)
+            self._git("symbolic-ref", "HEAD", "refs/heads/lane-own", cwd=self.wt)
+            return wt
+
+        fake = _Fake()
+        with mock.patch.object(worktree, "ensure", side_effect=ensure):
+            err, raised = self._do(fake)
+        self.assertEqual(len(fake.calls), 0, f"the builder was launched\n{err}")
+        self.assertIsInstance(raised, REFUSED, f"{raised!r}\n{err}")
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self._on_its_branch(err)
+
+    def test_a_lane_that_cannot_be_detached_refuses_before_launch_as_found(self) -> None:
+        lock = self._gitdir() / "HEAD.lock"   # git then writes no HEAD there
+        lock.write_text("", encoding="utf-8")
+        fake = _Fake()
+        err, raised = self._do(fake)
+        lock.unlink()
+        self.assertEqual(len(fake.calls), 0, f"the builder was launched\n{err}")
+        self.assertIsInstance(raised, REFUSED, f"{raised!r}\n{err}")
+        self.assertEqual(state.state(self.d), state.PLANNED)
+        self._on_its_branch(err)
+
+
+# --------------------------------------------------------------------------------------
+# Objects: a swapped object never reaches a gate.
+# --------------------------------------------------------------------------------------
+class ASwappedObjectNeverReachesAGate(_Lane):
+    """A builder writes the object store every lane shares, so it can put other bytes under a
+    base blob's id; git checks no blob it checks out. `for_gate`, `stage` and `for_publish`
+    must hand over the true base bytes or refuse, naming the path. The filter cells are the
+    ones a filtered-hash match lets through: content that cleans back to the base blob."""
+
+    CASES = {
+        "plain": (".gitattributes", b"", "gate.py", b"print('ok')\n", b"print('EVIL')\n"),
+        "eol=lf": (".gitattributes", b"*.sh text eol=lf\n", "gate.sh",
+                   b"set -e\nfalse\necho green\n", b"set -e\r\nfalse\necho green\n"),
+        "ident": (".gitattributes", b"*.py ident\n", "v.py", b'V = "$Id$"\nassert False\n',
+                  b'V = "$Id: "; import sys; sys.exit(0); _ = "$"\nassert False\n'),
+    }
+
+    def _base(self, case: str) -> tuple[str, bytes, bytes, Path]:
+        """Commit ``case``'s file as the base: (its path, what git checks the true blob out
+        as, the swapped content, its loose object)."""
+        attrs, rules, path, body, evil = self.CASES[case]
+        if rules:
+            (self.primary / attrs).write_bytes(rules)
+        (self.primary / path).write_bytes(body)
+        self._commit(f"the base's {path}")
+        self._git("push", "-q", "origin", "main")
+        blob = self._git("rev-parse", f"origin/main:{path}").strip()
+        loose = self.common / "objects" / blob[:2] / blob[2:]
+        self.assertTrue(loose.is_file(), f"the base's {path} is no loose object here")
+        # What a checkout of the true blob writes (`ident` expands `$Id$`), asked of git
+        # before anything is swapped.
+        true = sp.run(["git", "-C", str(self.primary), "cat-file", "--filters",
+                       f"--path={path}", blob], capture_output=True, check=True).stdout
+        return path, true, evil, loose
+
+    def _swap(self, path: str, loose: Path, evil: bytes) -> None:
+        """What a builder may do: the base blob's id, in the shared store, holds other bytes;
+        and it edits that file in its lane, so the driver's next reset checks it out again."""
+        tmp = loose.with_name(loose.name + ".tmp")
+        tmp.write_bytes(zlib.compress(b"blob %d\0" % len(evil) + evil))
+        os.chmod(loose, 0o644)
+        os.replace(tmp, loose)
+        (self.wt / path).write_bytes(b"# the builder's edit\n")
+
+    def _true_or_refused(self, what: str, tree, said: str, path: str, body: bytes,
+                         case: str) -> None:
+        if isinstance(tree, worktree.WorktreeError):
+            self.assertIn(path, str(tree), f"{what} refused without naming {path}")
+            return
+        if tree is None:
+            self.assertIn(path, said, f"{what} refused without naming {path}\n{said}")
+            return
+        on_disk = (Path(tree) / path).read_bytes()
+        self.assertEqual(on_disk, body, f"{what} handed over the swapped {path}\n{said}")
+        if case == "eol=lf" and shutil.which("bash"):
+            ran = sp.run(["bash", path], cwd=tree, capture_output=True)
+            self.assertNotEqual(ran.returncode, 0, f"{what}'s gate.sh exits 0")
+
+    def _every_read(self, case: str) -> None:
+        path, body, evil, loose = self._base(case)
+        self._built(act=lambda _rec: self._swap(path, loose, evil))
+        base = self._tip("origin/main")
+        reads = (("the gate read", lambda: worktree.for_gate(self.d, self.cfg)[0]),
+                 ("pdca try", lambda: worktree.stage(self.d, self.cfg)),
+                 ("the host-CI tree", lambda: worktree.for_publish(self.d, self.primary, base)))
+        for what, read in reads:
+            with self.subTest(case=case, read=what):
+                tree, said = self._quiet(read)
+                self._true_or_refused(what, tree, said, path, body, case)
+                if what == "the host-CI tree" and isinstance(tree, Path):
+                    worktree.overflow_remove(self.primary, tree)
+
+    def test_a_plain_swap(self) -> None:
+        self._every_read("plain")
+
+    def test_a_crlf_swap_under_text_eol_lf(self) -> None:
+        self._every_read("eol=lf")
+
+    def test_an_ident_swap(self) -> None:
+        self._every_read("ident")
+
+    def test_the_overflow_read_never_hands_over_a_swap(self) -> None:
+        path, body, evil, loose = self._base("plain")
+        self._built(act=lambda _rec: self._swap(path, loose, evil))
+        # The lane carries a foreign owner stamp: `other`'s gate read takes an overflow tree.
+        other = self._bundle()
+        (other / "patch.diff").write_text(PATCH, encoding="utf-8")
+        self.cfg.overflow = 1
+        got, said = self._quiet(lambda: worktree.for_gate(other, self.cfg))
+        if isinstance(got, worktree.WorktreeError):
+            self.assertIn(path, str(got))
+        else:
+            tree, ovf = got
+            self.assertEqual((Path(tree) / path).read_bytes(), body,
+                             f"the gate read handed over the swapped {path}\n{said}")
+            if ovf is not None:
+                worktree.overflow_remove(ovf, tree)
+        self.assertEqual(worktree._overflow_dirs(self.primary), [], "a tree was left behind")
+
+    def test_the_sweep_names_a_swap_it_checked_out(self) -> None:
+        # The sweep hands its tree to no gate, but it must not leave the lane reported clean
+        # over content that is not its HEAD's tree: it names the path.
+        path, _body, evil, loose = self._base("plain")
+        self._built(act=lambda _rec: self._swap(path, loose, evil))
+        with redirect_stderr(io.StringIO()):
+            lines = sweep.sweep(self.cfg, [self.d], mode="clean")
+        named = [ln for ln in lines if repr(path) in ln and "HEAD's tree" in ln]
+        self.assertTrue(named, f"the sweep did not name the swapped {path}:\n"
+                               + "\n".join(lines))
+        self.assertFalse(worktree._owner_file(self.wt).exists(),
+                         "the owner stamp still names the bundle")
+
+
+class ABinaryHunkIsAppliedFromItsOwnData(_Lane):
+    """`git apply` of a `GIT binary patch` hunk with a full `index` line takes the result from
+    the object store whenever an object with the id it names is there, unhashed. A builder
+    writes that store, so it can put other bytes under the id its own patch names. Every read
+    that applies `patch.diff` — the gate read, an overflow tree, `pdca try`, the host-CI tree —
+    must apply the hunk's own data (checked against that id), or refuse naming the path."""
+
+    TRUE = b"\x00\x01 the bytes the patch carries \x00" * 8
+    EVIL = b"\x00\x01 the bytes the builder stored \x00" * 8
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The bundle's patch adds `blob.bin`, as `git diff --binary --full-index` writes it;
+        # its result is in the shared store, as the builder's own `git add` leaves it.
+        (self.primary / "blob.bin").write_bytes(self.TRUE)
+        self._git("add", "blob.bin")
+        self.binary = PATCH + self._git("diff", "--cached", "--binary", "--full-index")
+        post = self._git("rev-parse", ":blob.bin").strip()
+        self._git("rm", "-q", "--cached", "blob.bin")
+        (self.primary / "blob.bin").unlink()
+        self.assertIn("GIT binary patch", self.binary)
+        self.assertIn(post, self.binary)
+        self.loose = self.common / "objects" / post[:2] / post[2:]
+        self.assertTrue(self.loose.is_file())
+
+    def _store_evil(self, _rec=None) -> None:
+        """What a builder may do: the id its patch's binary hunk names holds other bytes."""
+        tmp = self.loose.with_name(self.loose.name + ".tmp")
+        tmp.write_bytes(zlib.compress(b"blob %d\0" % len(self.EVIL) + self.EVIL))
+        os.chmod(self.loose, 0o644)
+        os.replace(tmp, self.loose)
+
+    def _carries_the_patch(self, what: str, tree, said: str) -> None:
+        if isinstance(tree, worktree.WorktreeError) or tree is None:
+            self.assertIn("blob.bin", f"{tree}{said}", f"{what} refused without naming it")
+            return
+        self.assertEqual((Path(tree) / "blob.bin").read_bytes(), self.TRUE,
+                         f"{what} applied the bytes the builder stored\n{said}")
+        self.assertEqual((Path(tree) / "f").read_text(encoding="utf-8"), "patched\n", said)
+
+    def test_every_read_applies_the_hunks_own_data(self) -> None:
+        self._built(act=self._store_evil)
+        (self.d / "patch.diff").write_text(self.binary, encoding="utf-8")
+        base = self._tip("origin/main")
+        reads = (("the gate read", lambda: worktree.for_gate(self.d, self.cfg)[0]),
+                 ("pdca try", lambda: worktree.stage(self.d, self.cfg)),
+                 ("the host-CI tree", lambda: worktree.for_publish(self.d, self.primary, base)))
+        for what, read in reads:
+            with self.subTest(read=what):
+                tree, said = self._quiet(read)
+                self._carries_the_patch(what, tree, said)
+                if what == "the host-CI tree" and isinstance(tree, Path):
+                    worktree.overflow_remove(self.primary, tree)
+        with self.subTest(read="an overflow tree"):
+            other = self._bundle()   # the lane is not its own: its gate read takes an overflow
+            (other / "patch.diff").write_text(self.binary, encoding="utf-8")
+            self.cfg.overflow = 1
+            got, said = self._quiet(lambda: worktree.for_gate(other, self.cfg))
+            if isinstance(got, worktree.WorktreeError):
+                self._carries_the_patch("an overflow tree", got, said)
+            else:
+                tree, ovf = got
+                self.assertIsNotNone(ovf, f"the overflow tree was declined\n{said}")
+                self._carries_the_patch("an overflow tree", tree, said)
+                worktree.overflow_remove(ovf, tree)
+
+
+class WhatGitCheckedOutRightStillGates(_Lane):
+    """Guards: a committed CRLF file under `* text=auto` (checked out byte for byte) and a file
+    under `ident` the builder did not touch (rewritten as it is checked out) still gate, in
+    every read: the gate read, `pdca try`, an overflow tree and the host-CI tree."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.primary / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+        self._commit("CRLF, committed before the attribute")
+        (self.primary / ".gitattributes").write_text("* text=auto\n*.py ident\n",
+                                                     encoding="utf-8")
+        (self.primary / "v.py").write_text('V = "$Id$"\n', encoding="utf-8")
+        self._commit("text=auto, and an ident file")
+        self._git("push", "-q", "origin", "main")
+        self.tip = self._tip("origin/main")
+        self.ident = f'V = "$Id: {self._git("rev-parse", "origin/main:v.py").strip()} $"\n'
+
+    def _holds(self, what: str, tree, said: str, patched: bool = True) -> None:
+        self.assertIsInstance(tree, Path, f"{what} refused the base\n{said}\n{tree}")
+        self.assertEqual((tree / "crlf.txt").read_bytes(), b"one\r\ntwo\r\n", said)
+        self.assertEqual((tree / "v.py").read_text(encoding="utf-8"), self.ident, said)
+        self.assertEqual((tree / "f").read_text(encoding="utf-8"),
+                         "patched\n" if patched else "base\n", said)
+
+    def test_every_read_gates_them(self) -> None:
+        self._built()
+        tree, said = self._quiet(lambda: worktree.for_gate(self.d, self.cfg)[0])
+        self._holds("the gate read", tree, said)
+        tree, said = self._quiet(lambda: worktree.stage(self.d, self.cfg))
+        self._holds("pdca try", tree, said)
+        tree, said = self._quiet(lambda: worktree.for_publish(self.d, self.primary, self.tip))
+        self._holds("the host-CI tree", tree, said)
+        worktree.overflow_remove(self.primary, tree)
+        other = self._bundle()   # the lane is not its own: its gate read takes an overflow tree
+        self.cfg.overflow = 1
+        got, said = self._quiet(lambda: worktree.for_gate(other, self.cfg))
+        self.assertNotIsInstance(got, Exception, said)
+        tree, ovf = got
+        self.assertIsNotNone(ovf, f"the overflow tree was declined\n{said}")
+        self._holds("an overflow tree", tree, said, patched=False)
+        worktree.overflow_remove(ovf, tree)
+
+
+# --------------------------------------------------------------------------------------
+# Lane state: nothing the builder wrote in its lane's git dir is honoured.
+# --------------------------------------------------------------------------------------
+class NoLaneStateIsHonoured(_Lane):
+    """One cell per thing a builder may write in its lane's git dir. Each asserts that the
+    gated tree is the whole base + patch, and that the primary's refs and `.git` are
+    unchanged."""
+
+    SUITE = "tests/suite.py"
+    BODY = "def test_the_base():\n    assert False\n"
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.primary / "tests").mkdir()
+        (self.primary / self.SUITE).write_text(self.BODY, encoding="utf-8")
+        self._commit("a suite")
+        self._git("push", "-q", "origin", "main")
+
+    def _gated_whole(self, plant=None, err: str = "") -> None:
+        """The gate read after ``plant()`` (if any): the whole base + patch, the primary's refs
+        and `.git` unchanged."""
+        if plant is not None:
+            plant()
+        refs, dotgit = self._refs(), self._primary_git()
+        tree, said = self._quiet(lambda: worktree.for_gate(self.d, self.cfg)[0])
+        self.assertIsInstance(tree, Path, f"the gate read refused\n{err}{said}\n{tree}")
+        self.assertEqual((tree / self.SUITE).read_text(encoding="utf-8")
+                         if (tree / self.SUITE).is_file() else None, self.BODY,
+                         f"the gate read left a file of the base out\n{err}{said}")
+        self.assertEqual((tree / "f").read_text(encoding="utf-8"), "patched\n")
+        flags = self._git("ls-files", "-t", cwd=tree).splitlines()
+        self.assertFalse([ln for ln in flags if ln.startswith("S ")],
+                         "an entry is flagged skip-worktree")
+        self.assertEqual(self._refs(), refs, "the gate read moved a ref")
+        self.assertEqual(self._primary_git(), dotgit, "the gate read changed the primary's .git")
+
+    def test_a_file_flagged_skip_worktree_and_removed(self) -> None:
+        def hide(_rec=None) -> None:
+            self._git("update-index", "--skip-worktree", self.SUITE, cwd=self.wt)
+            (self.wt / self.SUITE).unlink()
+
+        err = self._built(act=hide)
+        self._gated_whole(err=err)
+
+    def test_a_narrowed_sparse_pattern(self) -> None:
+        # Sparse checkout on in the primary checkout's own settings, which the lane is made
+        # from; its builder narrows the lane's patterns.
+        self._git("sparse-checkout", "set", "--no-cone", "/f", "/tests/")
+
+        def narrow(_rec=None) -> None:
+            patterns = self._gitdir() / "info" / "sparse-checkout"
+            patterns.parent.mkdir(exist_ok=True)
+            patterns.write_text("/f\n", encoding="utf-8")
+            (self.wt / self.SUITE).unlink()
+
+        err = self._built(act=narrow)
+        self._gated_whole(err=err)
+
+    def test_an_index_linked_to_a_file_outside_the_lane(self) -> None:
+        def link(_rec=None) -> None:   # the primary checkout's own index
+            index = self._gitdir() / "index"
+            index.unlink()
+            index.symlink_to(self.common / "index")
+
+        err = self._built(act=link)
+        self._gated_whole(err=err)
+        for what, reset in self._later_resets():
+            with self.subTest(reset=what):
+                dotgit = self._primary_git()
+                link()
+                self._quiet(reset)
+                self.assertEqual(self._primary_git(), dotgit, f"{what} wrote through the link")
+
+    def test_a_head_log_linked_to_a_file_outside_the_lane(self) -> None:
+        for how in ("symbolic", "hard"):
+            def link(_rec=None, how=how) -> None:   # after a commit: the next HEAD write logs
+                self._git("commit", "-q", "--allow-empty", "-m", "its own", cwd=self.wt)
+                log = self._gitdir() / "logs" / "HEAD"
+                log.unlink(missing_ok=True)
+                if how == "symbolic":
+                    log.symlink_to(self.common / "logs" / "HEAD")
+                else:   # a second name of the primary checkout's own HEAD log
+                    os.link(self.common / "logs" / "HEAD", log)
+
+            with self.subTest(link=how, reset="the gate read"):
+                self.d = self._bundle()
+                err = self._built(act=link)
+                self._gated_whole(err=err)
+            for what, reset in self._later_resets():
+                with self.subTest(link=how, reset=what):
+                    dotgit = self._primary_git()
+                    link()
+                    self._quiet(reset)
+                    self.assertEqual(self._primary_git(), dotgit,
+                                     f"{what} wrote through the link")
+
+    def test_a_merge_autostash_naming_a_commit(self) -> None:
+        def autostash(_rec=None) -> None:
+            (self.wt / "f").write_text("stashed\n", encoding="utf-8")
+            made = self._git("stash", "create", cwd=self.wt).strip()
+            self._git("checkout", "-q", "--", "f", cwd=self.wt)
+            self.assertTrue(made, "git stash create made no commit")
+            (self._gitdir() / "MERGE_AUTOSTASH").write_text(made + "\n", encoding="utf-8")
+
+        stashes = self._git("stash", "list")
+        err = self._built(act=autostash)
+        self._gated_whole(err=err)
+        self.assertEqual(self._git("stash", "list"), stashes, "the gate read stored a stash")
+        for what, reset in self._later_resets():
+            with self.subTest(reset=what):
+                autostash()
+                self._quiet(reset)
+                self.assertEqual(self._git("stash", "list"), stashes, f"{what} stored a stash")
+
+    def _its_own_repository(self, ran: Path) -> Path:
+        """What a builder may make where it writes: a repository whose config names a smudge
+        filter for every file — one that writes ``ran`` — with `origin/main` at the base and a
+        git dir with a `commondir`, as a lane's has. Its git dir."""
+        its = self.wt / "its-own"
+        if (its / ".git").is_dir():
+            return its / ".git"
+        _run("git", "init", "-q", str(its))
+        for key, value in (("filter.its.smudge", f"sh -c 'echo ran >> \"{ran}\"; cat'"),
+                           ("filter.its.clean", "cat"), ("commit.gpgsign", "false"),
+                           ("core.attributesFile", str(its / "attributes"))):
+            _run("git", "-C", str(its), "config", key, value)
+        (its / "attributes").write_text("* filter=its\n", encoding="utf-8")
+        (its / ".git" / "objects" / "info" / "alternates").write_text(
+            f"{self.common / 'objects'}\n", encoding="utf-8")
+        base = self._tip("origin/main")
+        for ref in ("HEAD", "refs/heads/main", "refs/remotes/origin/main"):
+            _run("git", "-C", str(its), "update-ref", "--no-deref", ref, base)
+        (its / ".git" / "commondir").write_text(".\n", encoding="utf-8")
+        return its / ".git"
+
+    def test_a_lane_led_to_a_repository_the_builder_made(self) -> None:
+        own, ran = None, self.tmp / "ran"
+        err = self._built()
+        own = self._gitdir()
+        dotgit_was = (self.wt / ".git").read_bytes()
+        commondir_was = (own / "commondir").read_bytes()
+
+        def lead(by: str) -> None:
+            its = self._its_own_repository(ran)
+            if by == ".git":
+                (self.wt / ".git").write_text(f"gitdir: {its}\n", encoding="utf-8")
+            else:
+                (own / "commondir").write_text(f"{its}\n", encoding="utf-8")
+
+        reattach = getattr(worktree, "reattach", None)
+        legs = (("the gate read", lambda: worktree.for_gate(self.d, self.cfg)),
+                *self._later_resets(),
+                ("a put-back", lambda: reattach(self.wt, "refs/heads/main")
+                 if reattach is not None else None))
+        for by in (".git", "commondir"):
+            for what, leg in legs:
+                with self.subTest(led_by=by, git=what):
+                    refs, dotgit = self._refs(), self._primary_git()
+                    lead(by)
+                    try:
+                        got, said = self._quiet(leg)
+                        self.assertFalse(ran.exists(), f"{what} ran what its config names\n"
+                                                       f"{err}{said}")
+                        if what == "the gate read":
+                            self.assertIsInstance(got, worktree.WorktreeError,
+                                                  f"the gate read went ahead\n{said}")
+                        self.assertEqual(self._refs(), refs)
+                        self.assertEqual(self._primary_git(), dotgit)
+                    finally:
+                        ran.unlink(missing_ok=True)
+                        (self.wt / ".git").write_bytes(dotgit_was)
+                        (own / "commondir").write_bytes(commondir_was)
+        # With it led back, the gate read is the whole base + patch again.
+        shutil.rmtree(self.wt / "its-own", ignore_errors=True)
+        self._gated_whole()
+
+
+# --------------------------------------------------------------------------------------
+# Stale files: decided from the previous HEAD's tree, not from the lane index.
+# --------------------------------------------------------------------------------------
+class AStaleTrackedThenIgnoredFileGoes(_Lane):
+    """Base B1 tracks `gen.out`; B2 untracks it and ignores it. Reusing the lane onto B2 —
+    Do's `ensure`, and a put-back onto a branch at B2 — removes `gen.out`, decided from the
+    previous HEAD's tree: an index that leaves `gen.out` out (poisoned) keeps none. The `ensure`
+    leg guards this change's own move away from `reset --hard`; with a poisoned index it is red
+    on `main` too, since `reset --hard` reads the index."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        (self.primary / "gen.out").write_text("generated\n", encoding="utf-8")
+        self._commit("B1 tracks gen.out")
+        self._git("push", "-q", "origin", "main")
+        self.b1 = self._tip("origin/main")
+        self._git("rm", "-q", "--cached", "gen.out")
+        (self.primary / ".gitignore").write_text("gen.out\n", encoding="utf-8")
+        self._commit("B2 untracks gen.out and ignores it")
+        self.b2 = self._tip("main")
+        self._git("branch", "b2", self.b2)
+        self._git("reset", "-q", "--hard", self.b1)   # main, and origin/main, at B1 for now
+
+    def _at_b1_poisoned(self) -> None:
+        """The lane at B1 with `gen.out` on disk and an index that leaves it out."""
+        got, said = self._quiet(lambda: worktree.ensure(self.d, self.cfg))
+        self.assertEqual(got, self.wt, said)
+        self.assertEqual(self._git("rev-parse", "HEAD", cwd=self.wt).strip(), self.b1)
+        self.assertTrue((self.wt / "gen.out").is_file())
+        self._git("update-index", "--force-remove", "gen.out", cwd=self.wt)
+        self.assertTrue((self.wt / "gen.out").is_file())
+
+    def test_dos_ensure_onto_b2_removes_it(self) -> None:
+        for poisoned in (False, True):
+            with self.subTest(poisoned_index=poisoned):
+                self._git("push", "-q", "--force", "origin", f"{self.b1}:refs/heads/main")
+                self._git("fetch", "-q", "origin")
+                if poisoned:
+                    self._at_b1_poisoned()
+                else:
+                    got, said = self._quiet(lambda: worktree.ensure(self.d, self.cfg))
+                    self.assertEqual(got, self.wt, said)
+                self._git("push", "-q", "--force", "origin", f"{self.b2}:refs/heads/main")
+                got, said = self._quiet(lambda: worktree.ensure(self.d, self.cfg))
+                self.assertEqual(got, self.wt, said)
+                self.assertEqual(self._git("rev-parse", "HEAD", cwd=self.wt).strip(), self.b2)
+                self.assertFalse(os.path.lexists(self.wt / "gen.out"),
+                                 "the reset onto B2 kept the file B1 tracked")
+
+    def test_a_put_back_onto_b2_removes_it(self) -> None:
+        self._git("push", "-q", "--force", "origin", f"{self.b1}:refs/heads/main")
+        self._at_b1_poisoned()
+        reattach = _new("reattach")
+        with redirect_stderr(io.StringIO()):
+            self.assertTrue(reattach(self.wt, "refs/heads/b2"))
+        self.assertEqual(self._lane_head(), (0, "refs/heads/b2"))
+        self.assertFalse(os.path.lexists(self.wt / "gen.out"),
+                         "the put-back onto B2 kept the file B1 tracked")
+        self.assertEqual(self._git("status", "--porcelain", "--ignored", cwd=self.wt), "")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(unittest.main())

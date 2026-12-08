@@ -1,0 +1,31 @@
+- **Slug:** builder-sandbox-claude-seeded-policy
+- **Defect:** The claude Do builder runs with cwd = `cfg.root`, `--permission-mode acceptEdits` and unrestricted `Bash` (`template/pdca.toml.jinja:505`; `template/src/pdca_harness/leaves.py:4106-4120` on `main` @ `0304352`). Nothing confines its writes, so it can rewrite any bundle under `results/`. Seven Do rounds (iteration-v1…v7) built the confinement. The confinement core has been stable since about v2, but each round's shared-git-store hardening opened a new hole the next round found. The patch reached ~398 KB (production ~146 KB), past the 150 KB size ruling.
+- **Plan decision (re-plan after v7):** this bundle is SPLIT. It is not built as one slice. Human ruling, v7 §9 (Eduard Ralph, 2026-12-05), confirmed in this Plan session (2026-12-06): split into three children:
+  - **A. claude-builder confinement.** The claude builder runs from its #976 Do output directory under a seeded, fail-closed sandbox policy. The seed covers the builder agent, the guard hook when the instance ships it, sandbox settings, read access to the bundle, `Edit` denies, and the instance's merged deny/ask rules. Around the seed: a per-Do tool cache, screening of the builder's argv / variants / escalation rungs, the `[leaves.builder] sandbox = false` opt-out, the pre-launch reuse of #950's probe and `_SANDBOX_DEPS`, claude builders counted in `doctor._sandbox_expected`, and the live `RealClaudeSandbox` cell.
+    - **Narrowed hook rule (this session's ruling).** The only hook that runs in a builder session is the driver's guard hook. Any other hook, from any instance settings source or from the instance `builder.md` front-matter, is never carried and never silently dropped: Do refuses before launch and names it. There is no screening of hook command strings (shebang, relative-path or interpreter analysis) and no general YAML front-matter parser.
+  - **B. gate-input integrity.** A builder can write the shared `objects/` store, its lane index and its lane HEAD. Even so, the tree the driver gates, stages and publishes must be exactly base + `patch.diff`, and the driver's own git must never move or create a shared branch through a lane HEAD the builder rewrote. Covers:
+    - the lane runs on a detached HEAD during Do, and its branch is put back afterwards (files and index included, also on a refused launch);
+    - the gated tree is shown to be base + `patch.diff` even under swapped objects, including the `eol=lf` and `ident` swaps v7's filtered-hash fallback admitted;
+    - lane reuse and put-back drop stale tracked-then-ignored files, using the previous HEAD's tree and not the untrusted index.
+  - **C. doctor Linux gate.** The `bwrap` / `socat` REQUIRED rows (`template/src/pdca_harness/doctor.py:966-970`) are emitted on any platform. Only the nested-userns probe is Linux-gated (`:978`). Claude Code's macOS sandbox uses neither, so a macOS instance whose sandbox is expected gets two false REQUIRED MISSING rows today.
+- **Success criterion:** This parent ships no patch. It is done when `pdca split 1030 --accept` has filed and materialised children A, B and C, each with its own success criterion, test file and PR, and the parent is marked split.
+- **Falsifiability:** n/a for the parent. Each child carries its own.
+- **Repo + branch target:** eduralph/pdca-harness @ main (main only; no backport. #1029 is merged on `main` as `0304352`, PR #1039, so no stacked integration base is needed. #920's PR #1051 is still OPEN.)
+- **Depends on:** 920
+- **Conflicts with:** 1031, 1032
+- **Ordering note:** inside the split:
+  - B and C are independent: B touches `worktree.py` and the Do lane handling in `leaves.py`, C touches `doctor.py` only.
+  - A depends on B. A grants the builder write access to `objects/` and its lane git dir, which is only safe once the driver no longer trusts them, and A's `git commit` in the lane relies on B's detached lane HEAD (no shared `refs/` grant).
+  - A conflicts with C (`doctor.py`).
+  - A and B both rewrite the Do launch block that #920 (PR #1051, open) also rewrites, so both depend on 920. C does not.
+  - A and B conflict with #1031 / #1032, which rewrite the same launch block for codex and gemini.
+- **Difficulty:** high
+- **Scope:** split only. The children's scope is above and in `split-proposal.md`. / out of scope: codex/gemini builders (#1031/#1032); #950's installer and probe internals; the reviewer sandbox (#855); `gates.py` (#909); T3's pre-existing publisher PATH red; a new ADR.
+- **Cases:** none: one path (the parent authors briefs only)
+- **Repro instruction:** see each child.
+- **External dependencies:** `claude-builder-sandbox-start` (child A's live cell only)
+- **Test file:** n/a for the parent. Children: A `template/tests/test_builder_sandbox_claude.py` (new), B `template/tests/test_gate_input_integrity.py` (new), C `template/tests/test_doctor.py` (appended).
+- **Citations expected:** per child.
+- **Prior-art check (triage cycles):** by affected path. The merged history touching these files is #1039 (#1029 edited-tree rule and git audit), #1022 (#950 sandbox installer and userns probe) and #1015 (#976 Do output dir). Open: #1051 (#920 Do input hold). The v7 reviewer's closed-unmerged search found 11 PRs, none a competing claude-builder or gate-integrity solution. The previous attempts are `iteration-v1`…`iteration-v7/` here.
+- **Supersedes:** #143's "claude keeps cwd = the harness root" (`leaves.py:4107-4113` comment, `docs/09-configuration-reference.md:188`, `template/tests/test_do_confine.py:86`). Ruling: #919 iteration-v3 §9, confirmed through #977 v5 §9 (`results/issue_977/iteration-v5/SUMMARY.md`, `results/issue_977/split-proposal.md:23-27`). Carried by child A.
+- **Disposition hint:** likely-fix (split)

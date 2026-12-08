@@ -1,0 +1,182 @@
+diff --git a/docs/05-check.md b/docs/05-check.md
+index 5fb3b9b..f070021 100644
+--- a/docs/05-check.md
++++ b/docs/05-check.md
+@@ -973,6 +973,7 @@ Permission denied`. A local AppArmor override cannot loosen that `deny`.
+ every claude Check leaf the harness confines, whether or not `[leaves.sandbox]`
+ sets anything, and for a claude plan reviewer. There it looks up `bwrap` and
+ `socat` on the `PATH` a claude leaf gets, the installed copy below included.
++It skips both on macOS, whose sandbox needs neither, and prints the header alone.
+ On Linux, with a `bwrap` there, the REQUIRED row `nested user
+ namespaces (bwrap)` runs `<bwrap> --ro-bind / / --dev /dev --proc /proc
+ --unshare-user unshare --user --map-root-user true` with the `bwrap` that leaf
+diff --git a/docs/08-command-reference.md b/docs/08-command-reference.md
+index 89115ab..d5e358a 100644
+--- a/docs/08-command-reference.md
++++ b/docs/08-command-reference.md
+@@ -403,8 +403,9 @@ config:
+   naming what is weaker, or `WARN` once `[leaves.sandbox] posture_reason`
+   records why ([05](05-check.md#the-codex-leaf-reaches-docker-a-different-way));
+ - the leaf sandbox's dependencies (`bubblewrap`, `socat`) when a run will seed
+-  a sandbox that must start — every claude Check leaf the harness confines, a
+-  claude plan reviewer, a bounded `[leaves.sandbox]` exemption — REQUIRED,
++  a sandbox that must start (not on macOS, whose sandbox needs neither) —
++  every claude Check leaf the harness confines, a claude plan reviewer, a
++  bounded `[leaves.sandbox]` exemption — REQUIRED,
+   because without them that sandbox cannot start and the leaf refuses to run.
+   Both are looked up on the `PATH` a claude leaf gets, which puts the
+   `make sandbox-install` copy of `bwrap` first when it is trusted. On Linux,
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index 24fc343..96e9a6b 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -963,7 +963,12 @@ def run(cfg: Config, *, strict: bool = False) -> int:
+         # consequence of a miss is not a degraded feature, it is a false security claim (#289).
+         # Every seed now carries `failIfUnavailable`, so a miss makes the leaf refuse to start
+         # instead: still REQUIRED, as a reviewer that cannot start reviews nothing.
+-        for tool, (why, package) in _SANDBOX_DEPS.items():
++        # Not on macOS (#1053): Claude Code's macOS sandbox uses neither bwrap nor socat, so
++        # the rows there are two false REQUIRED failures. Every other platform keeps them, native
++        # Windows included: no sandbox starts there at all, and dropping the rows would let
++        # doctor pass while every claude leaf refuses to start.
++        deps = {} if sys.platform == "darwin" else _SANDBOX_DEPS
++        for tool, (why, package) in deps.items():
+             r.row(OK if _have(tool) else MISSING, f"{tool} ({why})",
+                   "" if _have(tool) else
+                   f"sudo apt install {package} — without it the leaf sandbox cannot start, so "
+diff --git a/template/tests/test_doctor.py b/template/tests/test_doctor.py
+index 66cca09..fc83aef 100644
+--- a/template/tests/test_doctor.py
++++ b/template/tests/test_doctor.py
+@@ -8,6 +8,7 @@ import contextlib
+ import io
+ import os
+ import shutil
++import sys
+ import tempfile
+ import unittest
+ from pathlib import Path
+@@ -34,6 +35,16 @@ def _load(tmp: Path, extra: str = "") -> Config:
+             os.environ["PDCA_LEAVES_MODE"] = saved
+ 
+ 
++class _PlatformSys:
++    """The real `sys` with `platform` overridden, for the doctor module alone (#1053)."""
++
++    def __init__(self, platform: str) -> None:
++        self.platform = platform
++
++    def __getattr__(self, name: str):
++        return getattr(sys, name)
++
++
+ class Doctor(unittest.TestCase):
+     def setUp(self) -> None:
+         self.tmp = Path(tempfile.mkdtemp())
+@@ -299,18 +310,27 @@ class SandboxDeps(unittest.TestCase):
+         (cdir / "settings.json").write_text(payload, encoding="utf-8")
+ 
+     @staticmethod
+-    def _deps(present: bool):
++    def _deps(present: bool, platform: str = "linux"):
+         """Control ONLY the sandbox probes; every other tool answers truthfully.
+ 
+         A blanket `_have -> True` would tell the doctor that `gh` exists on a host without it,
+         and the `gh` row then shells out to `gh auth status` → FileNotFoundError, so the test
+         died before reaching its own assertions (PR #290 review — hit in a clean container).
+         Patch what the test is about, and nothing else.
++
++        `platform` pins `doctor.sys.platform`: the bwrap / socat rows are skipped on macOS
++        (#1053), so a cell asserting them must not depend on the host it runs on. Only the
++        doctor's own `sys` is replaced, by a proxy onto the real one: patching the global
++        `sys.platform` to `"win32"` would send `shutil.which` (the real `_have`) down its
++        Windows branch, which crashes on a POSIX host.
+         """
+         real = doctor._have
+-        return mock.patch.object(
++        stack = contextlib.ExitStack()
++        stack.enter_context(mock.patch.object(
+             doctor, "_have",
+-            side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd))
++            side_effect=lambda cmd: present if cmd in doctor._SANDBOX_DEPS else real(cmd)))
++        stack.enter_context(mock.patch.object(doctor, "sys", _PlatformSys(platform)))
++        return stack
+ 
+     def _cfg(self, reviewer: str = 'mode = "stub"\n', extra: str = "") -> Config:
+         """A config whose REVIEWER we control — it is the sandboxed leaf that decides whether a
+@@ -843,6 +863,75 @@ class SandboxDeps(unittest.TestCase):
+                 self.assertEqual(self._status(out), doctor.MISSING, out)
+                 self.assertEqual(rc, 1)
+ 
++    # --- the bwrap / socat rows per platform (#1053) -----------------------------------------
++
++    _CLAUDE_PLAN_ADVISORY = ('[[leaves.plan_advisory]]\nid = "pr"\nmode = "command"\n'
++                             'family = "claude"\nargv = ["claude", "-p"]\n')
++
++    def _sandbox_rows(self, platform: str) -> tuple[str, list[tuple]]:
++        """Doctor's output, and every row it reported, for a claude plan reviewer (so the sandbox
++        is expected) with `bwrap` and `socat` both absent, on ``platform``. The nested-userns
++        probe is faked: it may never run without a `bwrap`, and must not reach the host."""
++        cfg = self._cfg('mode = "stub"\n', self._CLAUDE_PLAN_ADVISORY)
++        rows: list[tuple] = []
++        real_row = doctor._Report.row
++
++        def spy(report, status, check, hint="", *, required=False):
++            rows.append((status, check, required))
++            real_row(report, status, check, hint, required=required)
++
++        with self._deps(False, platform=platform), \
++                mock.patch.object(doctor._Report, "row", spy), \
++                mock.patch.object(doctor, "_nested_userns_probe",
++                                  return_value=(doctor.MISSING, "probed")) as probe:
++            _, out = self._run(cfg)
++        self.assertFalse(probe.called, "no bwrap, so nothing to probe")
++        return out, rows
++
++    @staticmethod
++    def _dep_rows(rows: list[tuple]) -> list[tuple]:
++        return [r for r in rows if r[1].startswith(("bwrap (", "socat ("))]
++
++    def test_darwin_has_no_bwrap_or_socat_rows(self) -> None:
++        # Claude Code's macOS sandbox uses neither: the rows would be two false REQUIRED fails.
++        out, rows = self._sandbox_rows("darwin")
++        self.assertIn("== leaf sandbox ==", out)             # the header is not gated
++        self.assertNotIn("bwrap (", out)
++        self.assertNotIn("socat (", out)
++        self.assertEqual(self._dep_rows(rows), [], out)
++        self.assertNotIn("nested user namespaces (bwrap)", out)
++        self.assertEqual(self._status(out, "plan-advisory:pr"), doctor.OK, out)
++
++    def test_linux_keeps_the_bwrap_and_socat_rows_required(self) -> None:
++        out, rows = self._sandbox_rows("linux")
++        self.assertIn("== leaf sandbox ==", out)
++        self.assertEqual(sorted(self._dep_rows(rows)),
++                         [(doctor.MISSING, "bwrap (" + doctor._SANDBOX_DEPS["bwrap"][0] + ")",
++                           True),
++                          (doctor.MISSING, "socat (" + doctor._SANDBOX_DEPS["socat"][0] + ")",
++                           True)], out)
++        self.assertIn("sudo apt install bubblewrap", out)
++        self.assertIn("sudo apt install socat", out)
++        self.assertNotIn("nested user namespaces (bwrap)", out)   # no bwrap: nothing to probe
++
++    def test_native_windows_keeps_the_bwrap_and_socat_rows_required(self) -> None:
++        # No sandbox starts on native Windows; dropping the rows would let doctor pass while every
++        # claude leaf refuses to start.
++        out, rows = self._sandbox_rows("win32")
++        self.assertIn("== leaf sandbox ==", out)
++        self.assertEqual([(s, c.split()[0], req) for s, c, req in sorted(self._dep_rows(rows))],
++                         [(doctor.MISSING, "bwrap", True), (doctor.MISSING, "socat", True)], out)
++        self.assertNotIn("nested user namespaces (bwrap)", out)   # Linux only (#950)
++
++    def test_the_userns_row_stays_linux_only_with_a_bwrap_present(self) -> None:
++        cfg = self._cfg('mode = "stub"\n', self._CLAUDE_PLAN_ADVISORY)
++        for platform, shown in (("linux", True), ("darwin", False), ("win32", False)):
++            with self.subTest(platform=platform):
++                with self._deps(True, platform=platform), mock.patch.object(
++                        doctor, "_nested_userns_probe", return_value=(doctor.OK, "")):
++                    _, out = self._run(cfg)
++                self.assertEqual("nested user namespaces (bwrap)" in out, shown, out)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()

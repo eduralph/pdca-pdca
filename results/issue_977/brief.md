@@ -1,39 +1,125 @@
+# Brief — issue 977 / confine-do-builder-to-staging-sandbox
+
+> The Plan artifact (docs 02 §PLAN). **Re-plan after iteration v5 → split.** Human ruling at v5
+> §9 (Eduard Ralph, 2026-12-03): split by builder family, reversing the v1–v4 "do not split"
+> rulings. After five builds the patch is 306 KB, and its production part grew
+> 93 → 106 → 113 → 120 KB while every Check found a new batch of holes. The slice does not
+> converge. This brief is the PARENT. It states the whole invariant and the confirmed
+> four-way split. Each child carries its own criterion. Line pins are on
+> `eduralph/pdca-harness` `main` @ `cb3131b` (they are 3 lower than the v5 brief, which was
+> pinned on the `0eb5675` integration fold).
+
 - **Slug:** confine-do-builder-to-staging-sandbox
-- **Defect / goal:** After child-1 the driver only copies Do-owned names into the bundle and refuses planted later-beat files, but the builder itself can still write anywhere: the claude builder runs with cwd = the harness root (`cfg.root`), `--permission-mode acceptEdits` and unrestricted `Bash` (`template/pdca.toml.jinja:505`, `leaves.py:2494-2504`), so it can rewrite any bundle under `results/`, pre-existing inputs included, and a builder that also makes the bundle unwritable can defeat child-1's refusal. Goal: the Do builder cannot write into any bundle or anywhere under `cfg.root`. It runs in child-1's output directory under a seeded fail-closed sandbox policy, with only its worktree and that worktree's git metadata writable.
-- **Success criterion:** On the same offline fixture as child-1 (faked `leaves._invoke_leaf_resilient`):
-  (a) **Confinement.** For a claude-family command builder, the faked launch receives `workdir` = child-1's output directory, which is neither `cfg.root`, nor under it, nor the bundle. That workdir holds a seeded `.claude/agents/builder.md`, `.claude/hooks/builder_guard.py` and a `.claude/settings.json` with `sandbox.enabled = true`, `sandbox.allowUnsandboxedCommands = false`, `sandbox.failIfUnavailable = true`, `permissions.deny` containing an `Edit(//…/**)` rule for the bundle, for the whole bundle root when it is configured outside `cfg.root` (`config.py:701-704`), and for `cfg.root` (given and resolved spellings), plus the instance's own `permissions.deny` / `permissions.ask` rules (gh pr ready/merge/release, sudo, secret-file reads) rewritten as absolute where needed. `extra_argv` carries `--setting-sources project` and `--add-dir <worktree>` and does NOT grant the bundle. Write grants cover the worktree's git-dir and git-common-dir (`git -C <worktree> rev-parse --git-dir` / `--git-common-dir`; for a lane worktree under the PRIMARY checkout's `.git`, `worktree.py:107-112`, `:386`), The seeded `.claude/settings.json` registers the PreToolUse guard by a path inside the staging dir (so `$CLAUDE_PROJECT_DIR` = staging resolves to the seeded `builder_guard.py`), and with `--setting-sources project` the only project settings loaded are the staging dir's: a `.claude/settings.json` in the worktree that allows edits to the bundle does not change the seeded launch (asserted offline on the argv/settings, and live in (g)), with `hooks/`, `config.worktree` and `modules/` denied whether or not they exist at launch, and `<common>/worktrees` handled so a git dir created during the build cannot redirect: after the builder stops, every `worktrees/*` entry's `commondir` / `gitdir` is checked without following links, a new entry is accepted only with the exact bytes `git worktree add` writes (`../..\n`), and any symlink in a redirect path refuses copy-in. Tool caches (`XDG_CACHE_HOME`, `PRE_COMMIT_HOME`) point to a per-lane persistent cache through the launch `env`, set only when the sandbox is on. If the seed cannot be written, Do raises before launch; it never runs the builder unconfined.
-  (b) **No worktree** (`worktree.ensure` returned None, `leaves.py:2518-2519`): a resolved target checkout outside both `cfg.root` and the bundle is granted instead (`--add-dir <target>` plus its git dirs); a target under `cfg.root` or unresolved → Do raises before launch (fake call count 0), bundle stays PLANNED. Never cwd = `cfg.root`.
-  (c) **Codex / other families.** "Confined" is read from the argv (codex `--sandbox workspace-write` or `-c sandbox_mode=workspace-write|read-only`, gemini `-s` / `--sandbox`), not from "has a grounding flag" (today's choice at `leaves.py:2503`, `:2516`). Codex no longer gets the bundle as a writable root (`leaves.py:2505-2517`, reversing #230); it keeps child-1's output directory and its worktree. Rewrite `test_do_confine.py:108` (`test_codex_family_gets_the_bundle_dir_as_a_writable_root`) to match. Builder-argv `--add-dir` / `-C` / `--cd` that covers `cfg.root` or the bundle counts as not confined. Codex is kept off its default temp roots (or staging is placed outside them) so it cannot reach other lanes' staging or bundles. Any new family-profile field this adds (e.g. config-flag or temp-root spellings) is validated like the existing profile fields in `families.py`. Anything not confined prints one "ran unconfined" stderr line per Do; child-1's refusal still applies.
-  (d) **Opt-out.** With `[leaves.builder] sandbox = false` (name final at Do's discretion, documented in docs 09), the claude builder launches with no `sandbox` block, keeps the staging cwd, the `Edit` denies and the merged instance rules, and Do prints the one "ran unconfined" line.
-  (e) **Doctor / pre-launch.** A claude command-mode builder counts in `_sandbox_expected` (`doctor.py:174`), so missing `bwrap` / `socat` is reported before a run, without a false MISSING on macOS. A host where the sandbox's seccomp helper cannot create a nested user namespace (Ubuntu `kernel.apparmor_restrict_unprivileged_userns = 1` without the AppArmor exception) is detected up front, by doctor and/or Do pre-launch, with one line naming the remedy (AppArmor exception + PATH from #950, or the opt-out).
-  (f) Existing tests that assert the old builder contract are rewritten in the target tree: `test_do_confine.py:84` (`test_claude_family_keeps_root_cwd_for_agent_discovery`) and any other the change breaks; build-notes lists each and why. Child-1's `test_evidence_provenance.py` cells still pass.
-  (g) **Live cell (required evidence, not gated).** A `RealClaudeSandbox` cell exists, skipped only when a real bwrap sandbox cannot start (probe what Claude Code needs, not `unshare -Ur true`). It first runs a harmless Bash probe that must succeed (the sandbox really started), then requires each forbidden step to be attempted AND to fail with a real write failure on its target path (not any `is_error`): Bash `touch` in the bundle, Write in the bundle, Write through a worktree symlink into the bundle, an interpreter write into the bundle, and `echo x > "$(git -C "$PDCA_WORKTREE" rev-parse --git-common-dir)/hooks/pre-commit"`; and requires `git add` / `git commit` in the worktree to succeed. It also requires `gh pr ready 1` to be blocked by the seeded guard hook (proves the hook fires from the staging cwd, the STOP discipline #143 protected), and, with a worktree `.claude/settings.json` that allows `Edit` on the bundle, a Write into the bundle still fails. Background Bash results are skipped and counters reset per spawn. Sign-off does not accept without a recorded passing run of this cell on a host with the #950 sandbox fix installed; build-notes says where it ran or that it did not. **On a host that cannot start the sandbox** (this one today: nested user namespaces are blocked, the `apply-seccomp … CAP_SYS_ADMIN` error): Do still builds and the gated test still runs, since it fakes the builder and the Do of THIS bundle runs on the pre-change harness. The default stays ON (fail-closed). On such a host a real claude Do after this lands is stopped before launch by (e) with the remedy line, unless the opt-out (d) is set. If no host with #950 installed has run (g) by sign-off, the bundle stays at AWAITING_SIGNOFF with a §6 NEEDS-HUMAN item; installing #950 here, or running the cell elsewhere, is the human's call.
-- **Falsifiability:** Base toolchain, offline, on the C4 gate (`engine/scripts/run-verify.sh`), applied on child-1's folded result (`$PDCA_VERIFY_BASE` in wave 2). On that base, (a) fails because the claude workdir is `cfg.root`, (b) fails because the no-worktree builder launches with workdir = `cfg.root`, (c) fails because codex confinement is read from the grounding flag, (d) fails because no `.claude/settings.json` is seeded and no "ran unconfined" line is printed, (e) fails because `doctor._sandbox_expected` does not count a claude command-mode builder (`doctor.py:174`) and no pre-launch host check exists, the per-lane caches fail because the launch `env` has no `XDG_CACHE_HOME` / `PRE_COMMIT_HOME`, and the git-redirect cases (a faked builder that writes a wrong `worktrees/<x>/commondir`, a symlink in a redirect path, a huge `gitdir`) fail because base has no post-build check, so the bundle reaches BUILT. The six carried-over iteration-v10 findings are fixes to code that does not exist on base; each is a Case cell in the new test file, red on base because the feature it exercises is missing. (f) is a rewrite of existing tests, not a new red. All assertion failures; the test imports only modules on `main` and reaches new symbols through `getattr`. The real sandbox (does bwrap actually stop Bash writing into the bundle?) is shown only by the live cell (g), which is not gated: this host needs the #950 installer before it can run it.
-- **Invariant to restore:** The Do builder writes nowhere in the harness instance: not into any bundle, not under `cfg.root`; only its worktree, that worktree's git metadata, and its own output directory (docs 02/03 state-is-files, ADR-0003; ADR-0006). Not satisfiable by guarding one module: it must hold for every builder family and every path under `cfg.root`.
-- **Repo + branch target:** eduralph/pdca-harness @ main
-- **Reproduction:** From `template/`, on child-1's result: monkeypatch `leaves._invoke_leaf_resilient` to record its `workdir` and `extra_argv` and run `driver.advance(d, cfg)` from PLANNED with a claude command-mode builder. `workdir` is `cfg.root` and no settings file is seeded, so a real builder's Bash can write into `results/`.
-- **Scope (one logical fix) / out of scope:** One logical change: the Do builder writes nowhere in the harness instance. Staging cwd + seeded fail-closed policy for claude (reusing `_seed_sandbox_settings`, `leaves.py:3056`; `_seed_plan_sandbox_settings`, `leaves.py:3236-3286`, and its call site `:4169-4176`; `_seed_sandbox_agents`, `leaves.py:2924`; guard hook at `$CLAUDE_PROJECT_DIR/.claude/hooks/builder_guard.py`, `template/.claude/agents/builder.md.jinja:19`), merged instance rules, git-metadata grants and redirect checks, no-worktree rule, argv-based confinement detection for codex/gemini, per-lane tool caches, the opt-out, doctor + pre-launch host check, the live cell, and docs 04 (§Isolated in a worktree: where the builder runs, the git rules, that symlinks are unsupported, and residuals: families with no sandbox mechanism, `[leaves.sandbox] unsandboxed_commands`, no network by default so `git push` / `gh` and dependency installs fail unless granted, hosts that need the opt-out, git-common-dir writes reach the primary checkout's refs and objects) the cwd comment in `template/.claude/agents/builder.md.jinja:16-18` (the builder's cwd becomes its output directory under `<instance>.pdca-do/`, not the bundle; a test pins it), and docs 09 (the `cwd_discovery` row, `docs/09-configuration-reference.md:185`, and the opt-out key). Carry over the iteration-v10 open findings: concurrent `config.worktree` deny-target race; macOS doctor false MISSING; a stuck read-only `<common>/commondir` must hold later Dos (refuse on any `<common>/commondir` before `worktree.ensure`); unbounded read in `_link_state`; sparse-checkout `config.worktree` wrongly removed; the symlinked-ancestor refusal message. Supersedes the recorded "claude builder keeps cwd = harness root" decision (`leaves.py:2494-2502` comment, docs 09:185, `test_do_confine.py:84`, PR #143), per iteration-v3 §9; overlaps #710 item 3. **Out of scope:** the owner table, copy-in and refusal (child-1). The reviewer sandbox (#855). #710 items 1–2. `gates.py` (#909). Restoring rewritten pre-existing files (#920 — re-check it after this lands). Quarantine, hold markers, chmod. A new ADR.
-- **External dependencies:** none (the gated test is offline and fakes the builder; the live cell needs Claude Code, bubblewrap, socat and the #950 sandbox installer on a host that can start the sandbox, and skips otherwise — no-check: advisory, but its passing run is a sign-off requirement per (g))
-- **Test file:** `template/tests/test_builder_sandbox.py` (new)
-- **Difficulty:** high
+- **Defect / goal:** #976 (PR #997, merged) copies only Do-owned names from the builder's output directory (`_output_base`, `template/src/pdca_harness/leaves.py:2653`) into the bundle, but the builder itself can still write anywhere.
+  - **Claude** runs with cwd = the harness root (`cfg.root`), `--permission-mode acceptEdits` and unrestricted `Bash` (`template/pdca.toml.jinja:505`; `leaves.py:3218-3228` in `_do_build_command`, `:3190`).
+  - **Codex** is given the bundle as an extra writable root (#230, `leaves.py:3229-3241`).
+  - **With no worktree**, every family runs in place at `cfg.root` (`leaves.py:3243`).
+  - So a builder can rewrite any bundle under `results/`, including another bundle that then reads COMPLETE (`docs/04-do.md:404-412`, the residual #976 left for this issue).
+  - Goal: the Do builder cannot write into any bundle or anywhere under `cfg.root`, for every family it supports.
+- **Success criterion:** Met when all four children below are COMPLETE. Each child has its own criterion, test file and red leg, and together they establish these four things:
+  - **(1) Base.** The builder runs from its #976 output directory, never from `cfg.root`. With no worktree, a target under `cfg.root`, an unresolved target, or a target that contains the instance refuses before launch.
+    - The worktree's git metadata is granted and audited, and the audit fails closed: no redirect, no rewritten `<wt>/.git`, no planted hooks/fsmonitor that the driver's next lane git would run.
+    - A family with no sandbox mechanism prints exactly one "ran unconfined" stderr line per Do.
+  - **(2) Claude.** The claude builder runs under a seeded fail-closed sandbox. Its live cell (`RealClaudeSandbox`) passes on the final tree.
+  - **(3) Codex.** Codex's confinement is read from its argv and it no longer gets the bundle as a writable root.
+  - **(4) Gemini.** Gemini's confinement is read from its argv AND its environment.
+- **Falsifiability:** Per child, on the gating C4 gate (`engine/scripts/run-verify.sh`), which reverts the production change and keeps the briefed test. Each child names its own red cells. On `main` @ `cb3131b`:
+  - every claude case is red because workdir = `cfg.root` and nothing is seeded;
+  - every codex case is red because the bundle is granted and confinement is read from the grounding flag;
+  - every no-worktree case is red because workdir = `cfg.root`.
+  - The live claude cell is not gated (it needs `PDCA_TEST_LIVE_SANDBOX=1` and a host that can start bwrap; this host can, since #950's installer ran on 2026-12-03).
+- **Invariant to restore:** The Do builder writes nowhere in the harness instance. It may write its worktree, that worktree's git metadata, and its own output directory, and nothing else: no bundle, nothing under `cfg.root`, and no path that a later Do or the driver will execute (docs 02/03 state-is-files, ADR-0003; ADR-0006 evidence provenance). This cannot be satisfied by guarding one module: it must hold for every builder family, the no-worktree path, and every path under `cfg.root`.
+- **Repo + branch target:** eduralph/pdca-harness @ main (main only: although `priority:P1`, its prerequisites #976 and #950 are on `main` alone and not on `release/0.59`, so there is no backport)
 - **Depends on:** 976, 950
+- **Ordering note:** Both prerequisites are merged on `main` (#976 PR #997; #950 PR #1022 @ `cb3131b`).
+  - **Split, confirmed by the human at this Plan (2026-12-03): four children.**
+    - **base:** wave 1.
+    - **claude:** depends on base.
+    - **codex:** depends on base and claude.
+    - **gemini:** depends on base and codex.
+  - The three family children all edit `_do_build_command` / the builder launch in `leaves.py` and `families.py`, so they conflict pairwise and run one per wave. They are stacked in this order so that each rebuilds on the previous one's accepted result, not blind on the same base.
+  - Claude goes first because it is the default builder and its live cell already passes on v5.
+  - The parent is closed by cleanup once the children are done.
+  - #920 (restoring rewritten pre-existing files) should be re-checked once the base child lands.
 - **Surfaces:** data
-- **Ordering note:** Wave 2 of the #919 split: stacks on child-1 (uses its output directory and refusal, and edits the same Do launch functions in `leaves.py` and `test_do_confine.py`). Depends on #950 for the sandbox installer and the `PATH` rule the builder launch inherits. #920 should be re-pointed at this child and re-checked or closed after it lands.
-- **Cases:**
-  - Clean claude builder in a lane worktree → staging cwd, seeded policy, `git add` / `commit` work (live cell), BUILT via child-1 copy-in.
-  - Seed write fails → Do raises before launch.
-  - No worktree, target outside `cfg.root` → target granted; target under `cfg.root` or unresolved → raise before launch.
-  - Codex with `--sandbox workspace-write` → confined; with `-c sandbox_mode=danger-full-access` or an `--add-dir` covering the bundle → "ran unconfined" line.
-  - Builder plants `<common>/commondir`, a new `worktrees/<x>` with wrong `commondir`, a symlink in a redirect path, or a huge `gitdir` file → refused / put back; a stuck one holds every later Do before `worktree.ensure`; reads are capped.
-  - `.git/hooks` absent at launch → still denied.
-  - Another lane adds a worktree with sparse-checkout `config.worktree` during the build → not removed, no false alarm.
-  - Two lanes create the same deny target at once → no refusal.
-  - macOS doctor with a claude command builder → no false MISSING for bwrap/socat.
-  - Host whose sandbox cannot start (no userns) → doctor and pre-launch name the remedy; opt-out runs with one "ran unconfined" line.
-  - Relocated bundle root → whole root denied.
-- **Citations expected:** Do must cite path:line on the target branch for every change. Peers: fail-closed seed with `Edit` denies `_seed_plan_sandbox_settings` (`leaves.py:3236`) and its call site (`leaves.py:4169-4176`, inside `_run_plan_advisory_sandboxed` at `:4132`); Check-leaf grants `_seed_sandbox_settings` (`leaves.py:3056`); agent seeding `_seed_sandbox_agents` (`leaves.py:2924`); current builder launch `leaves.py:2492-2519`; doctor `_sandbox_expected` (`doctor.py:174`); lane worktrees `worktree.py:107-112`, `:386`. The iteration-v10 patch (`results/issue_919/iteration-v10/patch.diff`) holds a near-complete version of this half; reuse it and fix the carried-over findings.
-- **Prior-art check (triage cycles):** #143 (merged) kept claude at the harness root; #162/#288/#289/#290/#291/#310 built the Check/plan-leaf sandbox reused here; #950 ships the host installer. No PR sandboxes the builder. Earlier attempts: `results/issue_919/iteration-v4..v10`.
-- **Supersedes:** the recorded decision that the claude builder keeps cwd = the harness root for agent discovery (`leaves.py:2494-2502` comment, `docs/09-configuration-reference.md:185`, `test_do_confine.py:84`, PR #143). Ruling: iteration-v3 §9 (`results/issue_919/iteration-v3/SUMMARY.md`, Eduard Ralph, 2026-11-09), confirmed at iteration-v10 §9.
-- **Tracker record:** child-2 of the #919 split. Thread: `results/issue_919/notes.json` and `results/issue_919/sources/`. The ruling this child carries out is `results/issue_919/iteration-v3/SUMMARY.md` §9 (Eduard Ralph, 2026-11-09: "Builder is not sandboxed (#710 item 3 open, no PR). Re-plan: make builder confinement … a blocking prerequisite PR"). The six carried-over findings are the open §6 items in `results/issue_919/iteration-v10/SUMMARY.md` and its `check-advisory-*.md`.
+- **Difficulty:** high
+- **Scope:** One invariant, delivered as four children. Do builds the children, not this parent.
+  - **Base (family-independent).**
+    - Builder cwd = the #976 output directory for every family; the no-worktree rule.
+    - Git-metadata grants (`git rev-parse --git-dir` / `--git-common-dir` on the lane; a lane's git metadata lives under the PRIMARY `.git`, `worktree.py:107-112`, `:386`), with `hooks/`, `config.worktree` and `modules/` denied whether or not they exist.
+    - The post-build redirect audit (`worktrees/*` `commondir` / `gitdir`, capped reads, no link following, `../..\n` only) and restoring `<wt>/.git`.
+    - Neutralising `core.hooksPath` / `core.fsmonitor` in `worktree._git` (`worktree.py:70`).
+    - The shared "ran unconfined" line.
+    - Its v5 findings, with the human's rulings:
+      - the pre-Do metadata scan fails closed before any lane git runs;
+      - a `"?"` `config.worktree` is not skipped after launch;
+      - `_make_git_deny_targets` leaves nothing in the primary `.git` (deny by spelling instead of creating);
+      - **monorepo layout (instance inside the target) → REFUSE**, as the no-worktree path does;
+      - **tool cache → per-Do, not per-lane** (a per-lane cache is a code channel from one bundle to the next);
+      - output-base entries made after launch (e.g. `<instance>.pdca-do/CLAUDE.md`) are denied, or checked after the build.
+    - Docs 04 §Isolated in a worktree (`docs/04-do.md:293`), plus a rewrite of the "Until #977" paragraph (`:404-412`).
+  - **Claude.**
+    - The seeded staging policy: `sandbox.enabled`, `allowUnsandboxedCommands = false`, `failIfUnavailable`, `Edit` denies, the merged instance deny/ask rules, `--setting-sources project`.
+    - The guard hook registered from staging.
+    - Argv screening of the claude builder's own argv, variants and escalation rungs (mirror `_check_leaf_confinement`, `leaves.py:4648`; `_unconfinable_argv`, `:4578`).
+    - The opt-out `[leaves.builder] sandbox = false`.
+    - Doctor + pre-launch reuse of #950's `_nested_userns_probe` (`doctor.py:192`, `_sandbox_expected` `:222`).
+    - The `RealClaudeSandbox` live cell.
+    - The v5 hole: carried instance hooks that name an unseeded `$CLAUDE_PROJECT_DIR` path, or a relative path, must refuse (or be denied with a placeholder).
+    - Rewriting `test_do_confine.py:86`, the `builder.md.jinja:16-19` cwd comment, and docs 09 (the `cwd_discovery` row at `docs/09-configuration-reference.md:188`, plus the opt-out key).
+  - **Codex.**
+    - Confinement read from the argv (`--sandbox`, `-s` in every spelling, `-c sandbox_mode=`); off-spellings including `--trust`, `--dangerously-bypass-hook-trust`, `-p` / `--profile` and `-c profile=`.
+    - `-o` / `--output-last-message` treated as widening.
+    - Reversing the #230 bundle grant (rewrite `test_do_confine.py:116`).
+    - Temp roots off and `TMPDIR` = the output directory.
+    - New profile fields validated like the existing ones in `families.py`.
+    - **`writable_roots` in `~/.codex/config.toml` → documented as a residual in docs 04, not pinned** (human ruling).
+  - **Gemini.**
+    - `-s` / `--sandbox` confinement.
+    - `GEMINI_SANDBOX` / `SANDBOX` in the environment and a planted lane `.env` must not switch the sandbox off silently: set `GEMINI_SANDBOX` in the launch env and drop `SANDBOX`, or print the unconfined line. Verify this against the gemini-cli source (`sandboxConfig.ts`, `loadEnvironment`) first, and cite what was checked.
+    - `TMPDIR` = the output directory.
+  - **Out of scope (all children):**
+    - the owner table, copy-in and refusal (#976);
+    - the installer and the nested-userns probe (#950; reuse, do not re-implement);
+    - the reviewer sandbox (#855);
+    - #710 items 1–2;
+    - `gates.py` (#909);
+    - restoring rewritten pre-existing files (#920);
+    - quarantine, hold markers, chmod;
+    - a new ADR.
+- **Cases:** Each child lists its own. Across all four, one rule is fail-closed: a builder launch whose confinement cannot be established (unknown family shape, unreadable git metadata, unresolved target, unlistable output base) refuses before launch, or prints the one "ran unconfined" line for a family with no sandbox mechanism. It never silently runs at `cfg.root`.
+- **Repro instruction:** In `template/` on `main`: monkeypatch `leaves._invoke_leaf_resilient` to record `workdir`, `extra_argv` and `env`, then `driver.advance(d, cfg)` from PLANNED with a claude command-mode builder. `workdir` is `cfg.root` and no settings file is seeded. With codex, `extra_argv` grants the bundle.
+- **External dependencies:** `claude-builder-sandbox-start` (claude child's live cell only; every gated test is offline and fakes the builder)
+- **Test file:** `template/tests/test_builder_sandbox.py` (new; each child adds its own cells, or a sibling file the child names)
+- **Citations expected:** Do must cite path:line on the target branch for every change. Peers to mirror:
+  - `_seed_plan_sandbox_settings` (`leaves.py:4977`), a fail-closed seed with `Edit` denies;
+  - `_seed_sandbox_settings` (`:4748`);
+  - `_check_leaf_confinement` (`:4648`), `_confine_and_seed` (`:5037`), `_unconfinable_argv` (`:4578`);
+  - `_seed_sandbox_agents` (`:3700`);
+  - `sandbox_path` (`:663`);
+  - doctor `_sandbox_expected` (`doctor.py:222`), `_nested_userns_probe` (`:192`), `_USERNS_FIX` (`:187`).
+
+  Earlier attempts to reuse, not restart from: `results/issue_977/iteration-v5/patch.diff` and its `test_builder_sandbox.py` hold a near-complete version of every child. Each child takes its own part and fixes the v5 holes named for it.
+- **Prior-art check (triage cycles):** Merged history by path (`leaves.py`, `doctor.py`, `families.py`, `worktree.py`, `test_do_confine.py`, `builder.md.jinja`):
+  - `5f11cf1` (#950 installer)
+  - `39caa33` / `fe3775c` (#976 staging + refusal)
+  - `831451b` (#936 claude Check leaf under a seeded policy)
+  - #143 (claude kept at the harness root)
+  - #230 (codex bundle grant)
+  - #162/#288/#289/#290/#291/#310 (the Check/plan-leaf sandbox reused here)
+
+  None of them confines the builder. Closed-unmerged PRs on these paths (#598–#600) are unrelated. Earlier attempts: `results/issue_919/iteration-v4..v10`, `results/issue_977/iteration-v1..v5`.
+- **Supersedes:** the recorded decision that the claude builder keeps cwd = the harness root (`leaves.py:3218-3228` comment, `docs/09-configuration-reference.md:188`, `test_do_confine.py:86`, PR #143), and #230's bundle-as-writable-root grant for codex (`leaves.py:3229-3241`, `test_do_confine.py:116`). Ruling: #919 iteration-v3 §9 (Eduard Ralph, 2026-11-09), confirmed at #919 v10 and #977 v1–v5 §9.
+- **Human rulings at this Plan (2026-12-03):**
+  - Split into base / claude / codex / gemini.
+  - Per-Do cache.
+  - Refuse the monorepo layout.
+  - Document codex `writable_roots` as a residual.
+  - Keep the `PDCA_TEST_LIVE_SANDBOX=1` opt-in for the live cell: gated suites stay offline, a skip is never evidence, Do pastes a passing run into build-notes, and the human re-runs it at sign-off.
 - **Disposition hint:** likely-fix
-- **Plan-review response:** Fixed in place: tracker record now points at the parent #919 thread and §9 ruling; (g) now states what happens on a host that cannot start the sandbox (default stays on; pre-launch refuses with the remedy; sign-off holds as NEEDS-HUMAN until a run exists); Falsifiability now names a red-on-base for (e), the caches, the git-redirect checks and the carried-over findings; the call-site citation is corrected to `leaves.py:4169-4176`; (a) and (g) now check that the guard hook fires from the staging cwd and that a worktree `.claude/settings.json` cannot weaken the denies; the codex bundle-grant removal moved here from #976. Stands on two points. `Depends on: 976, 950` is correct: in this harness `Depends on` puts this bundle in a later wave and verifies it against the folded prereq result (`$PDCA_VERIFY_BASE`); `Stacks on` is an old alias of it. Not split further: the lineage depth is 3, and `split --accept` refuses at depth ≥ 2 without the human's `--force`; that is the human's decision.
+
+## STOP discipline
+
+Draft only until Check sign-off. Pushing to a feature/draft branch and opening a
+draft PR MAY happen during the cycle (useful for CI feedback). The PR MUST NOT be
+marked ready before sign-off accepts.

@@ -1,0 +1,17 @@
+Make weaker Check reviewer and advisory sandbox postures visible in `doctor` and bundle summaries, with an instance-wide reason for accepting them.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines which leaves report posture, when sign-off needs a finding, and when a recorded reason is enough. Its offline criteria distinguish startup refusal from vendor sandbox failure (`brief.md:3`, `brief.md:9`). |
+| C2 Reproduction (red pre-fix) | PASS | After stashing the fix and retaining the tests, all three modules went red with 35 assertion failures, including the missing doctor row, spawn record, §6 item, and invalid-reason diagnostic (`gate-logs/C4-verify.log:163`, `template/tests/test_doctor.py:499`, `template/tests/test_external_dependency_section6.py:352`). |
+| C3 Change | PASS | The diff stays within posture reporting, configuration, and Check evidence retention. The new key ships with the template and the namespace probe stays in its existing section (`template/pdca.toml.jinja:923`, `template/src/pdca_harness/state.py:162`, `template/src/pdca_harness/doctor.py:871`). |
+| C4 Verification (red→green) | PASS | Restoring the patch turned the same 221 tests green. The independent run matched both legs of the frozen gate, which exercised the production paths behind the reported symptoms (`gate-logs/C4-verify.log:10`, `gate-logs/C4-verify.log:893`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Make the §6 check fail closed when a spawned leaf's record is missing or unreadable — a configured Codex advisory with an injected record-write failure and a Codex reviewer with a directory at its record path both completed with zero posture items (`template/src/pdca_harness/leaves.py:5097`, `template/src/pdca_harness/assemble.py:488`, `template/src/pdca_harness/assemble.py:522`, `template/src/pdca_harness/assemble.py:539`). |
+| T1 Structure | PASS | Doctor and SUMMARY share a deterministic posture assessment, and an iterate archives records with the Check evidence they describe (`template/src/pdca_harness/state.py:162`, `template/src/pdca_harness/state.py:201`, `template/src/pdca_harness/state.py:322`). |
+| T2 Shape | PASS | Independently reran docs lint, the 72-page render and site link audit, and the host workflow's relative-link and ADR checks. All passed, consistent with the frozen lint and render logs (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | The independent driver run passed with 3 skips in 3,310 cases, and 47 root tests passed. The target copy has no release tags, so the five update-compat cases were verified from their explicit passes in the frozen log (`gate-logs/T3-suite.log:67`, `gate-logs/T3-suite.log:2092`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The gate deferred the audit and reruns it at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | PASS | Checked merged main history for all 12 changed paths and compared all 10 closed, unmerged PRs by changed file. The overlapping work does not already deliver or reject this posture reporting (`docs/05-check.md:1055`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether an instance-wide reason and disclosure in doctor and SUMMARY give operators enough context to approve each weaker review posture — the same reason can cover several leaves or different widenings (`docs/05-check.md:1238`, `docs/09-configuration-reference.md:173`). |
+
+<!-- pdca:leaf-complete -->
