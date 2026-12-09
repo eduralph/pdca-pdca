@@ -1,0 +1,26 @@
+Bash was unavailable in this run (every command failed with `apply-seccomp: … Permission denied`); the review was done with Read, Grep and Glob.
+
+# Plan review — issue 894 / stack-refresh-strict-line-level-work-guard
+
+Scope of the attack: root cause against `notes.json` and the target source, success criterion, scope, target/deps (`dependency-state.json`), ignored context. Checked against the target: every cited line resolves. That covers `_refresh_line` :1840-1898, the base-only refusal :1879-1885, `_step_failed` :1901, `_removed` :1948, `_out` :1985, `_cut_point` :1996, `_changed` :2012, `_own_commits` :2019, `_undone_paths` :2068 (since/skip :2094-2095, :2102-2103), `_owned` :2112, `_reset_line` :2149, `_take_in_base` :1793 and `_keep_merge` :1635. It also covers the call site :887, child-1's tests :351/:372/:402, and docs :999/:1017. Folds always merge `--no-ff` (`integrate.py:2184`), so the definition "folded work = reached from non-first parents of the line's first-parent chain" does not miss a fast-forwarded bundle. The root-cause framing (path-level judgement, a stale cut point, strict decoding) matches the target source. `Depends on: 893` resolves (`dependency-state.json`: exists, COMPLETE). The two-attempt fold and the base-only refusal being unreachable under the new rule both check out. The findings:
+
+- NEEDS-HUMAN — **Defect (c) is only moved, not fixed. Leg (vii-a) cannot see this, and the docs would claim the fix anyway.**
+  - **What the brief says.** Brief line 32 keeps `_out`, `_changed` and `_undone_paths` strict for `_take_in_base` / `_keep_merge` (viii). Brief line 34 also deletes "the non-UTF-8 stop" from the docs' Known limits.
+  - **Why the stop survives.** Once the refresh is kept, the line holds `main`'s non-UTF-8 path, and the cut point does not move past a refresh (`_cut_point`, :1996-2009). The next bundle branch merged onto that line therefore goes through `_merge_published` :1619-1621 → `_keep_merge` :1650 → `_undone_paths` :2098 `_changed(wt, cut, "HEAD")`. That call lists the path and decodes it strictly (`_out`, :1987 `text=True`), so it raises `UnicodeDecodeError` — and that is not an `IntegrationError`, so `fold`'s `except IntegrationError` at :900 does not catch it.
+  - **Why (vii-a) stays green anyway.** In the leg's scenario, W and X are already on the line (`_in_line` early return, :1613-1614) and D is not merged yet, so `_keep_merge` is never reached. The leg goes green while the stop is still there, one fold later.
+  - **A second strict reader.** A refresh *conflict* on such a path also still raises: `_merge` collects the conflicting paths with strict `text=True` (:2187-2189), before the new judgement runs.
+  - **What the planner can do.** Either (1) narrow the docs/Goal claim to "the refresh's own judgement no longer raises" and leave the downstream stop as a stated limit, or (2) add a leg that merges a new bundle onto the refreshed line and widen scope to `_changed` / `_merge`'s conflict read. Option (2) conflicts with (viii)'s "byte-identical" pin, so the human has to choose.
+- NEEDS-HUMAN — **The conflict list from the tracker was edited without saying so.**
+  - The thread's Ordering note says "Outside this split, conflicts with 782, 843, 844 and 740 — add after accept" (`notes.json` body).
+  - The brief keeps `Conflicts with: 740, 844` (line 43) and explains 782 (complete, PR #915). 843 is dropped with no reason given.
+  - If 843 still edits `integrate.py` / `docs/07-crosscutting.md`, it could be scheduled into the same wave as this bundle. Either restore 843 or record why it no longer conflicts.
+- NEEDS-HUMAN — **Leg (x)'s pass condition accepts two different outputs, so one of them goes untested.**
+  - Line 18 says "dropped (naming W or `folded work`)". The naming rule (line 33: "named as `_owned` names them") makes this outcome deterministic. After the force-push, `_owned` reads W's tip as `h2` (:2125), and `_own_commits(h2)` does not contain `h1`'s commits. So W cannot be named, and the warning must say `folded work`.
+  - If the test accepts either word, a regression in naming (for example W named from a stale record) passes unnoticed. Pin the one expected output, as (xi) does.
+- NEEDS-HUMAN — **Thread vs. brief (noted, not a fault).** The tracker body's Goal is a `git blame` line attribution. The brief replaces it with per-file text counts. This is recorded under Supersedes (1) and the Re-plan section, with a promise to comment on the issue before publish. Sign-off should check that the comment was actually posted, because the issue's published success criterion (blame-based (i)–(viii)) otherwise disagrees with what gets built.
+
+Apart from these, I tried to fault the root cause, the counting rule against legs (i), (ii), (ii-b), (iii), (vi), (ix) and (xiii), the scope and the dependency declaration, and could not.
+
+> **pdca:** Bash was unavailable to this reviewer. The vendor sandbox could not start on this host, so every Bash call it made failed before running (`apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied`) and it ran no commands; this review was delivered without Bash.
+
+<!-- pdca:leaf-complete -->

@@ -1,284 +1,468 @@
-# Build notes — issue 894 (stack-refresh-strict-line-level-work-guard), re-plan build
+# Build notes — issue 894 (Do, after Re-plan 4)
 
-Target: `eduralph/pdca-harness @ main`, built on the folded base
-`origin/pdca-integration/main-r779a4b382b38` = `8268424` (child-1 #893 folded on `43b112c`),
-in the worktree `$PDCA_WORKTREE` = `/home/eddie/pdca/pdca-harness.pdca-wt-l0` (HEAD `8268424`).
-Built from the folded base, not from `iteration-v7/patch.diff`, as the Re-plan says. No `git
-blame` anywhere.
+Target: eduralph/pdca-harness, built on #893's folded result `2338783`
+(`origin/pdca-integration/main-r081297d086a9`, this bundle's `stack-base` / `stack-base-tip`).
+Every `path:line` below is on `2338783` unless it says "new" (a line in the patched file).
+The patch touches `template/src/pdca_harness/integrate.py`, `docs/07-crosscutting.md`,
+`template/tests/test_flow_continued_line_refresh.py` (#893's module), and adds
+`template/tests/test_flow_continued_line_refresh_guard.py`.
 
-Line numbers below are `base:NNNN` on `8268424` and `new:NNNN` in the patched tree.
+## Precondition (checked before any edit; re-run at the end, same result)
 
-## What changed
+`$PDCA_VERIFY_BASE` was unset in this session, so the worktree's base `2338783` was checked:
 
-### `template/src/pdca_harness/integrate.py` (+211 / −46)
+- `git grep -n "def _refresh(" 2338783` → `integrate.py:2177`. Present.
+- `git log --grep "pdca-integrate: issue_893" 2338783` → `2338783 pdca-integrate: issue_893`. Present.
+- `git log --grep "pdca-integrate: issue_894" 2338783` → nothing. Absent.
+- `git grep "def _owners_work\|def _lost_work" 2338783` → nothing. Absent.
 
-- `_refresh_line` (base:1840-1898 → new:1840-1881). The `_undone_paths` call
-  (base:1867-1874) is replaced by `_lost_work` (new:1867-1873); a loss is worded by
-  `_lost_step` (new:1874-1876). The base-only refusal (base:1879-1885) is gone: under the new
-  rule a file no fold changed is never judged, so that branch can no longer be reached. The
-  removal wording at base:1886-1893 moves into `_lost_step`. The conflict path, the
-  `_step_failed` path for a failed read (base:1872-1874 → new:1871-1873) and the re-raise of
-  `IntegrationTreeError` / `_LineBroken` are unchanged. Docstring updated (new:1847-1855).
-- `_LOST` + `_lost_step` (new:1891-1918), after `_step_failed` (base:1901-1905, unchanged).
-  The warning keeps child-1's shape: whose work (`issue_W's work`, or `folded work` as
-  `_removed` words it, base:1954-1955), each path with its bundles or `(folded work)`, what
-  the merge does to it, then the ways out: "the line keeps that work: put it back on
-  {base_ref} (revert the revert) if that was a mistake; if it was meant, drop {bundles} from
-  the briefs that name {it} and re-issue without {it}; if {base_ref} changed only its own copy
-  of the same text, delete {branch} on origin once this run ends, then re-run: the re-run
-  starts the line from {base_ref}". "would go back to how {base_ref} had it before the line
-  changed it" is said only for a file back to its cut content; a count loss says "the lines a
-  bundle put in {paths} would be gone or changed"; a removed text coming back says "lines a
-  bundle took out of {paths} would come back" (the brief names only the first two; the third
-  is for (ix-b), where "put in" would be wrong). child-1's old last clause ("deleting {branch}
-  on origin would build on {base_ref} without that work") is dropped: next to the new
-  conditional delete step it read as a contradiction.
-- `_undone_paths` (base:2068-2109 → new:2081-2120) and `_owned` (base:2112-2146 →
-  new:2123-2139): the `unread` parameter is removed. Only the refresh's base-only refusal
-  used it (base:1867, 1879), and that refusal is gone. No other caller passes it, so the
-  behaviour for `_take_in_base` (base:1821), `_keep_merge` (base:1650) and `_last_changed`
-  (base:1940) is unchanged. The (viii) tests pin the two messages byte for byte.
-- `_bundle_commits` (new:2142-2165): the owner walk of `_owned` (base:2120-2137) moved out
-  word for word, so `_lost_work` names bundles exactly as `_owned` does (published branch,
-  else `merged.merged_head`, `_own_commits`, less a held tip's commits). `_owned` now calls
-  it (new:2130). A pure move: same reads, same order.
-- `_Entry`, `_ABSENT`, `_GITLINK` (new:2168-2170) and `_lost_work` (new:2173-2255), the rule:
-  1. `merged_in` = `_tree_diff(before, HEAD)`: what the merge changed. Empty → kept, no
-     further reads (Cases 11).
-  2. `cut, chain = _cut_point(...)` (base:1996-2009, unchanged); `since` as at base:2095;
-     `base` = the base's first-parent commits since the cut, as at base:2102-2103.
-  3. Folded work = `_own_commits(wt, before, since, base) − chain`. This is the brief's walk:
-     walking from `before` with only the base's first-parent commits as stops reaches every
-     chain commit (first-parent links) plus exactly what the brief's walk reaches from the
-     chain commits' non-first parents, stopping at chain or base first-parent commits. Any
-     path through a chain commit is a chain commit's own non-first-parent walk again. So
-     removing `chain` gives the brief's set, with `_own_commits` (base:2019-2037) reused
-     unchanged and no second walk written.
-  4. For each folded commit and each of its parents (an empty tree for a root commit):
-     `_tree_diff(parent, commit)`. A file counts as changed by that commit only if it differs
-     from every parent. Only files also in `merged_in` are kept.
-  5. Back-to-cut test: `_tree_diff(cut or empty tree, HEAD)`. A judged file not in it is back
-     to its cut content → `"cut"`. This is today's `undone` test (base:2097-2099), now only
-     for files folded work changed.
-  6. Otherwise count line texts (`_line_texts`): texts a commit has more of than every parent
-     are added, fewer than every parent are removed. Added text with fewer copies after the
-     merge than before → `"gone"`; removed text with more → `"back"`.
-  7. Only when something is lost: `_bundle_commits` names each path's bundles from the
-     commits that caused that loss (see "Naming" below).
-- `_raw`, `_tree_diff`, `_line_texts` (new:2258-2311): byte readers. `_raw` is `_out`
-  (base:1985-1993) without `text=True`; `_out` itself is untouched (it also does universal
-  newlines, so making `_out` call `_raw` would not be a pure refactor). `_tree_diff` is
-  `git diff-tree -r -z --no-renames --ignore-submodules=none`: names come back as raw bytes
-  and are never handed back to git (contents are read by object id with one
-  `git cat-file --batch`). `--ignore-submodules=none` overrides a `.gitmodules`
-  `ignore = all`, which plumbing `diff-tree` otherwise honours for gitlinks; leg (xv) pins
-  it. A gitlink is its commit id as one line, an absent file has no lines, and blank or
-  whitespace-only lines are skipped. A gitlink id is never passed to `cat-file`: the
-  submodule's objects are not in the repo.
-- `fold` docstring, `refreshed` paragraph (base:638-639 → new:638-639): now says
-  `_lost_work`, by line counts.
+All hold, so the build went ahead.
 
-### `docs/07-crosscutting.md` (child-1's refresh paragraphs, base:975-1035)
+## What changed, and why
 
-- base:991-1000 → new:991-1009: states the new rule (line counts on files a fold's commits
-  changed, blank lines not counted, no record or host read needed, the base's own changes do
-  not drop the refresh unless a bundle has the same text, a base edit of a bundle's line
-  drops it on every re-run) and the three ways out. The base-only sentence (base:996-1000)
-  is dropped.
-- Known limits (base:1017-1035 → new:1026-1050): drops the missed revert beside a base edit
-  and the sticky refusal. Keeps, reworded, that the fold's own branch check (unchanged
-  `_keep_merge`) can still refuse a branch for a base change a refresh put on the line.
-  Rewrites the non-UTF-8 sentence instead of dropping it, as the brief asks. Adds the new
-  limits: a base deleting or editing its own copy of a bundle's text (or adding a copy of a
-  removed text) drops the refresh, blank lines are not protected, a moved line counts as
-  kept, a moved file is a removal plus an addition. Also adds one limit the brief did not
-  list, see "Residual gap" below.
-- `run-docs-check.sh` (T2): `lint_docs: OK`, `render_site: link audit OK`.
+### The refresh judgement (`_refresh`, `integrate.py:2177-2246`)
 
-### `template/tests/test_flow_continued_line_refresh.py` (child-1's module), each change
+- **Judgement** (`:2214-2225`): `_undone_paths(...)` at `:2219` is replaced by the new
+  `_lost_work(...)`. The `except IntegrationError: _reset_line(...)` at `:2220-2222` becomes
+  `except BaseException as exc: _put_back_after(exc, lambda: _reset_line(...)); raise`. Any
+  error after the merge now puts the line back at the passes' tip first (Scope **Error
+  reset**, Case 11, leg (xxii)). `_put_back_after` (`:1115-1137`) already gives the contract
+  needed: a reset that fails becomes `_LineBroken`, chained to the first error, so the fold
+  still stops (`:2226-2227` re-raises it). A `^C` is never replaced. A plain
+  `IntegrationError` still reaches `:2228-2230` and becomes #893's failed-step cause.
+- **Warning** (`:2231-2239`): the removal cause is now `_lost_said(lost, base_ref)`. It gives
+  one clause per kind of loss and per file. Each file is printed with `_shown` and the
+  bundles whose work it held, else `folded work`. #893's step follows verbatim ("The line
+  keeps that work. If … (revert the revert), then re-run. If the removal was meant, …
+  without that work."). Then comes the way-out sentence, word for word as the brief gives
+  it, with `{line}` = the branch. The conflict cause (`:2240-2244`) and the failed-step
+  causes (`:2228-2230`, `:2245-2246`) are unchanged.
+- **Docstring** (`:2186-2200`): the rule and its guarantee ("counts per file, never where a
+  line sits") replace the path-level description. The two fixed limits (`:2196-2200`) are
+  dropped, and the rule's own limits are listed.
 
-1. `test_a_base_that_would_remove_work_drops_the_refresh_and_keeps_the_work` (base:351 →
-   new:351): asserts "if that was a mistake" (was "if the revert was a mistake") and the new
-   conditional delete step in place of "deleting … would build on origin/main without that
-   work".
-2. `test_a_file_the_base_added_then_deleted_is_said_to_come_from_the_base` (base:372) →
-   renamed `test_a_file_the_base_added_then_deleted_does_not_cost_the_next_refresh`
-   (new:373): the base-only refusal is gone, so the second refresh is now kept with no
-   warning. It asserts E is built on a line with main's tip, without tmp.txt, with W's w.txt.
-3. `test_a_path_whose_bundle_the_host_cannot_name_keeps_the_revert_steps` (base:402 →
-   new:402): asserts "g.txt (folded work)" (was "g.txt (last changed by") plus the new
-   steps. It keeps `assertNotIn("loses no bundle's work")`.
-4. `test_a_failed_check_for_removed_work_puts_the_line_back` (base:619 → new:622): not on the
-   brief's list. It patched `_undone_paths`, which the refresh no longer calls, so its
-   `assertTrue(hit)` failed. It now fails `_cut_point` for the line as found's tip, which the
-   check reads in both the old and the new code. So the test stays valid on both legs, and
-   no new symbol is patched.
-5. Module docstring (base:13-14): the base-only sentence now says such a file never costs a
-   later refresh.
+### `_lost_work` and its readers (new, after `_undone_paths`, `integrate.py:2432`)
 
-All other 30 tests of that module pass unchanged.
+- **Folded work, part 1 (topology).** `_own_commits(wt, before, since, stops)` minus `chain`.
+  `_own_commits` is `:2320-2338`, unchanged. `chain` and `cut` come from
+  `_cut_point(wt, before, base)` (`:2297-2310`). `since` and `stops` are built as
+  `_undone_paths` builds them (`:2393-2402`): `stops` is `base`'s first-parent chain since
+  the cut. No publish record and no host read are needed.
+- **Folded work, part 2 (`_owners_first`, new).** For each owner whose tip
+  (`_owner_tips`) is an ancestor of `before`, the cut point comes from `_recorded_cut`. The
+  owner adds `rev-list --first-parent <tip> --not <cut>`, minus `chain`. A refusal returns
+  `(None, reason)`, so the owner adds nothing. A git failure (`_carries` → `_in_line` exit
+  128, any `_out` failure) raises, so the refresh is dropped with the failed-step cause.
+- **Judged files.** `_tree_diff(before, HEAD)` gives the files the merge changed, as bytes,
+  with modes and ids. If nothing changed, the merge is kept. `_edits(folded, changed)` runs
+  one `git diff-tree -r -z --no-renames --ignore-submodules=none -c --root --stdin -- <the
+  changed paths>` for the commits. A file no folded commit changed is never judged. If no
+  judged file is left, the merge is kept with no further reads (Case 12).
+- **Per file.** For each folded commit that changed the file, every counted text is
+  compared between the commit's version and each parent's. It was added when its count rose
+  against EVERY parent, and removed when it fell against every parent. `-c` lists a merge
+  only where it differs from every parent. Then:
+  - `gone`: a text folded work added has a lower count after the merge than before.
+  - `back`: a text folded work removed has a higher count after the merge.
+  - `mode`: the commit's mode is not `000000`, the line as found has it, the merge result
+    does not (deleted included), and it differs from every parent's mode (creation
+    included).
+  - `cut`: the file is not in `_tree_diff(cut, HEAD, paths=judged)`, i.e. it is back to its
+    cut-point content. That is today's `undone` test, restricted to judged files.
+- **Counted lines (`_counted`).** A line counts when it has a letter or a digit
+  (`[^\W_]`), decoded as UTF-8 with replacement. A file that is not there has no lines. A
+  gitlink is one line, its id. Any other file, binary included, is split at `\n`. Blobs
+  come from one `git cat-file --batch` (`_blobs`).
+- **Naming.** An owner is named when its own commits (`_owners_own`, exactly
+  `_undone_paths`' rule) or its part-2 commits include a commit behind that kind of loss.
+  For `cut`, any folded commit that changed the file counts.
+- **Bounded reads.** Every read lists commits, or reads only the files the merge changed.
+  Names go back to git as the bytes git printed (`_raw` with bytes argv,
+  `:(literal)<bytes>`). `_pathspecs` chunks the pathspecs at 64 KiB per command line.
+  Leg (xxi) pins both.
 
-### `template/tests/test_flow_continued_line_refresh_guard.py` (new, 20 tests)
+### One reader of owner tips, one refusal reader (Scope **Folded work**)
 
-One test per leg (i has two variants, viii has two). It loads child-1's module by path, as
-child-1's module loads `test_integrate_stack_bases.py` (base tests:48-51), and uses
-`ContinuedLineRefresh` as a helper object. That way the re-issue scenario (the
-`_drive_and_act` run, the stubs, `_one_warning`, `_built_on_line`) is child-1's own and is
-not copied. It reaches `StackFoldGit` through that module's `sb`. It imports only
-`pdca_harness.integrate`, a module, and uses no symbol this change adds. Fixture histories
-were mined from the round-7 file (the `_on_main_raw`, `_line_by_hand` and `_sub_at` helpers
-and the (viii) messages). Its squash, host-read and record assertions were not reused.
+- `_undone_paths`' tip read and walks (`:2408-2423`) moved verbatim, in the same call
+  order, into `_owner_tips` and `_owners_own` (new). `_undone_paths` now calls them. Its
+  judgement is unchanged.
+- `_member_cut_point` (`:1332-1412`): its five refusal decisions (`:1370-1412`) moved into
+  `_recorded_cut` (new). It returns `(cut, None)` or `(None, (why, how))` and never raises
+  for a refusal. A git failure inside `_carries` still raises. `_member_cut_point` builds
+  the same message from `(why, how)`. Its text was the inner `refuse()` at `:1364-1368`, so
+  it is byte-identical: I compared each f-string's concatenation by hand, and
+  `test_integrate_stack_bases` / `test_flow_merged_prereq_on_line` stay green in the full
+  suite.
+- I did not catch `_member_cut_point`'s `IntegrationError`, as the brief says (`cause` is
+  set on every instance, `:103-105`).
 
-## Naming: why the loss's commits, not every commit that touched the file
+### Decoding, module-wide (Scope **Decoding**)
 
-The brief says "each path with the bundle(s) whose folded-work commits changed it — named as
-`_owned` names them". Taken literally (every folded commit that changed the file), leg (i)
-names both W and X for shared.txt, since both changed it. The warning would then say "drop
-issue_W, issue_X from the briefs", which is wrong advice for X. The brief's own leg (i) wants
-the first variant to name W and the second "naming X". So a path is named for the bundles
-whose own commits (as `_owned` reads them, via `_bundle_commits`) include a commit that
-*caused* the loss: one whose added text lost copies or whose removed text came back. For a
-file back to its cut content, that is every folded commit that changed it. Cost against the
-literal reading: about 4 lines (the `gone` / `back` commit sets, new:2239-2250). Tests (i),
-(ii), (ii-b), (vi) and (vii-b) assert the other bundle is not named.
+- `_git` (`:216-219`): `capture_output=True`, no `text`. The output is thrown away
+  undecoded. Same signature and return.
+- `_git_stderr` (`:222-227`), `_rev` (`:230-235`), `foreign_commit` (`:310-315`), `_out`
+  (`:2286-2294`), `_own_change` (`:2651-2660`): read bytes, decode with `os.fsdecode`. That
+  is surrogateescape, so it round-trips, which was #952's precedent.
+- `_out` now wraps a new `_raw`. `_raw` returns bytes and takes `str | bytes` argv, so the
+  refresh hands names back as git's own bytes. `_out`'s error message is unchanged.
+- `_paths_added` (`:1051-1055`): bytes split, then `os.fsdecode`. The name then names the
+  same file to `os.path.lexists` and to git.
+- `_merge`'s conflict list (`:2473-2475`) is read with `-z`, as bytes, and each name is
+  rendered by `_conflict_name` (new):
+  - An ASCII name is rendered exactly as `git diff --name-only` printed it before: itself,
+    or C-quoted where git's `quote.c` quotes it (control characters, `"`, `\`).
+  - I checked this byte for byte against git 2.53 with a name holding a tab, `"`, `\`, a
+    0x01 and a 0x7f (scratch probe): `identical: True`.
+  - A non-ASCII name goes through `_shown`, which decodes with replacement and escapes
+    non-printables. That fixes iteration 10's unescaped control characters.
+- `_merge_over` (`:2498-2510`): `ls-files -u -z` parsed as bytes, and `update-index -z
+  --index-info` fed bytes. A path goes back exactly as it came.
+- `_removed` (`:2257`), `_branch_removed` (`:2282`), and the `what=` texts at `:2363` and
+  `:2427` name a path through `_named` (new): an ASCII name verbatim, so today's wording is
+  byte-identical, else `_shown`. So no surrogate from `os.fsdecode` reaches those texts.
+  The conflict lists (`_conflict_name`, also what `_wave_holds` gets from `_merge`) never
+  hold one either. The one text that can is `_git_stderr`'s, and only on stderr (see
+  Alternatives). `_branch_removed`'s line was split in two to stay within 100 columns.
+- After the patch, `integrate.py` has no `text=True` read of git output left (grep). Every
+  `subprocess.run` of git reads bytes.
 
-## Leg-by-leg fixture choices (where I had to pick)
+### Docs
 
-- Batch `[W, X, D]`; a leg with two re-runs uses `[W, X, D, E]` (D, then E). The line is keyed
-  by batch, so both re-runs must share one. D/E: `Depends on: W, X` plus child-1's
-  `Stacks on: W` seam, so they build on the run's line.
-- (ii-b): `cherry-pick -x`. A plain cherry-pick made in the same second by the same test
-  identity produced the identical commit (same tree, parent, people, time and message), so
-  main "had W's head". `-x` adds the "cherry picked from" line. Expected tip
-  `b b b c c b a z` and merge `b b b b c b a z`, as the brief replayed.
-- (vi): `gh_ok["W"] = 1` before re-run 2 (the carry's own `_finished_head` read). The test
-  asserts `gh_refused == []`, which pins "no `gh pr view` call is needed" for the refresh.
-- (vii-a): D's PR is set CLOSED before re-run 2. Otherwise re-run 2 carries D, and D's merge
-  onto the refreshed line goes through `_keep_merge` → `_undone_paths` → `_changed`, which
-  still decodes strictly and raises on `caf\xe9.txt`. That is Defect (c), the documented
-  limit (viii) keeps. With D off, `_keep_merge` is never reached, as the Falsifiability note
-  says. The test also checks git holds the raw bytes (`ls-tree -z`).
-- (vii-b): the earlier run's line is built by hand (same merges, signed off). The real fold
-  of W would run `_keep_merge` on the `n\xff.txt` change and raise (same limit). W's file is
-  written through Python's surrogateescape path; the test asserts `fix/W`'s tree has the
-  bytes `n\xff.txt`.
-- (x): main's edit is three lines from W's (W_LINE + 3). With an adjacent edit, the old code
-  drops the refresh for a different reason (W's rewritten branch h2 conflicts with the
-  refreshed line, the `_left_off` warning). The pre-fix red would then not be the brief's
-  "refresh is kept". With +3, pre-fix keeps the refresh (red: no warning), and post-fix drops
-  it as `folded work`. Right after the run, before any warning assertion, the test asserts
-  that `refs/remotes/origin/fix/W` in the fold's checkout (the primary repo, whose refs the
-  integration worktree shares) is h2. The `gh` stub reports W merged at h1, per the brief.
-- (xi): W has no publish record, so the carry cannot carry W ("no PR with a pushed branch
-  on record"). D therefore depends on X only (`Depends on: X`, `Stacks on: X`) and
-  `carried issue_X` is asserted, not `carried issue_W, issue_X`. The success criterion's
-  "Dropped" wording cannot hold for W here. W's line is still on the tip D is built on.
-- (xiv): main's edit is three lines from W's. With an adjacent edit, main's "revert the
-  revert" conflicts (adjacent changes), so the recovery step itself could not be pushed.
-- (xiii): f.py has a second function between main's `return None` and W's addition. With
-  them adjacent, the refresh merge conflicts and never reaches the count.
-- (ix): green before and after. It asserts only what both wordings say (both paths, W, "would
-  go back to how origin/main had it…", "the line keeps that work", the drop step).
+- `docs/07-crosscutting.md:1183-1201`: now states the rule, folded work (both parts) and
+  the guarantee, worded as in **Goal**. The removal cause now names each file per kind of
+  loss. It adds the way out of the accepted false alarm, and that a non-UTF-8 or
+  control-character name never stops a fold.
+- `docs/07-crosscutting.md:1210-1222`: drops the three fixed limits (for the refresh). It
+  keeps the per-path miss and over-refusal for `_keep_merge` / `_take_in_base`, and adds the
+  five new limits from Scope **Docs**.
+- Also updated to match: the module docstring `integrate.py:38-39` and `fold`'s `refresh`
+  paragraph `:559-566`.
+- After the final docs edit, I ran the checks CI runs (`.github/workflows/docs-check.yml`),
+  with the link and ADR checkers taken from `2338783` as CI takes them from the base:
+  - `docs/publishing/tools/lint_docs.py`: `OK`;
+  - `.github/docs-check/docs_links.py`: 0 broken;
+  - `.github/docs-check/adr_index.py`: 0 problems;
+  - `render_site.py --check`: link audit OK.
+- Every added docs line is ≤ 79 columns.
 
-## Red → green (the project's C4 script, `engine/scripts/run-verify.sh`)
+### Cited, unchanged
 
-Run as the driver runs it (`PDCA_BUNDLE`, `PDCA_WORKTREE` set, from the instance root), on
-the final patch:
+- **Where the refresh runs.** `fold` still calls `_refresh` at `integrate.py:799-803`, with
+  `owners` built at `:677-680` (the fold's bundles and the batch's). It still prints the
+  warning once, at `:819-820`, after the push.
+- **Owner records.** `_published_ref` (`:247`) and `merged.merged_head` are read only
+  through `_owner_tips`, as before. The `cut_from` that `_recorded_cut` reads is the one
+  publish records (`publish.py:443-447`, `:513-514`).
+- **Shared readers.** `_changed` (`:2313-2317`) is unchanged and is byte-safe through `_out`.
+- **Path-level judgements left alone.** `_take_in_base` (`:2130-2174`), `_keep_merge`
+  (`:1798-1827`), `_merge_published`'s `_in_line` return (`:1776-1777`) and
+  `_undone_paths`' rule keep their judgement (Scope **Out of scope**). Only their reads
+  changed: byte-safe, and names in their refusals through `_named`.
 
-- Green leg: child-1's module `Ran 34 … OK`; guard `Ran 20 … OK`.
-- Red leg (production hunks of integrate.py and the docs reverted, both test files kept):
-  child-1's module 3 failures (items 1-3 above); guard `failures=13, errors=2`. The 13
-  failures are (i)×2, (ii), (ii-b), (iii), (iv), (vi), (ix-b), (x), (xi), (xiii), (xiv) and
-  (xv), all assertion failures: "0 != 1" warnings where the refresh was kept, and for (iii)
-  "Lists differ" for the false base-only warning. The 2 errors are (vii-a) and (vii-b),
-  `UnicodeDecodeError` from `_out` ← `_changed` ← `_undone_paths` ← `_refresh_line`. No
-  `_FailedTest` (import) anywhere. Green both ways, as the brief predicts: (v), (viii)×2,
-  (ix), (xii).
-- `PDCA-EVIDENCE: C4 PASS — red without the fix, green with it`.
+### #893's test module (`template/tests/test_flow_continued_line_refresh.py`)
 
-Other gates, run locally through the project's scripts on the final tree:
+- **Inverted case.** (iii-b) `test_a_removal_no_bundle_is_named_for_gets_the_same_step`
+  (`:338-348`) is now `test_a_removal_of_a_fast_forwarded_bundles_work_names_it_and_gets_the_same_step`.
+  - Its history: `_w_reverted_on_main(fast_forward=True)`, W's `publish.json` with
+    `cut_from`.
+  - Part 2 now makes W's own commit folded work, so the drop names W.
+  - It now expects `would remove issue_W's work` and `w.txt (issue_W)` instead of
+    `would remove folded work` and `w.txt (last changed by`.
+  - The removal step and the three forbidden phrases are still asserted.
+  - This is the brief's (xvii) behaviour applied to #893's own leg, and the only case of
+    that module this change inverts.
+- The module docstring line that cited `integrate._undone_paths` (`:10`) now says "loses
+  none of the work folded onto the line (#894)".
+- All 15 cases pass on the patched tree.
 
-- T3 (`engine/scripts/run-suite.sh`): root suite `Ran 52 tests … OK`; driver suite
-  `Ran 3001 tests … OK (skipped=2)`.
-- T2 (`engine/scripts/run-docs-check.sh`): `docs lint clean, site render + link audit clean`.
+## Evidence
 
-## Refute your own test
+All runs use the C4 gate's own invocation:
+`cd template && PYTHONPATH=src <instance venv python3.14> -m unittest tests.<module>`.
+The full suite ran through the T3 runner `engine/scripts/run-suite.sh`, with
+`PDCA_WORKTREE` set, under `timeout`.
 
-- **(a) Genuine red?** Yes. With the production change reverted by the C4 script itself
-  (`git apply -R --exclude=…tests/*`), 15 of the 20 new tests and 3 of child-1's changed
-  tests fail, each for the reason the brief predicts (listed above). The five
-  "green today" legs pass on both legs by design; they pin no-change.
-- **(b) Production path?** Yes. Every leg except (viii) runs `flow._drive_and_act` → the
-  carry (`flow._carry_finished`) → `integrate.fold` → `_refresh_line` → `_lost_work` against
-  real git: a bare origin, the primary checkout and the fold's own integration worktree. Only
-  `gh` (in `subprocess.run`), the build/sign-off leaves, `_publish_bundle` and `draft_texts`
-  are stubbed, exactly as child-1's tests stub them. (viii) calls `integrate.fold` directly
-  with real git, as child-1's fixture does for in-run folds.
-- **(c) Fixture includes the fault?** Yes. Each red fixture pushes the real fault to the bare
-  origin before the run: the merge plus revert on main (`git revert -m 1`), the adjacent
-  edit, the squash commit and its revert, the real cherry-pick and its revert, the
-  force-pushed branch (asserted: h1 is not an ancestor of h2, and the fold's checkout reads
-  h2), the deleted `publish.json` with the host failing, file names committed as raw bytes
-  (asserted with `ls-tree -z`), and a gitlink move behind `.gitmodules ignore = all`. No
-  fixture leaves out the failing element.
+### Red: production hunks reverted, tests kept (C4's method)
 
-## Rejected alternatives (with cost)
+- **Method.** `git diff 2338783 -- template/src` was saved to the scratch dir and applied
+  with `git apply -R`. Both modules were run, then the diff was re-applied.
+- **New module:** `Ran 44 tests … FAILED (failures=23, errors=8)`. Every error is a
+  `UnicodeDecodeError` raised in production reads, never an import failure:
+  - (vii-a), (vii-b): `_refresh → _undone_paths → _changed → _out`.
+  - (vii-c), (vii-d), (vii-e): `_refresh → _merge → _git`.
+  - (viii-b) auto-merge and (viii-b) conflict: `fold → _merge_published → _merge → _git`.
+  - (viii-c): `_keep_merge → _undone_paths → _changed → _out`.
+- **#893's module:** `Ran 15 … FAILED (failures=1)`. The one failure is the inverted
+  (iii-b): it still says `would remove folded work`.
 
-- **Keep `_undone_paths` in the refresh and add the count check on top.** Same added code;
-  it only keeps base:1867-1893 (27 lines) instead of removing them, so it is not smaller in
-  any way that matters. Rejected on behaviour: the path check's cut point never moves past a
-  refresh, so (iii)'s sticky false refusal (Defect b) stays. The brief also says the refresh
-  no longer calls it.
-- **Write a second walk instead of `_own_commits(before, since, base) − chain`.** About 10
-  more lines duplicating base:2027-2037, for the same set (argued above).
-- **Per-path blob reads (`git rev-parse <rev>:<path>` / `ls-tree <rev> -- <path>`).** These
-  hand names back to git, which is exactly what bytes-safety must avoid, and cost one call
-  per path per revision. `diff-tree` entries give the object ids directly: one call per
-  (parent, commit) pair, plus one `cat-file --batch`.
-- **Walking through the base's merges into their second parents**, so a bundle whose PR main
-  merged counts as folded work even if it reached the line only by a refresh. This makes
-  every PR merged into main (other people's too) "folded work". (iii) and "the base's own
-  changes are never protected" would break. Rejected; see the gap below.
+| Leg | Brief expects today | Measured today (fix reverted) | Patched |
+|---|---|---|---|
+| (i) W, (i) X | red | FAIL: kept, no drop line | ok |
+| (ii), (ii-b) | red | FAIL: kept | ok |
+| (iii) | red | FAIL: re-run 2 dropped naming `x.txt (last changed by …` | ok |
+| (iv) | red | FAIL: kept | ok |
+| (v) | green | ok | ok |
+| (vi) | red | FAIL: kept | ok |
+| (vii-a)…(vii-e) | decode error | ERROR `UnicodeDecodeError` (sites above) | ok |
+| (vii-f) | red | FAIL: kept | ok |
+| (viii) ×2 (ASCII texts) | green | ok | ok |
+| (viii-b) auto-merge | red (assertion) | **ERROR `UnicodeDecodeError`** in `_merge → _git` (see below) | ok |
+| (viii-b) conflict | decode error | ERROR `UnicodeDecodeError` | ok |
+| (viii-b) ASCII conflict texts ×2 | (unchanged wording) | ok | ok |
+| (viii-c) | red | ERROR `UnicodeDecodeError` in `_keep_merge → … → _out` | ok |
+| (ix) | red | FAIL: **dropped, but without the new way-out sentence** (see below) | ok |
+| (ix-b) | red | FAIL: kept | ok |
+| (x), (xi) | red | FAIL: kept | ok |
+| (xii) | green | ok | ok |
+| (xiii), (xiv), (xv) | red | FAIL: kept | ok |
+| (xvi-a), (xvi-b) | red | FAIL: kept | ok |
+| (xvi-c) | green | ok | ok |
+| (xvi-d) | red | FAIL: kept | ok |
+| (xvii) | red | FAIL: kept | ok |
+| (xvii-b) | red | FAIL: kept, no warning (the path check never reads W's cut point) | ok |
+| (xvii-c) | green | ok | ok |
+| (xviii), (xviii-b) | green | ok | ok |
+| (xix-a), (xix-b) | green | ok | ok |
+| (xix-c) | green | **FAIL: dropped, but without the new way-out sentence** (see below) | ok |
+| (xx) | green | ok | ok |
+| (xxi) | green | **FAIL: `3960 not less than 1024`** (see below) | ok |
+| (xxii) | red | FAIL: HEAD left on the merge commit, not the passes' tip | ok |
 
-## Residual gap: a judgement call for sign-off
+Each leg the table lists red is a real red: an assertion failure, or the decode error the
+brief names. The legs the brief lists green are green, except the three below.
 
-A bundle whose work reached the line **only through a kept refresh** (main merged its PR
-before any fold merged its branch onto the line, e.g. its first publish failed) is the
-base's work under the brief's walk: the walk from the refresh merge's second parent stops at
-once on main's first-parent tip. If main later reverts that PR, the next refresh is kept and
-the line loses that work, while the carry still prints `carried issue_W` (its head is on the
-line via the refresh). For a file only that bundle touched, child-1's path check *did* catch
-this: the file went back to its cut content, and `_owned` named W through the commits the
-refresh brought. So for that narrow history this rule is weaker than child-1. I followed the
-brief's definition, which explicitly needs no record or host read. Widening it needs the
-bundle records (see the alternative above). I documented the gap in the known limits
-(new docs:1038-1041). There is no test for it, because a test would pin a loss. If the human
-wants it closed, a follow-up could treat the commits of a carried bundle's PR head that a
-refresh brought in as folded work (a record read, so a scope decision).
+### Where the brief's table and the measurement differ (assertions kept as written)
 
-## Other limits, unchanged and documented
+- **(xix-c), expected green today, is red.** Today's path check does drop it. W's merge and
+  revert leave `blk2.py` back at its cut-point content. But today's warning lacks the
+  way-out sentence the brief requires in every removal drop, and `_dropped` asserts that
+  sentence (`_ways_out`). So it is red on wording alone. The same is true of (ix), which the
+  brief lists red: the drop happens today, and only the sentence is missing. I did not
+  loosen either assertion.
+- **(xxi), expected green today, is red: `3960 not less than 1024`.**
+  - Today's `_undone_paths` runs `_changed(old, "HEAD")` and `_changed(old, before)`
+    (`:2395-2396`).
+  - That is `git diff --name-only -z` over the whole cut diff, twice.
+  - Run B lists the 180 extra `w/fNNN.txt` names (11 bytes each with the NUL) twice:
+    180 × 11 × 2 = 3960 bytes, exactly the measured growth.
+  - So today's code already breaks the bound the brief says iteration 10 broke. No argv
+    named a `w/` path today, so only the size assertion fails.
+  - On the patched tree, run B's captured output is within 1 KB of run A's. The assertion
+    passes, and so does the argv check.
+- **(viii-b) auto-merge is red by the decode error, not an assertion.**
+  - Iteration 10's version wrapped the fold in `try/except UnicodeDecodeError`, which is why
+    it "passed either way", and why the brief measured it as an assertion failure.
+  - The brief asked that this leg be closed, so the try/except is gone. The fold must
+    return, and `_keep_merge` (spied, calling through) must have run for P.
+  - With the fix reverted, `_merge → _git` raises `UnicodeDecodeError` on the "Auto-merging"
+    output. The brief's falsifiability allows that cause ("an assertion failure or the decode
+    error").
 
-- Defect (c) for later merges: once a refresh puts a non-UTF-8 name on the line, a bundle
-  branch merged onto that line still raises from `_keep_merge` → `_undone_paths` →
-  `_changed` (base:1650, 2098; `fold` catches only `IntegrationError`, base:900). That is
-  per the brief, which keeps `_out` / `_changed` strict for (viii). The docs say so.
-- The accepted false alarm (xiii), and its mirror (main adding its own copy of a text a
-  bundle removed), drop the refresh with the delete step as the way out.
+### Process note (an honest deviation)
 
-## Sign-off reminders (not the builder's to do)
+The brief asked that the new legs be run on the unpatched base **before** the production
+code was written. I wrote the production change first, then measured the new legs.
+- **How I measured.** With the production hunks reverted (C4's red-leg method, above) and
+  the test file unchanged. The test imports only modules, so this is the same measurement:
+  base production code plus these tests.
+- **What it found.** It showed the three differences above.
+- **What I did not do.** No assertion was changed after the red measurement.
 
-- Supersedes (1): #894 needs a tracker comment that the blame-based Goal / Out-of-scope
-  text is replaced by the text-count rule, before accept.
-- Expect a textual conflict in `docs/07-crosscutting.md` with other open docs PRs (Prior-art
-  check).
+### The C4 gate itself
 
-## Environment notes
+I ran pdca-pdca's `engine/scripts/run-verify.sh` with `PDCA_BUNDLE` and `PDCA_WORKTREE` set,
+on the final `patch.diff`. I ran it twice, before and after a docs-only reflow, with the
+same results:
+- green leg: `Ran 15 tests … OK` (#893's module), `Ran 44 tests … OK` (the new module);
+- red leg (production hunks reverted in place, tests kept): `Ran 15 … FAILED (failures=1)`,
+  `Ran 44 … FAILED (failures=23, errors=8)`;
+- verdict: `PDCA-EVIDENCE: C4 PASS — red without the fix, green with it`.
 
-- No Python formatter or linter is configured in the target (no ruff/black/flake8 config, no
-  pre-commit, no git hooks; CI runs docs checks, render/update suites, DCO). New lines stay
-  within the file's existing 100-column maximum. The commit needs `Signed-off-by` (DCO);
-  publish adds it.
-- My mistake: one local C4 run wrote its log to `/tmp/c4-894.log`, outside the harness's
-  roots. Later runs piped to the terminal only. The file is harmless and is left for the
-  harness to reclaim; I did not delete it.
-- No external dependency beyond git and the instance venv was needed.
+Afterwards the worktree's `git diff 2338783` was byte-identical to `patch.diff`, so the
+gate's revert and re-apply left nothing behind.
+
+### Green: patched tree
+
+- `tests.test_flow_continued_line_refresh_guard`: `Ran 44 tests … OK`, with no skips
+  reported.
+- `tests.test_flow_continued_line_refresh` (#893): `Ran 15 tests … OK`.
+- **Both again under `LC_ALL=C LANG=C PYTHONUTF8=0 PYTHONCOERCECLOCALE=0`** (filesystem
+  encoding `ascii`, iteration 10's failing condition): `Ran 59 tests … OK`. Names go back to
+  git as bytes, or as `os.fsdecode` strings that `os.fsencode` turns back into the same
+  bytes, so no `UnicodeEncodeError` is left.
+- **Reader probe** (scratch repo, not shipped). I called `_edits` / `_tree_diff` / `_blobs`
+  directly on an evil merge (3-sided combined entry), a root commit (absent parent via
+  `--root`), a file→symlink type change, a gitlink, and a name holding a tab and a newline.
+  All parsed. `_tree_diff(paths=[])` read nothing.
+- **Full T3 suite, final code** (`engine/scripts/run-suite.sh`, `PDCA_WORKTREE` set, under
+  `timeout 1800`). This ran before a whitespace-only reflow of one paragraph of
+  `docs/07-crosscutting.md`. The docs checks and C4 were re-run after that reflow; no test
+  reads that file.
+  - Driver suite: `Ran 3723 tests … FAILED (failures=1, skipped=4)`.
+  - Root suite: `Ran 52 tests … FAILED (failures=1)`.
+  - In both, the one failure is
+    `test_leaf_workspace_admission … test_publisher_git_check_asks_with_the_environment_the_leaf_gets`
+    (`Lists differ: ['PATH'] != []`).
+  - The root suite's failure is `test_render_then_slice`. It runs the rendered project's
+    suite (`Ran 3723 … failures=1, skipped=28`), and that test is that suite's only failure
+    too.
+- **That failure was there before this patch.** I ran the same driver suite on the
+  unpatched `2338783` before editing: `Ran 3679 tests … FAILED (failures=1, skipped=4)`,
+  the same test, the same `['PATH']` diff.
+  - 3723 − 3679 = 44, exactly the new module, so #893's module and loading it by path did
+    not add or lose any test.
+  - It checks the environment a publisher leaf's `git --version` is asked with, so it
+    depends on this machine's `PATH`. This patch touches neither that test nor the code it
+    checks.
+  - I ran only the driver suite on the base, not the root suite. That the base's
+    `test_render_then_slice` fails the same way is an inference: it runs this same
+    template suite.
+
+## Refuting my own test (forced)
+
+- **(a) Genuine red? Yes.**
+  - With the production hunks actually reverted (`git apply -R` of the production diff),
+    the module goes red: 31 of 44 cases fail (23 assertion failures, 8 `UnicodeDecodeError`
+    in production reads). #893's module goes red on its inverted case.
+  - The 13 cases that stay green are the ones the brief lists green today (v, viii ×2,
+    xii, xvi-c, xvii-c, xviii, xviii-b, xix-a, xix-b, xx), plus the two ASCII
+    conflict-text pins, which are green by design (byte-identical wording).
+  - Re-applying the hunks turns all 44 green.
+- **(b) Production path? Yes.**
+  - In every leg but (viii)–(viii-c) and (xxii), the judged run goes through
+    `flow._drive_and_act` via #893's `_run` (`_drive` / `_again`). That means the real
+    `integrate.fold`, the real `_refresh`, and real git on the `StackFoldGit` fixture (a
+    bare origin, a primary checkout and its integration worktree). Only the build and
+    sign-off leaves, `_publish_bundle` and `gh` are stubbed, as in #893's module. Some
+    histories are set up with a real `integrate.fold` too: `_earlier_fold`, and (xviii)'s
+    continuing fold.
+  - (viii)–(viii-c) and (xxii) call the real `integrate.fold`.
+  - (x) and (xi) change only what the `gh` stub answers for W: merged at `h1`, or HTTP 502.
+  - The spies wrap only existing symbols and call through. (viii-b)'s spy on `_keep_merge`
+    uses `wraps=`; (xvii-b), (xxi) and (xxii) spy on `subprocess.run` (`integrate.subprocess`
+    is that module). The only exceptions are the injected faults.
+  - `_no_bundle_merge` replaces `_keep_merge` with a mock, but only to assert it is never
+    called in (vii); a call would fail the test.
+- **(c) Fixture includes the fault? Yes.**
+  - Each history commits the real fault on the fixture's `main`: the revert, edit, squash,
+    cherry-pick, fast-forward, chmod, gitlink move or deletion, and names committed as raw
+    bytes through `hash-object` / `update-index`.
+  - (xvii-b) asserts its injected exit 128 was hit (`hit` non-empty) on W's recorded
+    `cut_from`.
+  - (xxii) asserts the merge ran and the injected error was raised exactly once
+    (`(len(merged), len(hurt)) == (1, 1)`).
+  - (xxi) asserts the refresh ran once and was kept. The 20 or 200 files are committed on
+    W's branch through `update-index` before the earlier fold, so they are on the line. The
+    red run's growth, 180 names × 11 bytes × 2 listings, shows that.
+  - (x) asserts that W's branch really resolves to the rewritten `h2`
+    (`refs/remotes/origin/fix/W` in the primary checkout, whose refs the fold's worktree
+    shares), and that `h1` is not an ancestor of `h2`.
+  - (xvii-c) really deletes `cut_from` from W's `publish.json`. It asserts there is no
+    `host_ci_base`, that W was not published stacked (`mode` is `new-pr`), and that there is
+    no stack-base record (`publish.read_stack_base` is empty).
+  - The #893 (iii) warning quoted under Interpretations was captured from the patched tree
+    with a scratch probe (in the worktree's ignored scratch dir, not shipped). The probe
+    wraps #893's `_dropped` to print what it returns.
+
+## Interpretations (where the brief left a choice)
+
+- **(ii-b) "the tip D is built on".** Re-run 2 drives E with D's PR closed (iteration 10's
+  `TWICE` batch, `_again`), so the asserted tip `b b b c c b a z` is the one E is built on.
+  The same applies to (iii), (iv), (vi), (vii-a) and (xiv) re-run 2.
+- **(x), (xi) "carried issue_W, issue_X".** W cannot be carried there: its tip is not the
+  judged head, or it has no record. D depends on X alone, so the test asserts
+  `carried issue_X`, as iteration 10 did.
+- **(xvi-d) "a clause for run.sh's mode as well as its lines".** W both adds a line to
+  `run.sh` and sets its executable bit. A mode-only W would have no lines to lose on a
+  delete (and the file is not back to its cut content), so only a W that also adds a line
+  can show both clauses.
+- **(xvii).** "Set up as #893's (iii-b)" is the same move: `main` fast-forwarded to W's own
+  commit, then reverted. It is done on (i)'s 12-line `shared.txt`, because (iii-b)'s
+  one-line `w.txt` has no "other line of the same file" to edit. Batch `[W, X, D]`.
+- **(xviii).** Different batches get different lines (#591), so both folds use batch
+  `[X, W, D]`. The earlier run's fold of `[X]` starts the line at c0. A continuing
+  `integrate.fold(cfg, [x, w], folded_this_run={TARGET: tip}, batch=XWD)` is "the run of
+  `[X, W, D]` that folds W". The test asserts the line was continued (old tip below) and
+  that c1 came in under W's branch.
+- **(xviii-b)** reads "the same history, but main then reverts c1" as *instead of* the `m1`
+  edit. A revert of c1 after `m1 = 2` would not apply.
+- **(xxii)** is driven through `integrate.fold` directly, with `refresh=set()` and
+  `folded_this_run={TARGET: old}`, as the carry calls it through `_fold_lines`
+  (`flow.py:2893-2897`, which calls `integrate.fold` at `:2242-2247`). `flow`
+  would catch the error (`flow.py:66`) and `_run` asserts there is no `Traceback`.
+- **Mode on delete of a bundle-created file.** The rule's "creation sets a mode" plus "a
+  merge that deletes the file loses it" means that a revert deleting a file a bundle
+  created gets a `mode` clause besides `gone` and `cut`. #893's (iii) warning now says, for
+  `w.txt`: "the lines put in w.txt (issue_W) would be gone or changed; the file mode set on
+  w.txt (issue_W) would be lost or changed; w.txt (issue_W) would go back to how
+  origin/main had it …". All of #893's asserted parts are still there. It is what the
+  brief's rule says, if wordy.
+- **ASCII names with a control character, in `_take_in_base` / `_keep_merge` refusals.**
+  They stay byte-identical to today, as the brief requires for ASCII. A newline in such a
+  name is printed raw there, as before.
+  - The refresh's own warning escapes every control character (`_shown`).
+  - The conflict texts C-quote ASCII names as git did.
+
+## Alternatives weighed
+
+- **`_git_stderr` decoding.** I used `os.fsdecode`, which round-trips, as the brief asks
+  ("a decoding that round-trips"). `errors="replace"` would never carry a surrogate into a
+  message. Today its only caller, `_would_be` at `:1023`, puts the text into a plain
+  `IntegrationError` (`:1024-1026`). That error reaches `flow._refuse_unchecked`
+  (`flow.py:409-440`), which writes a refusal record without the error's text and prints
+  the text to stderr only. Stderr's `backslashreplace` cannot raise on a surrogate, so no
+  change was needed.
+- **Explicit `cause=` on `_raw`'s error.** I kept `_out`'s message and `cause` exactly as
+  before. Adding one would change the text `rewritten_carried` / `flow._failure` report for
+  every `_out` failure, outside this scope. The three new parse errors (`_entries`,
+  `_edits`, `_blobs`) do set `cause` (#695's convention), so the refresh's failed-step line
+  does not repeat "check that checkout".
+- **Host reads.** `_owner_tips` asks `merged.merged_head` for an owner whose branch does not
+  resolve, as `_undone_paths` always did. The brief requires part 2's tip "read as
+  `_undone_paths` reads it" (`:2408-2415`). In `_lost_work` it runs whenever the merge
+  changed any file, before anything is judged, because part 2 can add commits that change a
+  file.
+  - **Cost:** at most one `gh pr view` per batch owner whose branch is gone, only on a
+    continued line whose refresh merge changed something.
+  - (vi) pins that no host read happens when the owners' branches exist.
+  - Deferring the read until after part 1 would not stay correct: a fast-forwarded owner's
+    commits are only found through it.
+- **Not done, but noticed.** `_take_in_base` (`:2159-2161`) and `_keep_merge` (`:1814`)
+  still reset only on `IntegrationError`. The brief scopes the any-error reset to the
+  refresh. Their reads are now byte-safe, which removes the decode errors that could reach
+  them.
+
+## Commit-readiness (target repo)
+
+- **Formatter / linter.** The target configures none. `.pre-commit-config.yaml` has
+  `forbid-machine-local-files` and gitleaks only. Every line of the three Python files is
+  ≤ 100 columns, like the rest of `integrate.py`. All three compile (`compile()` on each
+  file's source).
+- **`forbid-machine-local-files`.** Its `files` regex matches none of the four paths. I
+  checked each path against the regex copied from the config.
+- **gitleaks.** I ran both hooks' commands against a temporary index (under the worktree's
+  ignored scratch dir) holding `2338783` plus `patch.diff`, so the scanned blobs are
+  exactly the ones a commit of this patch stages:
+  - hook 1: `gitleaks git --pre-commit --staged --redact --ignore-gitleaks-allow` →
+    `no leaks found`;
+  - hook 2: `git cat-file blob ":0:$f" | gitleaks stdin --no-banner --redact
+    --ignore-gitleaks-allow`, for each of the four files → `no leaks found` ×4.
+  - **Caveats.** The local gitleaks is 8.21.2; the hook pins v8.30.1. There is no
+    `.gitleaks.toml` in the tree, so both use the default rules. I did not run the
+    installed hook wrapper itself (`.git/hooks/pre-commit` → `secret-guard-run` →
+    pre-commit): pre-commit keeps its environments under the home directory, outside the
+    roots this beat may write to.
+- **Patch.** `patch.diff` applies cleanly to `2338783` (`git apply --cached --check` on that
+  temporary index). Each file it produces hashes the same as the worktree's (`git
+  hash-object`).
+
+## State left behind (for the harness)
+
+- **Worktree.** It holds the patch uncommitted, on the detached `2338783`. The new test
+  file is staged as intent-to-add (`git add -N`), so `git diff 2338783` includes it.
+- **Scratch.** Logs, probes and the temporary index are in `render-test-out/pdca-894-scratch/`,
+  which `.gitignore` covers, so they are not in the patch. Nothing was written outside the
+  worktree and this bundle, and nothing was deleted.
+- **Bundle copy.** `test_flow_continued_line_refresh_guard.py` in the bundle is a
+  byte-identical copy of the worktree's test file. It replaces iteration 10's copy.
+- **No push, no PR.** None was opened, and none was marked ready.

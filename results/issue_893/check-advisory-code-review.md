@@ -1,29 +1,30 @@
-# Advisory code review — issue #893 (round 5)
+# Advisory code review — issue_893 (stack-refresh-continued-line-onto-current-base)
 
-Lenses: correctness bugs the patch introduces, and reuse / simplification / efficiency.
-Advisory only; nothing here gates.
+Lenses: correctness bugs the patch introduces, plus reuse, simplification and efficiency. Every citation is on the patched tree at `$PDCA_TARGET`.
 
-## The three round-4 fixes: checked, no defect found
+**Overall:** I found no correctness bug in the production change. `integrate._refresh` (`template/src/pdca_harness/integrate.py:2177-2246`) runs at the point the brief names: after the all-skipped `continue` (`:797-798`) and before the push (`:808-818`). It never runs on a fresh line (`:801-803`). It prints its warning only after a successful push (`:819-820`). It reports the base as put only once pushed (`:821-822`). It re-raises `IntegrationTreeError` and `_LineBroken` (`:2226-2227`), and turns a plain `IntegrationError` into a dropped refresh. It reuses `_in_line`, `_merge`, `_undone_paths`, `_reset_line` and `_removed` and duplicates none of them. With `refresh=None`, the other `fold` callers are unchanged. In the carry, `based` is filled before `red` is read (`template/src/pdca_harness/flow.py:2891-2897`, `:2921-2928`), and its keys match `tgt`.
 
-- `template/src/pdca_harness/integrate.py:909-911` — `kept.said = []` now runs only after the found-line `checkout -B <line> <start_ref>` succeeds. If that checkout fails, the `IntegrationError` leaves `kept.said` holding the refreshed attempt's lines, and `_Kept.stopped` (`integrate.py:449-455`, pushed on `scope` at :880) prints them. `test_a_fold_that_stops_leaving_the_refreshed_line_says_what_it_heard` covers this: it injects the checkout failure and asserts the host-failure line prints exactly once.
-- `template/src/pdca_harness/integrate.py:996-1001` — the "refresh dropped" warning now prints only after a successful push. A refused push (:987-995) raises before it, so `stopped` prints the warning with "stops on an error and pushes nothing". `kept.lines()` already ran at :926, so `heard` stops the lines from printing twice. The idle path (:977-980) warns before its `continue` and never reaches the push, which is correct. `test_a_refused_push_after_a_dropped_refresh_says_the_fold_stops` pins this on the (ii) conflict fixture, and also checks that origin's tip stays at `old`.
-- `template/src/pdca_harness/integrate.py:1879-1885` — when `whose` is empty and every owner's commits were read (`unread` is empty), the warning says the path came from `origin/main` and that deleting the line loses no bundle's work. When an owner could not be read, the warning keeps the revert steps. The docs paragraph (`docs/07-crosscutting.md`, "Known limits of the refresh") now covers delete/rename/revert and says every later refresh is dropped until #894 moves the cut point. Both branches are tested: `test_a_file_the_base_added_then_deleted_is_said_to_come_from_the_base` and `test_a_path_whose_bundle_the_host_cannot_name_keeps_the_revert_steps`.
+**Gate evidence:** T3 failed (`gate-logs/T3-suite.log`) in two tests, and neither traces to this diff:
+- `test_render_and_run.test_render_then_slice` failed on a leaf's `overloaded_error 529`.
+- `test_leaf_workspace_admission…test_publisher_git_check_asks_with_the_environment_the_leaf_gets` failed on a `PATH` difference.
 
-## Correctness lens
+The patch touches neither area. C4, C5, T2 and T4 pass.
 
-I found no new correctness bug in this round's diff. Things I traced and found sound:
+## Findings
 
-- The `_Passes` split (`integrate.py:779-862`) keeps the old loop's behaviour for non-refresh callers. `passes(start_ref, skipped, holds)` writes straight into the caller's dicts, as the old inline loop did.
-- `conflicting` is now recorded even when `clashes is None` (:835-836). It is only read under `clashes is not None` (:939-940) or by `_left_off`, so nothing changes for the wave folds.
-- `_merge` resets the tree on any failure (`integrate.py:2190`), and `_reset_tree` raises `IntegrationTreeError` if that reset fails (:2672-2677). So the conflict and no-path branches of `_refresh_line` leave HEAD at `start_ref` before the passes run, without needing their own `_reset_line`.
-- `refreshed` is keyed `(repo_spec, base)` (:1005), the same key as `folded_this_run`, so `tgt in refreshed` at `flow.py:1966` matches.
-- The dry-run plan line (`integrate.py:719-721` in the patch) is guarded by `refreshed is not None and start != "fresh"`. Only the carry passes `refreshed=set()` (`flow.py:1898`), so wave dry-runs print nothing new.
+- NEEDS-HUMAN [impl] — `template/tests/test_flow_continued_line_refresh.py:443-457` (leg ix) does not test the undo that matters.
+  - **What the test hits:** it mocks `integrate._reset_line` for the whole run on the conflict setup. The only call it reaches is `_refresh`'s reset after a conflict (`integrate.py:2225`). By then `_merge` has already put the tree back itself (`_reset_tree(wt, before)` inside `_merge`), so this second reset is a no-op.
+  - **What is never tested:** the two undos that must actually remove a merge commit are never made to fail:
+    - the reset after a clean merge that `_undone_paths` judged a removal (`:2225`, reached with `rc == 0`);
+    - the reset when `_undone_paths` raises (`:2221`).
+  - **Weak assertion:** `reset.assert_called()` (`:450`) only proves that some `_reset_line` call happened, not that it was the refresh's.
+  - **Fragile:** dropping the redundant post-conflict reset, a natural simplification, would make this leg fail even though production behaviour would not change.
+  - **Suggested fix:** drive (ix) on the (iii) removal setup (`_w_reverted_on_main`) and assert the mock's call arguments (`merged_in == "origin/main"`).
+- NEEDS-HUMAN [impl] — The "a git step failed" drop has no test: `integrate.py:2228-2230` (a plain `IntegrationError` from `_rev`, `_in_line` or `_undone_paths`) and `:2245-2246` (`_merge` with rc≠0 and no conflicting path). Brief Cases (3) list this as a dropped refresh whose warning names the error. One leg would pin both the drop and the wording, for example with `integrate._undone_paths` mocked to raise `IntegrationError`.
+- NEEDS-HUMAN [impl] — The warning can give the same step twice: `integrate.py:2229` wraps `exc.cause` and then appends "; check that checkout, then re-run." Errors from `_undone_paths`/`_cut_point` come through `_out` (`integrate.py`, `def _out`), which sets no `cause=`. So `cause` is the whole message, which already ends "a git step failed: check that checkout, then re-run", and the line reads "a git step failed (… a git step failed: check that checkout, then re-run); check that checkout, then re-run." This is P3 wording only. A fix could pass a short `cause=` from `_out`, though `_out` is shared, or trim the step from `cause` in `_refresh`.
+- NEEDS-HUMAN [impl] — No test pins the reworded #626 `after` sentence (`template/src/pdca_harness/flow.py:1429-1433`). It is still reached from the `stale` and `reruns` branches (`:1443-1466`). The patch removed the only assertion that read it: `"starts from main, which has the merge commit"`, which was in the old `_assert_older_line_is_named` in `test_stack_squash_merge.py`. The surviving `reruns` assertion stops at "for that merge". This is the one hold text the brief changes that is now unpinned. One `assertIn` on "merges main into it before wave 0; only if it reports that refresh dropped" would pin it.
+- Simplification (P3, no action required) — The post-conflict `_reset_line` at `integrate.py:2225` repeats the reset `_merge` already made. It is harmless, and it does check that HEAD is back at `before`, so I'm noting it rather than asking for removal. If it stays, a one-line comment saying it re-checks the tip would explain why it is there. That would also explain why leg (ix) depends on it (see the first finding).
 
-## Reuse / simplification lens (minor, no action needed this round)
-
-- `template/src/pdca_harness/integrate.py:1936-1940` — `_last_changed` repeats the cut-point and `skip` setup that `_undone_paths` does at `integrate.py:2094-2103` (`_cut_point`, `since`, then the base's first-parent `rev-list` joined with `chain`). A small helper that returns `(cut, since, skip)` would let both share it. Optional: it is about six lines, and the sign-off asked to keep the patch small.
-- `template/src/pdca_harness/integrate.py:875-926` — the two-attempt block is dense: about 50 lines, with `on`, `on_said`, `on_tip`, `kept.said` swaps and three `checkout -B` sites. The sign-off asked to keep the design, so I am not proposing a restructure. It is the part a later change is most likely to break. The tests that pin each branch (`test_a_fold_that_stops_*`, `test_a_gone_branch_is_reported_once_*`, (iv)/(iv-b)/(iv-c)) are what protect it.
-
-No NEEDS-HUMAN items from this lens. The diff is clean on both lenses, apart from the two optional notes above.
+Nothing else to report. I found no partial-state, persistence-order or lock regressions: the refresh runs under the fold's lock in the same tree, and nothing is written before the push.
 
 <!-- pdca:leaf-complete -->
