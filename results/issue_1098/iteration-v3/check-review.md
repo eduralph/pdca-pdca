@@ -1,0 +1,5 @@
+# Advisory review — SKIPPED (builder-declared external dependency confirmed, #341)
+
+The builder declared an unmet external dependency in build-notes.md and the claim was CONFIRMED deterministically (the named [[doctor.checks]] row's detect cmd exited non-zero), so the Check beat was not spent adjudicating a patch already stated to be unverifiable. Gates are recorded N/A; no reviewer or adversary ran. The bundle is resumable.
+
+- NEEDS-HUMAN — External dependency `clean-ci-runner` confirmed absent (detect cmd `cd ../pdca-harness/template && PYTHONPATH=src timeout 300 python3 -m unittest tests.test_leaf_workspace_admission.PublisherLeafEnvironment.test_publisher_git_check_asks_with_the_environment_the_leaf_gets` exited 1). Install hint: this host fails the claude publisher PATH check on the target's own main, so T3 here can show parity but never a clean run; take T3 parity from CI (the draft PR's checks) or from a host where this test passes on base. Provide it and answer iterate-do to resume the full Do+Check band, or discontinue at sign-off.

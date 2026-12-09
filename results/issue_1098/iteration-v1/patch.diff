@@ -1,0 +1,683 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index 1753ee8..3f145d7 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -904,9 +904,11 @@ and #1054) moves the claude builder out of the instance root, into its output di
+ under a seeded sandbox
+ ([Where the claude builder runs](#where-the-claude-builder-runs-issue-1054)). #1031 stops
+ granting the codex builder its bundle and reads its confinement from its argv
+-([How the codex builder is confined](#how-the-codex-builder-is-confined-issue-1031)). Until
+-the last part lands — #1032 (gemini) — count a builder as confined only when its sandbox
+-is on:
++([How the codex builder is confined](#how-the-codex-builder-is-confined-issue-1031)). The
++last part, #1032 (gemini), lands as #1098, which reads the gemini builder's sandbox switch
++from its argv and holds it on in its environment
++([Where the gemini builder runs](#where-the-gemini-builder-runs-issue-1098)), and #1099.
++Until it has landed, count a builder as confined only when its sandbox is on:
+ 
+ - An unconfined builder can still write into the bundle. The checks above are the guard.
+ - An unconfined builder can write a forged set (a `patch.diff`, `check-gates.json`, an
+@@ -1121,6 +1123,65 @@ probe found. It is not every string a later codex might accept.
+   profile it selects) widens codex with no argv at all, and is not read.
+ - Feature toggles (`--enable` / `--disable`, `-c features.*`) are not screened.
+ 
++### Where the gemini builder runs (issue #1098)
++
++A gemini builder (gemini-cli) runs in the tree it edits (its cwd), under gemini-cli's own
++sandbox. The driver grants it (`--include-directories`) its bundle, where its brief is, and
++its output directory, as before (#230).
++
++**Its argv.** Whether it starts its sandbox is read from the argv it is spawned with,
++composed by the one function the spawn uses, `[families.gemini]` overrides included. It is
++read as gemini-cli v0.73.0's parser (yargs) reads its boolean `-s` / `--sandbox`: the last
++word that sets it decides. `-s`, `--sandbox`, `--sandbox=true`, `-s true`, the alias's long
++form `--s`, or `-s` in a run of one-letter flags (`-ys`) switch it on. `--no-sandbox`,
++`--no-s`, `--sandbox=false` (or any value but `true`) and `-s false` switch it off. So
++`--no-sandbox -s` is on and `-s --no-sandbox` is off. Words after a `--` are not options. A
++word the driver cannot read as on or off (`-s=false`, `-s5`) counts against confinement
++wherever it stands. With no word that switches the sandbox on, or with an off that wins,
++the Do prints its one `ran unconfined` line, naming gemini and what it read. It warns; it
++does not block the launch.
++
++**Its environment.** gemini-cli reads two variables over its argv:
++
++- a non-empty `SANDBOX` makes it start no sandbox at all, whatever its argv says (it takes
++  it to mean it already runs in one);
++- `GEMINI_SANDBOX`, lower-cased and trimmed, overrides `-s`: `0`, `false` or empty switch
++  the sandbox off; `1`, `true` or a backend (`docker`, `podman`, `sandbox-exec`, `runsc`,
++  `lxc`, `windows-native`) switch it on.
++
++It also loads one `.env` (from its cwd, an ancestor, or `$HOME`), which sets a key only when
++the environment does not already have it. That test is for presence, not truth (`if
++(!Object.hasOwn(process.env, key))`, `packages/cli/src/config/settings.ts:789`), so a key
++held present, even empty, is never set from a `.env`, while a dropped one would be.
++
++So when the argv switches the sandbox on, the driver launches the builder with `SANDBOX`
++present and empty, and with `GEMINI_SANDBOX` present and switching it on: the inherited
++value when it already does (`docker` is kept), else `true`. Neither the inherited
++environment nor any `.env` can then switch the sandbox off. The driver reads no `.env`. When
++the argv does not switch the sandbox on, the driver changes neither variable: an operator's
++`--no-sandbox` may be there because the host has no container runtime, and it stands.
++
++A sandbox gemini-cli starts re-launches it with a `SANDBOX` of its own (`sandbox-exec`, or the
++container's name), so the empty one never reaches that child.
++
++Where a variable's name is read in any case (Windows, known by a `PATHEXT` in the driver's
++environment, so a Cygwin or MSYS2 Python counts too), `sandbox` and `gemini_sandbox` are the
++same variables, and are handled as the capitalised ones. On Linux and macOS they are other
++variables, which gemini-cli does not read, and are left alone.
++
++**What it does not cover.**
++
++- The rules above are gemini-cli v0.73.0's: the `.env` presence test
++  (`settings.ts:789`) and its setting `GEMINI_SANDBOX=true` itself under `-s`
++  (`packages/cli/src/config/config.ts:680-682`). Another version may read either otherwise.
++- The lane is cleaned without `-x`, so an ignored file, a `.env` among them, stays in it from
++  one Do to the next. Holding both variables present is what keeps such a `.env` from
++  switching the sandbox off.
++- Whether a native Windows launch keeps a `SANDBOX` with an empty value is not verified:
++  there is no native Windows run, as for the publisher's Windows lookups.
++- The bundle grant stays, gemini gets no `TMPDIR` of its own, and an operator's
++  `--include-directories` is not read for what it widens.
++
+ ### What Do produces
+ 
+ Three artifacts, which the builder writes into its output directory and the driver
+diff --git a/template/src/pdca_harness/families.py b/template/src/pdca_harness/families.py
+index ef04756..59e6d0f 100644
+--- a/template/src/pdca_harness/families.py
++++ b/template/src/pdca_harness/families.py
+@@ -413,6 +413,98 @@ def codex_dirs(argv: list[str] | tuple[str, ...]) -> list[tuple[str, str]]:
+     return [(n, v) for n, v in codex_options(argv) if n in CODEX_DIR_OPTIONS and v]
+ 
+ 
++# ----------------------------------------------------------------------------
++# The gemini Do builder's sandbox switch, read from the argv it is launched with (#1098).
++# gemini-cli v0.73.0 declares `--sandbox`, alias `-s`, `type: 'boolean'`
++# (packages/cli/src/config/config.ts:337-341), which yargs parses: a boolean keeps the LAST
++# value it is given (`--no-sandbox -s` is on, `-s --no-sandbox` off), takes a `true` / `false`
++# that follows it as its value (`-s false`), and reads `--sandbox=v` as on only when `v` is
++# `true`. The alias has a long form too (`--s`, `--no-s`), and `-s` may stand in a run of
++# one-letter flags (`-ys`). What follows a `--` is positional.
++# ----------------------------------------------------------------------------
++#: The long spellings that switch gemini's sandbox on (given a value: to that value), and off.
++_GEMINI_SANDBOX_ON = ("--sandbox", "--s")
++_GEMINI_SANDBOX_OFF = ("--no-sandbox", "--no-s")
++#: The words yargs takes as a boolean's value when they follow it.
++_YARGS_BOOLS = ("true", "false")
++#: What JavaScript's ``String.prototype.trim`` strips, as gemini-cli trims ``GEMINI_SANDBOX``:
++#: its white space (``\t``, ``\v``, ``\f``, every Zs space, U+FEFF) and its line ends.
++_JS_TRIM = ("\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007"
++            "\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff")
++#: The values of ``GEMINI_SANDBOX`` that gemini-cli v0.73.0 reads, lower-cased and trimmed, as
++#: switching its sandbox on (``getSandboxCommand`` and ``VALID_SANDBOX_COMMANDS``,
++#: packages/cli/src/config/sandboxConfig.ts:47-57). ``0``, ``false`` or an empty one switch it
++#: off; any other value stops gemini-cli with an error.
++GEMINI_SANDBOX_ON_VALUES = frozenset({"1", "true", "docker", "podman", "sandbox-exec", "runsc",
++                                      "lxc", "windows-native"})
++
++
++def gemini_sandbox_env_on(value: str) -> bool:
++    """Whether gemini-cli reads ``GEMINI_SANDBOX=value`` as switching its sandbox on: lower-cased,
++    then trimmed as JavaScript trims, it is one of :data:`GEMINI_SANDBOX_ON_VALUES`."""
++    return value.lower().strip(_JS_TRIM) in GEMINI_SANDBOX_ON_VALUES
++
++
++def gemini_shown(word: str) -> str:
++    """``word`` as a reason shows it: as written, or JSON-quoted when it holds a character that
++    does not print (a line end), so the reason stays on its one line."""
++    return word if word.isprintable() else json.dumps(word)
++
++
++def gemini_argv_unconfined(argv: list[str] | tuple[str, ...]) -> str:
++    """Why gemini-cli, launched with ``argv``, does not switch its sandbox on, or ``""`` (#1098).
++
++    Read as yargs reads it (see above), up to a ``--``: the last word that sets the sandbox
++    decides. ``-s`` / ``--sandbox`` / ``--s``, alone or followed by ``true``, ``--sandbox=true``,
++    or ``-s`` in a run of letters only (``-ys``) switch it on; ``--no-sandbox`` / ``--no-s``,
++    ``-s false``, ``--sandbox=`` anything but ``true`` switch it off. A word with ``s`` in a
++    run of one-letter flags that holds anything but letters (``-s=false``, ``-s5``), or a
++    ``--no-sandbox=…``, is not read: it counts against confinement wherever it stands."""
++    on = False
++    last: str | None = None   # the last word that set the sandbox, as written
++    unread: list[str] = []
++    words = [str(w) for w in argv]
++    i = 0
++    while i < len(words):
++        w = words[i]
++        i += 1
++        if w == "--":
++            break
++        name, eq, value = w.partition("=")
++        if name in _GEMINI_SANDBOX_OFF:
++            if eq:
++                unread.append(w)
++            else:
++                on, last = False, w
++            continue
++        if name in _GEMINI_SANDBOX_ON:
++            if not eq and i < len(words) and words[i] in _YARGS_BOOLS:
++                value, eq, i = words[i], "=", i + 1
++                w = f"{w} {value}"
++            on, last = (not eq or value == "true"), w
++            continue
++        letters = w[1:]
++        if not w.startswith("-") or w.startswith("--") or "s" not in letters:
++            continue
++        if not (letters.isascii() and letters.isalpha()):
++            unread.append(w)
++            continue
++        on = True
++        if letters.endswith("s") and i < len(words) and words[i] in _YARGS_BOOLS:
++            on, w, i = words[i] == "true", f"{w} {words[i]}", i + 1
++        last = w
++    why = []
++    if last is None:
++        why.append("carries no `-s` / `--sandbox`, so gemini-cli starts no sandbox")
++    elif not on:
++        why.append(f"switches the sandbox off with `{gemini_shown(last)}`, the last word that "
++                   "sets it")
++    if unread:
++        why.append(f"carries {', '.join(f'`{gemini_shown(w)}`' for w in dict.fromkeys(unread))}, "
++                   "which the driver cannot read as switching the sandbox on or off")
++    return "; ".join(why)
++
++
+ def strip_frontmatter(text: str) -> str:
+     """The body of an agent definition file, minus its YAML frontmatter block.
+ 
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 87c3bb6..d4a8d97 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -209,8 +209,8 @@ def _spawn_argv(cfg: Config | None, leaf: LeafConfig, profile: families.FamilyPr
+     mapping (:func:`_mapped_argv`), the caller's ``extra_argv``, then the stream flags when it
+     runs on its stream (:func:`_stream_on`) or, for an interactive leaf, its family's seed
+     separator. A memory bound's wrapper goes in front of it, the seed after it. The one
+-    composition, for the spawn and for the codex builder's screen of what it spawns (#1031),
+-    so the two cannot read different argvs."""
++    composition, for the spawn and for the codex and gemini builders' screens of what they
++    spawn (#1031, #1098), so the two cannot read different argvs."""
+     argv = list(leaf.argv) + _role_argv(cfg, leaf, profile)
+     argv += _mapped_argv(leaf, profile, argv)
+     argv += list(extra_argv or [])
+@@ -4909,6 +4909,7 @@ class _Launch(NamedTuple):
+                                                # a codex argv was read on (#1031); None: its own
+     seed: _Seed | None = None                  # what the driver seeded in its output directory
+     tmp: Path | None = None                    # its TMPDIR, removed once it stops (#1031)
++    drop_env: tuple[str, ...] = ()             # what it must not inherit (#1098)
+ 
+ 
+ def _claude_builder(profile: families.FamilyProfile) -> bool:
+@@ -5732,8 +5733,11 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
+       commit writes of the tree's git dirs, never the bundle (#1031, :func:`_codex_launch`);
+       the temp roots are taken out of its sandbox, its ``TMPDIR`` is made in its output
+       directory (``env``), and the argv it is spawned with is read for its confinement.
++    * gemini: in the tree it edits (#136, #1029), granted its bundle and its output directory
++      (#230); the argv it is spawned with is read for its sandbox switch, and under one that
++      switches it on, ``env`` holds that sandbox on (#1098, :func:`_gemini_launch`).
+     * any other family: in the tree it edits (#136, #1029), as before; one with a grounding
+-      flag (gemini) is granted its output directory beside the bundle (#230)."""
++      flag is granted its output directory beside the bundle (#230)."""
+     if _claude_builder(profile):
+         sandboxed = _builder_sandboxed(cfg, profile)
+         gits, seeded = _seed_claude_builder(d, cfg, staging, edit_root, links,
+@@ -5786,13 +5790,16 @@ def _builder_launch(d: Path, cfg: Config, builder: LeafConfig,
+         return _Launch(staging, [flag, str(edit_root)] if flag else [], unconfined, None)
+     if profile.name == "codex":
+         return _codex_launch(d, cfg, builder, profile, staging, edit_root, links, env)
+-    # Other command builders (gemini, a local agentic CLI) have no cwd-walking agent machinery,
++    if profile.name == "gemini":
++        return _gemini_launch(d, cfg, builder, profile, staging, edit_root, env)
++    # Other command builders (a local agentic CLI) have no cwd-walking agent machinery,
+     # so they are confined by running *in* the tree they edit (cwd): the worktree, or with no
+     # worktree the target checkout — never the harness root, where nothing stops them writing
+     # a bundle (#136, #1029). A sandboxing family can only write cwd + roots granted with its
+     # grounding flag, so the bundle dir, where brief.md is, stays an extra root (#230) beside
+     # the output directory; a family with no grounding flag (generic) is unsandboxed and
+-    # reaches both anyway. A codex builder no longer gets the bundle (#1031, above).
++    # reaches both anyway. A codex builder no longer gets the bundle (#1031, above); a gemini
++    # builder keeps it (#1098, above).
+     return _Launch(edit_root, [flag, str(d), flag, str(staging)] if flag else [], unconfined,
+                    None)
+ 
+@@ -5898,6 +5905,81 @@ def _codex_unconfined(d: Path, cfg: Config, spawned: list[str], staging: Path,
+     return f"the codex builder's argv {found}" if found else ""
+ 
+ 
++def _gemini_launch(d: Path, cfg: Config, builder: LeafConfig,
++                   profile: families.FamilyProfile, staging: Path, edit_root: Path,
++                   env: dict) -> _Launch:
++    """How a gemini Do builder runs (#1098): in the tree it edits (#136, #1029), granted
++    (``--include-directories``) its bundle, where its brief is, and its output directory
++    ``staging`` (#230). Whether it starts its sandbox is read from the argv it is spawned with,
++    composed by the one composition :func:`_invoke` spawns (:func:`_spawn_argv`) from this
++    ``extra`` argv, :data:`_BUILDER_STREAM` and this ``profile``, which it spawns on
++    (:func:`families.gemini_argv_unconfined`). One that does not switch it on, or switches it
++    off last, launches with ``env`` as it is, so an operator's ``--no-sandbox`` stands, and the
++    Do says it ran unconfined. One that switches it on launches with the sandbox held on in its
++    environment (:func:`_gemini_sandbox_env`), since gemini-cli v0.73.0 reads its environment
++    over its argv: a non-empty ``SANDBOX`` starts no sandbox at all (gemini.tsx:706,
++    sandboxConfig.ts:47-49), and ``GEMINI_SANDBOX`` overrides ``-s`` (sandboxConfig.ts:51-57)."""
++    flag = profile.grounding_flag
++    extra = [flag, str(d), flag, str(staging)] if flag else []
++    spawned = _spawn_argv(cfg, builder, profile, extra_argv=extra, stream_json=_BUILDER_STREAM)
++    why = families.gemini_argv_unconfined(spawned)
++    if why:
++        return _Launch(edit_root, extra, f"the gemini builder's argv {why}", profile)
++    return _Launch(edit_root, extra, "", profile, drop_env=_gemini_sandbox_env(env))
++
++
++def _env_names_any_case() -> bool:
++    """Whether the builder's environment reads a variable's name in any case: on Windows, known
++    as :func:`_publisher_gits` knows it, by a ``PATHEXT`` in this process's environment, which
++    the builder inherits (Windows always sets one, and a Cygwin or MSYS2 Python, which calls
++    itself POSIX but launches a Windows binary, keeps it), or by ``os.name``. A POSIX
++    environment keeps a name's case. The tests drive the Windows reading on a POSIX host by a
++    Windows ``PATHEXT``; the ``os.name == "nt"`` branch has no native Windows run behind it."""
++    return os.name == "nt" or bool(os.environ.get("PATHEXT"))
++
++
++def _gemini_sandbox_env(env: dict) -> tuple[str, ...]:
++    """Hold a gemini builder's sandbox on in the environment it starts with (#1098), whose
++    argv switches it on: ``env`` (the launch's overlay) is changed, and what it must not
++    inherit is returned (its ``drop_env``).
++
++    * ``SANDBOX`` is held present and empty. gemini-cli reads it only for truth, so an empty
++      one starts the sandbox, and a ``.env`` gemini-cli loads (the lane's, an ancestor's,
++      ``$HOME``'s) sets a key only where the environment lacks it (``if
++      (!Object.hasOwn(process.env, key))``, settings.ts:789), so none can set it. Dropping
++      it would let a ``.env`` fill it.
++    * ``GEMINI_SANDBOX`` is kept when the value the builder would inherit switches the sandbox
++      on as gemini-cli reads it (:func:`families.gemini_sandbox_env_on`: ``docker`` and the
++      other backends, ``true``, ``1``), and otherwise set to ``true``: present, so no ``.env``
++      sets it either.
++
++    Where the environment reads a name in any case (:func:`_env_names_any_case`), each key is
++    every name that folds to it: one in another case is taken out of ``env`` and dropped, so
++    the builder holds the key once, in capitals. Elsewhere a name in another case is another
++    variable, which gemini-cli does not read, and is left alone."""
++    any_case = _env_names_any_case()
++    effective = {**os.environ, **env}
++    drop: list[str] = []
++
++    def held(key: str) -> list[str]:
++        return [k for k in effective
++                if (k.casefold() == key.casefold() if any_case else k == key)]
++
++    def only(key: str, value: str) -> None:
++        for k in held(key):
++            if k != key:
++                env.pop(k, None)
++                if k in os.environ:
++                    drop.append(k)
++        env[key] = value
++
++    only("SANDBOX", "")
++    switch = held("GEMINI_SANDBOX")
++    if not switch or not all(families.gemini_sandbox_env_on(effective[k]) for k in switch):
++        only("GEMINI_SANDBOX", "true")
++    return tuple(drop)
++
++
+ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
+                    lane: tuple[Path, str] | None = None, *,
+                    settle: bool = True) -> tuple[list[Path], list[Path]]:
+@@ -6278,11 +6360,12 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
+                 error_log=d / BUILD_ERROR_LOG,
+                 label=f"Do {d.name}",
+                 status=lambda: progress.bundle_activity(out, ("patch.diff", "build-notes.md")),
+-                # Tier 3: show the builder's live tool-use. The codex screen composed its argv
+-                # from this same value (`_codex_launch`, #1031).
++                # Tier 3: show the builder's live tool-use. The codex and gemini screens
++                # composed their argv from this same value (`_codex_launch`, #1031;
++                # `_gemini_launch`, #1098).
+                 stream_json=_BUILDER_STREAM,
+                 env=env, extra_argv=launch.extra or None, cfg=cfg,
+-                profile=launch.profile, on_spawn=started,
++                profile=launch.profile, on_spawn=started, drop_env=launch.drop_env,
+             )
+         finally:
+             # The builder has stopped, however it ended: before the driver runs git again
+diff --git a/template/tests/test_builder_sandbox_gemini.py b/template/tests/test_builder_sandbox_gemini.py
+new file mode 100644
+index 0000000..91d5ec6
+--- /dev/null
++++ b/template/tests/test_builder_sandbox_gemini.py
+@@ -0,0 +1,336 @@
++"""The gemini Do builder's sandbox switch: read from its argv, held on in its environment (#1098).
++
++Before: a gemini builder's argv was never read (`_unconfined_why` returned "" for gemini), so
++an argv with no `-s` / `--sandbox`, or one that switched it off, launched without a word. Its
++launch env was only an overlay on the driver's own, so an inherited `SANDBOX=1` or
++`GEMINI_SANDBOX=false` switched gemini-cli's sandbox off under a `-s` argv, and so did a `.env`
++gemini-cli loads, which fills any key the environment lacks. Now:
++
++* the argv read is the one `_invoke` spawns, `[families.gemini]` overrides included, as
++  yargs reads it (the last word that sets the sandbox decides). With no sandbox-on, or with an
++  off that wins, the Do prints its one "ran unconfined" line naming gemini, and the env is not
++  forced on;
++* under an argv that switches it on, the effective env holds `SANDBOX` present and empty and
++  `GEMINI_SANDBOX` present and enabling (`docker` and the like kept), so neither the inherited
++  environment nor a `.env` can switch the sandbox off. On a Windows-like host (a `PATHEXT`), a
++  name in another case is the same variable and is handled too.
++
++What gemini-cli reads is modelled, never run: a key's value in the effective env when the key
++is present (even if empty), else the value a `.env` would supply. No `.env` is written or read.
++
++Offline fixture (the brief's): a temp instance beside a local git target, `driver.advance`
++from PLANNED in a lane, `HOME` at a temp dir, the builder faked by monkeypatching
++`leaves._invoke_leaf_resilient` (it records `workdir`, `extra_argv`, `env`, `drop_env`,
++`profile` and a call count). Only symbols on `main` are imported, so with the production change
++reverted every red cell loads and fails on an assertion; the argv-on cells, the `docker` cell
++and the no-`PATHEXT` lower-case control are green either way (guards).
++
++Run from the template root:  PYTHONPATH=src python3 -m unittest tests.test_builder_sandbox_gemini
++"""
++
++from __future__ import annotations
++
++import io
++import os
++import shutil
++import subprocess as sp
++import tempfile
++import unittest
++from contextlib import redirect_stderr, redirect_stdout
++from pathlib import Path
++from unittest import mock
++
++from pdca_harness import driver, leaves, state
++from pdca_harness.config import Config, LeafConfig
++from pdca_harness.leaves import _leaf_env
++
++TEMPLATE = Path(__file__).resolve().parents[1]
++DOCS = TEMPLATE.parent / "docs"
++OUT_ENV = "PDCA_DO_OUTPUT"
++TEST_FILE = "tests/test_x.py"
++CONFINED = ["gemini", "-s"]
++#: A `PATHEXT` as Windows sets it, by which the driver knows a Windows-like host, as
++#: `_publisher_gits` does.
++WINDOWS_PATHEXT = ".COM;.EXE;.BAT;.CMD"
++#: The keys taken out of this process's environment before every cell.
++CLEARED = ("GEMINI_SANDBOX", "SANDBOX", "gemini_sandbox", "sandbox", "PATHEXT")
++
++
++def gemini_reads(effective: dict[str, str], dotenv: dict[str, str], key: str) -> str:
++    """What gemini-cli v0.73.0 reads for ``key``: the effective env's value when the key is
++    present, even empty, else what a `.env` supplies. Its loader sets a `.env` key only
++    ``if (!Object.hasOwn(process.env, key))`` (packages/cli/src/config/settings.ts:789): a
++    presence test, not a truth test."""
++    return effective[key] if key in effective else dotenv.get(key, "")
++
++
++def gemini_enabling(value: str) -> bool:
++    """Whether gemini-cli reads ``GEMINI_SANDBOX=value`` as switching its sandbox on
++    (sandboxConfig.ts:47-57, v0.73.0): lower-cased and trimmed, ``1``, ``true`` or a backend."""
++    return value.lower().strip() in {"1", "true", "docker", "podman", "sandbox-exec", "runsc",
++                                     "lxc", "windows-native"}
++
++
++def _cfg(root: Path, builder: LeafConfig) -> Config:
++    return Config(
++        root=root,
++        bundle_root=root / "results",
++        process_dir=root / "process",
++        templates_dir=root / "templates",
++        default_branch="main",
++        tracker_system="github",
++        tracker_url="",
++        issue_id_example="1",
++        builder=builder,
++        reviewer=LeafConfig(mode="stub", family="gemini"),
++        base_remote="origin",
++    )
++
++
++def _real(p) -> Path:
++    return Path(os.path.realpath(p))
++
++
++def _stage(dest: Path) -> None:
++    (dest / "patch.diff").write_text("--- a/f\n+++ b/f\n@@ staged @@\n", encoding="utf-8")
++    (dest / "build-notes.md").write_text("# notes\n", encoding="utf-8")
++    (dest / TEST_FILE).parent.mkdir(parents=True, exist_ok=True)
++    (dest / TEST_FILE).write_text("def test_x():\n    assert True\n", encoding="utf-8")
++
++
++class _Fake:
++    """`leaves._invoke_leaf_resilient`, faked: one builder run. Records what it was launched
++    with, and the effective env it would start the builder with (`_leaf_env` of the overlay
++    and `drop_env`, under this process's environment at launch); asks for the first prompt,
++    stages the outputs into ``$PDCA_DO_OUTPUT`` and exits 0. ``calls`` is the call count."""
++
++    def __init__(self) -> None:
++        self.calls: list[dict] = []
++
++    def __call__(self, leaf, workdir, prompt, **kw):
++        env = dict(kw.get("env") or {})
++        drop = tuple(kw.get("drop_env", ()) or ())
++        self.calls.append({"workdir": _real(workdir), "extra": list(kw.get("extra_argv") or []),
++                           "env": env, "drop_env": drop, "profile": kw.get("profile"),
++                           "effective": _leaf_env(env, drop) or dict(os.environ)})
++        if callable(prompt):
++            prompt(1)
++        out = env.get(OUT_ENV)
++        if out:
++            _stage(Path(out))
++        return None
++
++
++class _Lane(unittest.TestCase):
++    """A temp instance root beside a local git target; one PLANNED bundle per Do, advanced by
++    `driver.advance` in a lane worktree (`<tmp>/checkout.pdca-wt`), with `HOME` at
++    `<tmp>/home`."""
++
++    def setUp(self) -> None:
++        self.tmp = _real(tempfile.mkdtemp())
++        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
++        self.root = self.tmp / "instance"
++        self.root.mkdir()
++        self.home = self.tmp / "home"
++        self.home.mkdir()
++        self.primary = self.tmp / "checkout"
++        origin = self.tmp / "origin.git"
++        sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
++        sp.run(["git", "clone", "-q", str(origin), str(self.primary)], check=True,
++               capture_output=True)
++        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
++                     ("config", "commit.gpgsign", "false")):
++            self._git(*args)
++        (self.primary / "f").write_text("base\n", encoding="utf-8")
++        self._git("add", "-A")
++        self._git("commit", "-q", "-m", "base")
++        self._git("branch", "-M", "main")
++        self._git("push", "-q", "-u", "origin", "main")
++        self.wt = self.tmp / "checkout.pdca-wt"
++        self.n = 0
++
++    def _git(self, *a: str) -> str:
++        return sp.run(["git", "-C", str(self.primary), *a], check=True, capture_output=True,
++                      text=True).stdout
++
++    def _setup(self, argv: list[str], *, effort: str = "",
++               overrides: dict | None = None) -> Path:
++        """A config for a gemini command builder with ``argv``, and a fresh PLANNED bundle."""
++        self.cfg = _cfg(self.root, LeafConfig(mode="command", family="gemini", argv=list(argv),
++                                              effort=effort))
++        self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
++        if overrides:
++            self.cfg.families = overrides
++        self.n += 1
++        d = self.cfg.bundle(f"GM{self.n}")
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text(
++            "- **Slug:** sandbox\n- **Repo + branch target:** org/repo @ main\n"
++            f"- **Test file:** {TEST_FILE}\n", encoding="utf-8")
++        return d
++
++    def _launch(self, argv: list[str], *, environ: dict | None = None,
++                **kw) -> tuple[dict, str]:
++        """One Do of a gemini builder with ``argv``, under ``environ`` laid over this process's
++        environment (the sandbox keys, in either case, and ``PATHEXT`` taken out first; ``HOME``
++        at the temp home): its launch record and its stderr."""
++        d = self._setup(argv, **kw)
++        fake = _Fake()
++        err, raised = io.StringIO(), None
++        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
++            for key in CLEARED:
++                os.environ.pop(key, None)
++            os.environ.update(environ or {})
++            with mock.patch.object(leaves, "_invoke_leaf_resilient", fake), \
++                    mock.patch.object(leaves.time, "sleep"), \
++                    redirect_stderr(err), redirect_stdout(io.StringIO()):
++                self.assertEqual(state.state(d), state.PLANNED)
++                try:
++                    driver.advance(d, self.cfg)
++                except Exception as exc:  # noqa: BLE001 — reported below
++                    raised = exc
++        self.assertEqual(len(fake.calls), 1,
++                         f"the builder was not launched once: {raised!r}\n{err.getvalue()}")
++        rec = fake.calls[0]
++        self.assertEqual(rec["workdir"], _real(self.wt))
++        return rec, err.getvalue()
++
++    @staticmethod
++    def _unconfined_lines(err: str) -> list[str]:
++        return [ln for ln in err.splitlines() if "ran unconfined" in ln and "gemini" in ln]
++
++    def _assert_line(self, err: str) -> str:
++        lines = self._unconfined_lines(err)
++        self.assertEqual(len(lines), 1, err)
++        return lines[0]
++
++    def _assert_no_line(self, err: str) -> None:
++        self.assertEqual(self._unconfined_lines(err), [], err)
++
++
++#: Argvs that switch gemini's sandbox on, as yargs reads them (config.ts:337-341).
++ON = (CONFINED, ["gemini", "--sandbox"], ["gemini", "--sandbox=true"],
++      ["gemini", "--no-sandbox", "-s"], ["gemini", "--sandbox=false", "--sandbox"],
++      ["gemini", "-ys"], ["gemini", "--s"], ["gemini", "-s", "true"])
++#: Argvs that leave it off: no sandbox-on, an explicit off, or an off after an on.
++OFF = (["gemini"], ["gemini", "--yolo"], ["gemini", "--no-sandbox"],
++       ["gemini", "--sandbox=false"], ["gemini", "-s", "--no-sandbox"],
++       ["gemini", "--sandbox", "--sandbox=false"], ["gemini", "-s", "false"],
++       ["gemini", "--no-s"], ["gemini", "--", "-s"])
++
++
++class GeminiArgv(_Lane):
++    def test_an_argv_that_switches_the_sandbox_on_prints_no_line(self) -> None:
++        # Guard: green before and after (a reverted `_unconfined_why` prints nothing for gemini).
++        for argv in ON:
++            with self.subTest(argv=argv):
++                _rec, err = self._launch(argv)
++                self._assert_no_line(err)
++
++    def test_an_argv_without_the_sandbox_or_switching_it_off_prints_the_line(self) -> None:
++        for argv in OFF:
++            with self.subTest(argv=argv):
++                rec, err = self._launch(argv)
++                self._assert_line(err)
++                # An explicit off is respected: the driver forces nothing on behind it.
++                self.assertNotIn("GEMINI_SANDBOX", rec["effective"])
++                self.assertNotIn("SANDBOX", rec["effective"])
++
++    def test_an_off_keeps_the_inherited_switch(self) -> None:
++        rec, err = self._launch(["gemini", "--no-sandbox"], environ={"GEMINI_SANDBOX": "false"})
++        self._assert_line(err)
++        self.assertEqual(rec["effective"].get("GEMINI_SANDBOX"), "false")
++
++    def test_a_word_the_driver_cannot_read_prints_the_line(self) -> None:
++        # Fail-closed: `-s=false` is a spelling the reader does not classify, wherever it is.
++        for argv in (["gemini", "-s=false"], ["gemini", "-s", "-s5"]):
++            with self.subTest(argv=argv):
++                _rec, err = self._launch(argv)
++                self._assert_line(err)
++
++    def test_a_families_override_is_read_in_the_composed_argv(self) -> None:
++        # `[families.gemini]` adds `--no-sandbox` through the `effort` mapping, after the
++        # builder's own `-s`: the argv as spawned switches the sandbox off.
++        rec, err = self._launch(CONFINED, effort="high",
++                                overrides={"gemini": {"effort_argv": ["--no-sandbox"]}})
++        self._assert_line(err)
++        self.assertNotIn("GEMINI_SANDBOX", rec["effective"])
++
++    def test_the_driver_grants_still_reach_the_builder(self) -> None:
++        rec, _err = self._launch(CONFINED)
++        self.assertEqual(rec["extra"][0], "--include-directories")
++        self.assertEqual(rec["extra"].count("--include-directories"), 2)
++
++
++class GeminiEnv(_Lane):
++    """Under `-s`: what gemini-cli reads of each key, from the effective env or a `.env`."""
++
++    def _reads(self, environ: dict, dotenv: dict) -> tuple[str, str]:
++        rec, err = self._launch(CONFINED, environ=environ)
++        self._assert_no_line(err)
++        eff = rec["effective"]
++        return gemini_reads(eff, dotenv, "SANDBOX"), gemini_reads(eff, dotenv, "GEMINI_SANDBOX")
++
++    def test_an_inherited_sandbox_cannot_switch_it_off(self) -> None:
++        sandbox, _switch = self._reads({"SANDBOX": "1"}, {})
++        self.assertFalse(sandbox)
++
++    def test_an_inherited_gemini_sandbox_false_cannot_switch_it_off(self) -> None:
++        _sandbox, switch = self._reads({"GEMINI_SANDBOX": "false"}, {})
++        self.assertTrue(gemini_enabling(switch), switch)
++
++    def test_a_dotenv_cannot_switch_it_off(self) -> None:
++        for dotenv in ({"SANDBOX": "1"}, {"GEMINI_SANDBOX": "false"},
++                       {"SANDBOX": "1", "GEMINI_SANDBOX": "false"}):
++            with self.subTest(dotenv=dotenv):
++                sandbox, switch = self._reads({}, dotenv)
++                self.assertFalse(sandbox)
++                self.assertTrue(gemini_enabling(switch), switch)
++
++    def test_both_inherited_and_dotenv(self) -> None:
++        sandbox, switch = self._reads({"SANDBOX": "1", "GEMINI_SANDBOX": "0"},
++                                      {"SANDBOX": "1", "GEMINI_SANDBOX": "false"})
++        self.assertFalse(sandbox)
++        self.assertTrue(gemini_enabling(switch), switch)
++
++    def test_an_enabling_backend_is_kept(self) -> None:
++        # Guard: green before and after.
++        rec, err = self._launch(CONFINED, environ={"GEMINI_SANDBOX": "docker"})
++        self._assert_no_line(err)
++        self.assertEqual(rec["effective"].get("GEMINI_SANDBOX"), "docker")
++
++    def test_other_case_names_on_a_case_insensitive_host(self) -> None:
++        # A Windows-like host, faked as `_publisher_gits`' tests fake it: a Windows `PATHEXT`.
++        rec, err = self._launch(CONFINED, environ={"PATHEXT": WINDOWS_PATHEXT, "sandbox": "1",
++                                                   "gemini_sandbox": "false"})
++        self._assert_no_line(err)
++        eff = rec["effective"]
++        self.assertEqual([k for k in eff if k.casefold() == "sandbox" and eff[k]], [], eff)
++        switch = [k for k in eff if k.casefold() == "gemini_sandbox"]
++        self.assertTrue(switch)
++        for k in switch:
++            self.assertTrue(gemini_enabling(eff[k]), (k, eff[k]))
++
++    def test_other_case_names_without_pathext_are_left_alone(self) -> None:
++        # Control, green both ways: on a POSIX host `sandbox` is another variable, which
++        # gemini-cli does not read, so the case-insensitive handling is decided by the seam.
++        rec, err = self._launch(CONFINED, environ={"sandbox": "1", "gemini_sandbox": "false"})
++        self._assert_no_line(err)
++        self.assertEqual(rec["effective"].get("sandbox"), "1")
++        self.assertEqual(rec["effective"].get("gemini_sandbox"), "false")
++
++
++class GeminiDocs(unittest.TestCase):
++    @unittest.skipUnless((DOCS / "04-do.md").is_file(), "no docs here")
++    def test_docs_04_says_where_the_gemini_builder_runs(self) -> None:
++        text = (DOCS / "04-do.md").read_text(encoding="utf-8")
++        self.assertIn("### Where the gemini builder runs", text)
++        section = text.split("### Where the gemini builder runs", 1)[1].split("\n### ", 1)[0]
++        flat = " ".join(section.split())
++        for said in ("ran unconfined", "`SANDBOX`", "`GEMINI_SANDBOX`", "`--no-sandbox`",
++                     "v0.73.0"):
++            self.assertIn(said, flat)
++
++
++if __name__ == "__main__":
++    unittest.main()
