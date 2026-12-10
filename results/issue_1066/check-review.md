@@ -1,0 +1,19 @@
+Review #1066, which aligns the publisher’s Git preflight and no-remote copy with the environment the publisher leaf actually starts with.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines a falsifiable contract for a stable install, with a Claude reproduction and a Codex negative control that protect against fixing one family at another’s expense (brief.md:10, template/src/pdca_harness/leaves.py:840). |
+| C2 Reproduction (red pre-fix) | PASS | With only the production fix stashed, the new Claude leg alone failed among 63 tests because sandbox-bin appeared only at spawn. The installed gate host also reproduced the original Claude failure (template/tests/test_leaf_workspace_admission.py:1554, gate-logs/C4-verify.log:19). |
+| C3 Change | PASS | The driver vets the Git it uses for the no-remote copy. An independent trace observed one version probe and 13 real copy calls sharing the same executable and PATH per family, with the Claude-only entry intact (template/src/pdca_harness/leaves.py:10261, template/src/pdca_harness/leaves.py:10281). |
+| C4 Verification (red→green) | PASS | Restoring the production fix passed all 63 tests locally. On the installed gate host, both Claude failures cleared with the fix (gate-logs/C4-verify.log:10, gate-logs/C4-verify.log:40, gate-logs/C4-verify.log:88). |
+| C5 Causal adequacy | PASS | Matching the spawn’s environment composition removes the mismatch without a new runtime guard. The fixture exercises the real trust check, and forcing the prepend for all families independently failed the Codex leg (template/src/pdca_harness/leaves.py:840, template/tests/test_leaf_workspace_admission.py:1536, template/tests/test_leaf_workspace_admission.py:1557). |
+| T1 Structure | PASS | The fix stays in command-mode publishing and keeps the old-Git refusal ahead of copy creation and spawn, with no change to the STOP boundary or sandbox trust policy (template/src/pdca_harness/leaves.py:10262, template/src/pdca_harness/leaves.py:10287). |
+| T2 Shape | PASS | The patch has no whitespace errors, and independent docs lint, site rendering, link checks and ADR indexing passed. The frozen lint and site checks also passed (gate-logs/T2-docs.log:10, gate-logs/host-ci-docs.log:10). |
+| T3 Runtime | PASS | Frozen T3 passed the rendered-instance test, all 52 root tests and the 3,779-test driver suite with four skips. All 63 publisher-module tests also passed in my rendered instance. The full local render rerun failed only on the host caveat below (gate-logs/T3-suite.log:39, gate-logs/T3-suite.log:83, gate-logs/T3-suite.log:3863). |
+| T4 Contribution | N/A | The contribution texts are absent by design during Check. The contribution gate reruns the substantive audit at publish (gate-logs/T4-contribution.log:10). |
+| T5 Judgment | NEEDS-HUMAN | Confirm no competing publisher fix on the affected paths and that #1089 and #918 can stay in the same wave — Plan records path-based prior-art results and disjoint hunks, but the one-commit, no-remote review copy cannot corroborate merged or rejected work or the wave fold (brief.md:16, brief.md:34). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether parity on a stable install is sufficient for #1066 — a concurrent sandbox install or bubblewrap upgrade can still make the preflight and spawn see different PATHs (template/src/pdca_harness/leaves.py:10258, template/src/pdca_harness/leaves.py:840). |
+
+Reviewer-host caveat. The full local rendered run reached all 3,779 tests and failed only the optional real-bubblewrap case. The installed directory and executable here are owned by uid 65534, so the existing uid-0 trust check refused them. The case failed identically with the production change stashed, which isolates it from this patch (template/tests/test_leaf_sandbox_install.py:1299, template/src/pdca_harness/leaves.py:673).
+
+<!-- pdca:leaf-complete -->
