@@ -26,6 +26,38 @@
 - **Per-release field updated on a fix:** the **milestone**. One milestone is open
   per next release (`Milestone X.Y.0`); new issues are filed against it, and it is
   closed when the `vX.Y.0` tag is cut (see the target README §Releases).
+  - **Staged releases on `main`:** a release with more than ~20 fixes is split so
+    one bad upgrade can't disrupt all work. `Milestone X.Y.0` keeps the core
+    (≤ ~20 issues); the rest go to `Milestone X.Y.1` … `X.Y.N`, about 10 issues each,
+    grouped by topic. These ship in order from `main` as `vX.Y.1` … tags, each a
+    separate `copier update` step for instances. 0.61 is the first:
+    0.61.0 (security and evidence provenance) then 0.61.1–0.61.5.
+  - These differ from **maintenance** patch milestones (e.g. `Milestone 0.59.1`),
+    which hold backports tagged on `release/<X.Y>` (§2). A milestone's description
+    says which kind it is.
+  - **Candidate soak on this instance before any release tag.** pdca-pdca runs every
+    `vX.Y.Z` before third parties get it:
+    1. Once the milestone's issues are merged, tag a candidate on `main` in PEP 440
+       form, e.g. `v0.61.0rc1` (not `-rc.1`). Copier skips pre-release tags unless
+       `--prereleases` is passed or the tag is named, so third parties' plain
+       `copier update` never picks it up.
+    2. Upgrade on a branch or a separate worktree, never on `main` directly:
+       `copier update --vcs-ref v0.61.0rc1`. Resolve the three-way merges on
+       template-owned files this instance has edited, then `make check`.
+    3. Run real cycles on the candidate. `pdca-pdca flow` on issues from the next
+       milestone, so the candidate builds its successor. `pdca-pdca status` over the
+       existing `results/` bundles, so records written by the old version still read.
+       Exercise the paths the milestone changes (e.g. publish to a draft PR, the
+       codex Check leaf, gate evidence, the sign-off guard), and one Act review on
+       the candidate-built bundles.
+    4. Exit: no regression over the agreed number of cycles → tag `vX.Y.Z` on the
+       **same commit** as the last candidate and close the milestone. A regression
+       is filed against the milestone, fixed, and re-tagged `rc<N+1>`.
+    5. Keep the way back: this instance is what repairs the harness, so `main` stays
+       on the released version until the candidate passes.
+
+    Upgrade one release at a time, in order, so a regression traces to one milestone
+    (e.g. 0.60.0 before any 0.61 candidate).
 - **Comment voice / template:** `templates/tracker-comment.md.tpl`
 - **Plan seeding:** `[[plan.source]] type = "github", role = "tracker"` — the
   planner reads the full issue thread via `gh`; no scrape script exists or is needed.
@@ -53,9 +85,12 @@
   any related code that differs between the two lines.
 - **Master-vs-maintenance rule:** a fix qualifies only if it reproduces on the release's
   tag and is either `priority:P1` or was actually hit by an instance. Only the latest
-  release is maintained; its branch is retired when the next `vX.Y.0` ships. Patch releases
-  are tagged `vX.Y.Z` on the release branch. This extends the target README §Releases,
-  which covers `main` (`vX.Y.0` tags, one open milestone).
+  release is maintained; its branch is retired when the next `vX.Y.0` ships. Maintenance
+  patch releases are tagged `vX.Y.Z` on the release branch. Staged releases (§1) also
+  use `vX.Y.Z` tags but cut them on `main`. Once a staged release exists, the
+  maintained line is its latest tag, and backports target the `release/<X.Y>` branch
+  cut from that tag. This extends the target README §Releases, which covers `main`
+  (`vX.Y.0` tags, one open milestone) and does not yet describe staged releases.
 - **Closing issues:** GitHub's closing keywords fire only on merges to the default branch,
   so a PR to a release branch uses `Refs #N`. Close the issue through the change that lands on
   `main`, and keep it open until the fix is on both lines if the backport is still to come.
