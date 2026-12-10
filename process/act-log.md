@@ -2664,3 +2664,124 @@ Open Act items (owner: the human; revisit at the next review):
   `publish.json`, and Act files zero of them by hand.
 - #1068: `iterations_to_pass` equals the number of `iteration-v*` archives + 1 in every
   bundle.
+
+# Act review — 2026-12-09 — cycles considered: issue_893, issue_894, issue_1031, issue_1032, issue_1098, issue_1099
+
+Twenty-third Act review (held 2026-12-10 against the index frozen 2026-12-09). Six
+bundles, all `merged-wider`. Draft PRs on eduralph/pdca-harness: 1031 → #1096,
+1098 → #1103, 1099 → #1104. 1032 is a split close (children 1098, 1099). 893 and 894
+are re-frozen sign-offs of bundles whose PRs (#952, #966) had already merged; they were
+first reviewed 2026-11-12. The index lists 178 bundles; the rest were handled at earlier
+reviews. **No process delta.** 13 issues filed upstream and one root-cause comment.
+
+## What the cycles' records exposed
+
+- **#1066 (T3 red on `test_publisher_git_check_asks_with_the_environment_the_leaf_gets`)
+  recurred in all 5 patch cycles** (1031, 1098, 1099, 893, 894). #1066 is still OPEN
+  (Milestone 0.60.0), so its effectiveness cannot be judged yet. 1099's build-notes
+  found the root cause: `_publisher_gits` resolves `git` without the sandbox-bin directory
+  that `_with_sandbox_bin` puts first on `PATH`. Posted on #1066 (link below).
+- **Sign-off follow-ups are still not filed at publish. This is the fourth review in a
+  row.** No `publish.json` in this wave has a follow-up field, and there are 14 §10
+  follow-up lines. The 2026-12-05 delta is tracked upstream as #636 and #1095 (OPEN), so
+  it has not landed. No new delta; Act filed them by hand again.
+- **Split-child briefs went stale against their siblings** (1031, 1032, 1099): `path:line`
+  citations from before the sibling folded, and a verify base naming #1030 after it had
+  been split. 1098 and 1099 had no `sources/` for the plan reviewer. Each brief was
+  revised (plan advisory 5–8 findings). Already tracked upstream: #761, #1093, #1094.
+- **The index flags the 2026-09-28 "leaf produced no usable verdict" delta as
+  ineffective (recurred in 1099). The flag is wrong: same signal key, different cause.**
+  The 09-28 delta fixed the plan-reviewer producing no artifact. 1099's Check reviewer
+  (codex) ended with a `cyber_policy` provider-policy refusal, which the driver labelled
+  "substantive — needs a human" (`results/issue_1099/check-review.md`). The harness has
+  no reviewer fallback family. Filed upstream (A below).
+- **The "host bwrap trust failure" (`template/tests/test_leaf_sandbox_install.py:1299`,
+  `test_real_installed_copy_nests`) is not a host problem. The 2026-12-05 entry got this
+  wrong.** It appears only in the codex **reviewer's** reruns (1031, 1098, 893, 894), inside
+  its own sandbox, where nested `bwrap --unshare-user` cannot start
+  (`results/issue_1031/build-notes.md:139-142`). No Do leg fails it. On this host the copy
+  is root-owned (`/usr/local/lib/pdca-harness/sandbox-bin/bwrap`), and the module passes:
+  59 tests OK on harness main `f2a472e`, 2026-12-10. The cell's skip guard checks only
+  that the copy exists. So every reviewer adds a false T3 NEEDS-HUMAN row. This is a
+  harness test defect, filed as #1117.
+- **Rounds to pass:** 1031: 3, 1098: 3, 1099: 3; 1032 took 4 rounds before its split.
+  Median 3 (2026-12-05: 4).
+- **Expected repeats, no action:** C1 / T5 prior-art rows (pending #575); fitness-to-purpose
+  rows (only the human decides these); a split-close confirmation on 1032 (by design);
+  size backstop "oversized" estimates on 893 / 894 (#719).
+
+## Process deltas
+
+None. No instance delta (`pdca.toml`, ruleset, agents): every recurring signal traces to
+harness code that is already tracked upstream (#636 / #1095, #761 / #1093 / #1094,
+#1066) or is newly filed below.
+
+Considered and not taken: moving `[leaves.reviewer]` (`pdca.toml:352`) off `codex`
+because of the 1099 refusal. One bundle is not enough evidence. Revisit if A recurs
+before it lands.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness, all on Milestone 0.61.0:
+
+- A. 1099: a codex `cyber_policy` refusal is classed "needs a human"; needs a
+  provider-refusal class plus retry or fallback → https://github.com/eduralph/pdca-harness/issues/1105
+- 1031 C.3: codex argv screen misses `--approve-for-me`, `-c projects…trust_level`, and
+  `-s` before `exec` → https://github.com/eduralph/pdca-harness/issues/1106
+- 1031 C.5: `families._unquoted` `\U` decode → `ValueError` aborts Do
+  → https://github.com/eduralph/pdca-harness/issues/1107
+- 1098: gemini test dumps the whole runner env into gate logs; docs test passes on an
+  HTML-commented section → https://github.com/eduralph/pdca-harness/issues/1108
+- 893: three missing test pins (leg ix undo, git-step-failed drop, #626 "after" sentence)
+  → https://github.com/eduralph/pdca-harness/issues/1109
+- 893 → 894: stacked-PR topology (main reverts W) silently drops W's work
+  → https://github.com/eduralph/pdca-harness/issues/1110
+- 894 C5: a fatal `cat-file -e` cut-point read fails open → https://github.com/eduralph/pdca-harness/issues/1111
+- 894 T5: refresh reads grow with a path's directory history → https://github.com/eduralph/pdca-harness/issues/1112
+- 894: stale `cut_from` after a rebase gives a refusal that sticks (rule change; needs Plan)
+  → https://github.com/eduralph/pdca-harness/issues/1113
+- 894: main making a bundle-created file executable drops every refresh
+  → https://github.com/eduralph/pdca-harness/issues/1114
+- 894: `_COUNTED` still counts closing lines → https://github.com/eduralph/pdca-harness/issues/1115
+- 894 P3 docs: documented limits omit "adds" → https://github.com/eduralph/pdca-harness/issues/1116
+- 1031 / 1098 / 893 / 894 reviewer T3: `test_real_installed_copy_nests` skips only when the
+  copy is missing, so it fails inside the reviewer sandbox (no nested userns)
+  → https://github.com/eduralph/pdca-harness/issues/1117
+- Root cause posted on #1066: https://github.com/eduralph/pdca-harness/issues/1066#issuecomment-7569262738
+
+Not filed:
+
+- 894's gate-host follow-up (T3 `PATH` mismatch) is #1066.
+- 1031's TMPDIR follow-up was already filed as #1101.
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **Host bwrap ownership: CLOSED, no action.** The 2026-12-05 item ("re-run `sudo make
+  sandbox-install`") rested on a misreading (see above). The install is correct. The
+  target lives only in the harness template's Makefile (`../pdca-harness/template/Makefile:77`),
+  not in this instance's, so it would not run from here anyway.
+- **893 / 894 `publish.json` has an empty `pr_url`** even though #952 / #966 merged (a
+  re-frozen sign-off over a published bundle). Check whether this is the re-signoff path
+  or a publish defect; file it if it recurs.
+- **Apply #123 and #124 (eduralph/pdca-pdca: planner answers an oversized sizer band;
+  plan-cases on every brief).** Still OPEN after three reviews. Rounds-to-pass cannot be
+  judged against them until they land.
+- **Design item, raised by the human at this review: ship pdca-harness as an installable
+  package by default, with rendering kept as an explicit eject.** This needs a proposal
+  outside the PDCA cycle, not a brief. Owner: the human, with a proposal to follow. Filed
+  → https://github.com/eduralph/pdca-harness/issues/1118
+- Carried, open upstream, no new filing: #575, #586, #636, #719, #761, #1066–#1068,
+  #1093–#1095, #1102.
+
+(Upstream filing count: 13 issues, #1105–#1117.)
+
+## How effectiveness will be judged
+
+- #1066: once it lands, no bundle's T3 row cites `test_leaf_workspace_admission`.
+- #636 / #1095: once they land, `publish.json` carries follow-up issue numbers and Act
+  files none by hand.
+- #1105: no §6 "no usable verdict" row whose `check-review.error.log` shows a provider
+  refusal.
+- #1117: no reviewer T3 row cites `test_leaf_sandbox_install`.
+- #761 / #1093: split-child plan advisories stop reporting stale sibling citations and
+  missing `sources/`.
