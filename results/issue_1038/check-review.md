@@ -1,0 +1,17 @@
+Review of #1038, which aims to detect and report sibling-bundle changes made while an unconfined Do builder runs.
+
+| Item | Verdict | Basis |
+| ---- | ------- | ----- |
+| C1 Spec | PASS | The brief makes refusal, naming, and no sibling writes independently falsifiable, including on retry or builder failure, and separates the #1089 prerequisite from the change (`brief.md:12`, `brief.md:26`). |
+| C2 Reproduction (red pre-fix) | PASS | With production stashed, the sibling-forgery regression reached the refusal assertion without a `DoRefused`. The new module ran 51 tests with 45 assertion failures and no import errors (`template/tests/test_unconfined_sibling_bundles.py:390`, `gate-logs/C4-verify.log:180`). |
+| C3 Change | NEEDS-HUMAN | Decide whether an unchanged directory symlink should bar every unconfined Do — the brief’s unchanged case normally builds, but a linked `completed/` now refuses before spawn even when nobody writes it (`brief.md:42`, `template/src/pdca_harness/leaves.py:6937`, `template/tests/test_unconfined_sibling_bundles.py:1068`). |
+| C4 Verification (red→green) | PASS | Stash rerun reproduced 45 assertion failures on the base, and 136 selected tests passed after restore. The frozen C4 log independently shows the red sibling case and green modules (`gate-logs/C4-verify.log:10`, `gate-logs/C4-verify.log:751`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Fix or narrow the end-of-walk guarantee — entries can change between their final read and walk completion, so Do can proceed on a stale observation. The passing race tests introduce the change during the first traversal (`template/src/pdca_harness/leaves.py:6899`, `template/tests/test_unconfined_sibling_bundles.py:786`, `docs/04-do.md:1028`). |
+| T1 Structure | PASS | The production-path test drives `driver.advance` and asserts refusal before copy-in, so this is evidence about the deterministic driver rather than a copy of the audit (`template/tests/test_unconfined_sibling_bundles.py:309`, `template/tests/test_unconfined_sibling_bundles.py:327`, `gate-logs/C5-prod-path.log:10`). |
+| T2 Shape | PASS | Local docs lint, the 76-page render and internal-link audit, six checker tests, and both base checkers passed. The frozen wrappers corroborate lint and render (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | Frozen evidence shows the prior-release update tests and driver suite ran green (52 root, 3,910 driver with 4 skips). Locally, release tags were absent and the installed `bwrap` trust check failed identically on base and patch, a host caveat (`gate-logs/T3-suite.log:67`, `gate-logs/T3-suite.log:3868`, `template/tests/test_leaf_sandbox_install.py:1295`). |
+| T4 Contribution | N/A | The PR description is absent by design at Check. The contribution gate owes its substantive verdict at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Clear prior art across the affected paths — Plan records path-specific merged history and closed PRs for `leaves.py` and related code, but the one-commit review snapshot has no remote or closed-PR corpus to settle the full check (`brief.md:64`, `docs/05-check.md:1062`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm warning plus manual review and serial operation is sufficient — a named sibling may still read `COMPLETE`, and concurrent unconfined lanes can exhaust `max_passes` even on legitimate writes (`docs/04-do.md:1042`, `docs/04-do.md:1045`). |
+
+<!-- pdca:leaf-complete -->
