@@ -1,0 +1,1265 @@
+diff --git a/docs/05-check.md b/docs/05-check.md
+index 1287ab8..aa64044 100644
+--- a/docs/05-check.md
++++ b/docs/05-check.md
+@@ -581,6 +581,25 @@ Three properties every row has, learned from rows that lacked them:
+   for a model-backed row, where a second run is a fresh sample rather than a
+   re-check. Wyrd's `T4-batch-review` row carries exactly that `confirm_fail =
+   false`, since its three passes are model runs.
++- **A slow row can wait for the settled round** (issue #1040). Under
++  auto-iterate every row used to run on every round, so a round the loop
++  rebuilt still paid for its slowest rows. On Wyrd a mutation-testing row took
++  412–6,318 s per round, and one round ended in its 7,200 s timeout. A row with
++  `rounds = "settled"` runs in two passes. On every Check of a flow that may
++  auto-iterate, the row is recorded `pending` and is not run. The matrix shows
++  it as *not run, scheduled for the settled round*, and the reviewer records it
++  `N/A`. When auto-iterate then hands the round to you rather than rebuilding
++  it, the settled rows run once, before that round's SUMMARY is final, and
++  auto-iterate decides once more on the result. A settled gating row that fails
++  is rebuilt within the budget like any other red. When a settled row comes
++  back `fail` or `unverifiable`, the reviewer runs again so its verdict covers
++  that evidence. A gating `pending` row rolls `Overall (gating)` up as
++  `unverifiable`, never `pass`. The rule this protects: no bundle reaches you
++  unless every row, gating or not, has run on its exact patch. If a `pending`
++  row or an unfinished settled round (`check-settle.inprogress`) is still there
++  at sign-off, §6 names it and accept is refused. Ticking that §6 item does not
++  lift the refusal. `pdca run <id>` runs or resumes the round. `pdca run`,
++  `pdca gates` and the re-gates never defer a row.
+ 
+ ### Reviewer — the decorrelated second opinion
+ 
+diff --git a/docs/09-configuration-reference.md b/docs/09-configuration-reference.md
+index d7b19a6..9228657 100644
+--- a/docs/09-configuration-reference.md
++++ b/docs/09-configuration-reference.md
+@@ -230,6 +230,7 @@ A Check leaf the harness confines ignores its table, with a note on stderr
+ | `verifies_base` | `true` marks the row that resets to the bundle's base and receives the base ladder (`PDCA_BASE`, `PDCA_VERIFY_BASE`, `PDCA_BRIEF_BASE`). Undeclared, a `C4` row is assumed to be it. Every row that resets to the base needs it, not only one (the mistake behind Wyrd's diff-coverage finding in [06](06-act.md#the-779-findings-one-review-later)). |
+ | `at_publish` | Whether `publish` re-runs the row before pushing. Defaults from `scope`: a bundle-scoped T4 row does, a repo-scoped one does not. Set `false` on a model-backed review row Check already paid for. |
+ | `confirm_fail` | Per-row override of `confirm_gating_fail`; `false` for a model-backed row, where a second run is a fresh sample. |
++| `rounds` | `"every"` (default) runs the row on every Check. `"settled"` skips it on a round that auto-iterate rebuilds: it is recorded `pending` and runs once, on the round that goes to the human ([05](05-check.md#gates--the-deterministic-oracles)). Any other value, or a `"settled"` row without a unique `id`, runs every round, with a warning. |
+ 
+ How the gating policy is meant to be used — one gating red→green row, the
+ rest advisory until promoted — is in [01](01-render-and-integrate.md#the-gates--your-deterministic-check-oracles)
+diff --git a/template/agents/reviewer.md.jinja b/template/agents/reviewer.md.jinja
+index eb8ac27..d54cd46 100644
+--- a/template/agents/reviewer.md.jinja
++++ b/template/agents/reviewer.md.jinja
+@@ -73,6 +73,10 @@ can cost you the validation it was attached to.
+   with that reason. Do **not** escalate it to `NEEDS-HUMAN`: there is nothing for the human
+   to clear, and a §6 item that fires on every cycle is what trains a reader to tick §6
+   boxes unread (issue #401).
++- **A `pending` row is NOT RUN — scheduled for the settled round (expected; not a
++  finding).** Its gate declares `rounds = "settled"`, so it runs once, on the round that goes
++  to the human, after you have reviewed this one (issue #1040). Record it **`N/A`** with that
++  reason. Do **not** read it as a `FAIL`, and do **not** escalate it to `NEEDS-HUMAN`.
+ - Emit per item `PASS / FAIL / NEEDS-HUMAN` + one-line rationale + path:line.
+ 
+ ## Always emit the complete 5/5/1 verdict table
+diff --git a/template/pdca.toml.jinja b/template/pdca.toml.jinja
+index cd86b58..dc079df 100644
+--- a/template/pdca.toml.jinja
++++ b/template/pdca.toml.jinja
+@@ -1148,6 +1148,16 @@ argv = []
+ # UPGRADE NOTE: a model-backed gate row (e.g. a whole-diff model review) SHOULD set
+ # `confirm_fail = false` — a second run is a fresh sample, not a re-check of the first.
+ #
++# SETTLED ROUNDS (issue #1040). Under auto-iterate every row runs on every round, so a round
++# the loop rebuilds still pays for the slowest rows. A `checks` entry may set
++#   rounds = "settled"   # default "every"
++# Then, in a flow that may auto-iterate, each Check records the row `pending` instead of
++# running it, and the row runs ONCE, on the round handed to you, before that round's SUMMARY
++# is final. A gating settled row may still fail that round and be rebuilt. Accept is refused
++# while any row is `pending`, even with its §6 item ticked; `{{ cli_name }} run <id>` runs it.
++# Any other value, or a settled row without a unique `id`, runs every round (with a warning).
++# `{{ cli_name }} run`, `{{ cli_name }} gates` and the re-gates never defer a row.
++#
+ # DELEGATED GATES (issue #67). If your project already single-sources its gates in its
+ # own runner, point `runner` at it and give each check a bare `subcmd` instead of a full
+ # `cmd`; PDCA runs `<runner> <subcmd>` and treats the host runner as the source of truth
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 0123cb2..51d0b70 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -17,7 +17,7 @@ from typing import NamedTuple
+ 
+ from . import brief, doctor, size_signal, state
+ from .config import Config
+-from .gates import canonical_elements
++from .gates import PENDING, canonical_elements
+ 
+ # The two kinds of §6 item (issue #264).
+ #   IMPL  — an implementation defect the BUILDER can fix by iterating Do.
+@@ -386,11 +386,15 @@ def _items_from_artifact(text: str, *, allow_standing: bool = False,
+             for it in items]
+ 
+ 
+-def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
++def collect_needs_human(d: Path, cfg: Config, *, settling: bool = False) -> list[NeedsHumanItem]:
+     """Every §6 item for this bundle, tagged IMPL / HUMAN, in the order §6 renders them.
+ 
+     Single source for both the rendered §6 and the auto-iterate decision (issue #264), so
+     the classifier can never disagree with what the C6 accept-guard sees.
++
++    ``settling`` is passed only by the settled round's own re-assembly (``driver.settle``,
++    issue #1040), which removes :data:`state.SETTLE_MARKER` right after this write: the
++    marker's §6 row would otherwise outlive the unfinished round it reports.
+     """
+     gates_json = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+     review_path = d / "check-review.md"
+@@ -423,6 +427,13 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+     # auto-iterate round. It is no verdict either, so it is not deferred (#409): every Check
+     # runs the gates again, and the next §6 carries it exactly while it still cannot run.
+     items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _unverifiable_items(gates_json)]
++    # A row the settled round has not run yet, and a settled round left unfinished (#1040).
++    # Routed exactly as the rows above: HUMAN, so neither causes an auto-iterate round, and
++    # no_verdict, so neither enters the #409 ledger — the next Check or `pdca run` settles
++    # them. They explain the refusal; the guard is `flow.accept_blockers`, which reads
++    # check-gates.json and the marker itself, so ticking these rows does not waive it.
++    items += [NeedsHumanItem(t, HUMAN, no_verdict=True)
++              for t in _pending_items(d, gates_json, settling=settling)]
+     # A gating row that failed and then passed its one confirm re-run (#371) is recorded
+     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
+     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
+@@ -567,7 +578,8 @@ def _plan_advisory_benefit(d: Path) -> dict | None:
+     return data if isinstance(data, dict) else None
+ 
+ 
+-def assemble_summary(d: Path, cfg: Config) -> None:
++def assemble_summary(d: Path, cfg: Config, *, settling: bool = False) -> None:
++    # ``settling``: see :func:`collect_needs_human` (issue #1040).
+     fields = brief.parse_fields(d / "brief.md")
+     gates = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
+     review_path = d / "check-review.md"
+@@ -591,7 +603,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     # declared dependency with no registered doctor row (#263) — all become `- [ ]` items
+     # the C6 guard makes the human clear before accept. `collect_needs_human` is the single
+     # source (it also tags each item IMPL/HUMAN for the auto-iterate decision, #264).
+-    needs_human = [it.text for it in collect_needs_human(d, cfg)]
++    needs_human = [it.text for it in collect_needs_human(d, cfg, settling=settling)]
+     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
+     # the ledger once its round's SUMMARY is archived.
+     needs_human += _deferred_needs_human(d, needs_human)
+@@ -747,6 +759,26 @@ def _unverifiable_items(gates: dict) -> list[str]:
+     ]
+ 
+ 
++def _pending_items(d: Path, gates: dict, *, settling: bool = False) -> list[str]:
++    """Gate rows the settled round has not run (``result == "pending"``), plus one row for a
++    settled round left unfinished (:data:`state.SETTLE_MARKER`) → §6 items (issue #1040).
++
++    Not :func:`_unverifiable_items`: a ``pending`` row is not a gate that could not run but
++    one nothing has run YET, and what clears it is running it — ``driver.run_issue`` does,
++    so the row says so. Ticking it does not: ``flow.accept_blockers`` refuses accept on the
++    row (and on the marker) whatever §6 says, so the item says that too."""
++    issue = d.name.removeprefix("issue_")
++    out = [f"{r['check']} ({r.get('rule_id') or 'no id'}) NEVER RAN — deferred to the "
++           f'settled round (rounds = "settled"); `pdca run {issue}` runs it. Accept stays '
++           "refused until it has run; ticking this row does not waive that"
++           for r in gates["rows"] if r.get("result") == PENDING]
++    if not settling and (d / state.SETTLE_MARKER).exists():
++        out.append(f"Settled round UNFINISHED ({state.SETTLE_MARKER} present) — its gate "
++                   f"rows or its re-assembly did not complete; `pdca run {issue}` resumes it. "
++                   "Accept stays refused until it has; ticking this row does not waive that")
++    return out
++
++
+ def _flaky_items(gates: dict) -> list[str]:
+     """Gate rows recorded ``pass`` only after a confirm re-run (truthy ``flaky``, issue
+     #371) → §6 items naming the check and both outcomes.
+diff --git a/template/src/pdca_harness/config.py b/template/src/pdca_harness/config.py
+index 485ae84..03493a1 100644
+--- a/template/src/pdca_harness/config.py
++++ b/template/src/pdca_harness/config.py
+@@ -352,6 +352,13 @@ class Config:
+     # ``test_an_adopted_wave_only_gets_what_is_left_of_the_run_budget``). A run that adopts
+     # nothing cannot reach the pool at all, so the clamp holds there exactly as before.
+     max_auto_iters: int = 3
++    # Settled-round deferral (issue #1040) — RUNTIME ONLY, never read from pdca.toml or the
++    # environment. ``flow`` sets it for the span of a drive that may auto-iterate
++    # (``flow._settled_deferral``), and only then does a Check record a ``rounds = "settled"``
++    # gate row ``pending`` instead of running it (``gates.run_gates``). It is NOT
++    # ``auto_iterate``: that is also set by ``[driver].auto_iterate`` / ``PDCA_AUTO_ITERATE``,
++    # which plain ``pdca run`` reads, and ``pdca run`` never defers.
++    defer_settled_rows: bool = False
+     # Worktree isolation (issue #94): run a cycle's Do/Check in a dedicated git worktree
+     # off the target's base, so the host's primary checkout is never mutated in place.
+     # On by default; ``[driver].worktree = false`` disables (then Do/Check edit the
+diff --git a/template/src/pdca_harness/driver.py b/template/src/pdca_harness/driver.py
+index c453966..0d15168 100644
+--- a/template/src/pdca_harness/driver.py
++++ b/template/src/pdca_harness/driver.py
+@@ -201,9 +201,172 @@ def run_issue(d: Path, cfg: Config) -> str:
+             # The bundle stays in-flight in a NON-halted state, so the loop must exit here
+             # or spin forever: nothing about a hold changes the state it is held in.
+             break
++    # The settled round's backstop (issue #1040). Outside a deferring flow — `pdca run`,
++    # whatever `cfg.auto_iterate` says — a bundle that halts for the human with a `pending`
++    # row or an unfinished settled round (a flow that died, or one that held) has it run or
++    # resumed here, so it never reaches the human with a row that never ran. A deferring
++    # flow settles at its own decision point instead (`flow._settle_round`). Resolution is
++    # total (`gates.run_pending`), so a second run finds nothing to do.
++    if (not cfg.defer_settled_rows and state.state(d) == state.AWAITING_SIGNOFF
++            and settle_due(d)):
++        settle(d, cfg)
+     return state.state(d)
+ 
+ 
++# ----------------------------------------------------------------------------
++# The settled round (issue #1040). A `rounds = "settled"` gate row is recorded `pending` on
++# every Check of a flow that may auto-iterate (Pass A, `gates.run_gates`), and run once, by
++# `settle` (Pass B), on the round that goes to the human — before that round's SUMMARY is
++# final. The marker makes Pass B resumable and keeps accept refused while it is unfinished.
++# ----------------------------------------------------------------------------
++SETTLE_MARKER = state.SETTLE_MARKER
++# The marker's `phase` once a settled round found SUMMARY.md (or the state) changed under it
++# and kept the human's file: only an explicit `pdca run` re-assembles it, never a flow pass.
++_HELD = "held"
++
++
++def _gates_record(d: Path) -> dict | None:
++    """``check-gates.json`` as a dict, or None when absent / unreadable / not an object."""
++    try:
++        data = json.loads((d / gates.GATES_JSON).read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return None
++    return data if isinstance(data, dict) else None
++
++
++def _marker(d: Path) -> dict | None:
++    """The settled-round marker's record; ``{}`` when it exists but cannot be read (it is
++    still a marker — only its detail is lost); None when there is none."""
++    p = d / SETTLE_MARKER
++    if not p.exists():
++        return None
++    try:
++        data = json.loads(p.read_text(encoding="utf-8"))
++    except (OSError, ValueError):
++        return {}
++    return data if isinstance(data, dict) else {}
++
++
++def _write_marker(d: Path, phase: str, rows: list[str]) -> None:
++    (d / SETTLE_MARKER).write_text(json.dumps({"phase": phase, "rows": rows}) + "\n",
++                                   encoding="utf-8")
++
++
++def settle_due(d: Path, *, held_too: bool = True) -> bool:
++    """True iff bundle ``d`` owes a settled round (issue #1040): ``check-gates.json`` holds a
++    ``pending`` row, or :data:`SETTLE_MARKER` exists. ``held_too=False`` (a flow's own
++    decision point) leaves out a round that HELD for the human's edited SUMMARY.md: re-running
++    it from a flow pass would overwrite what the hold kept; ``pdca run`` is the explicit
++    choice to."""
++    rec = _gates_record(d)
++    if rec is not None and gates.pending_rows(rec):
++        return True
++    marker = _marker(d)
++    return marker is not None and (held_too or marker.get("phase") != _HELD)
++
++
++def settle_blockers(d: Path) -> list[str]:
++    """What refuses an accept of ``d`` whatever §6's ticks say (issue #1040): one line per
++    ``pending`` row in ``check-gates.json`` and one for :data:`SETTLE_MARKER`. Read from the
++    files, not from SUMMARY.md, so a tick cannot waive the hand-over invariant — no bundle is
++    accepted with a gate row that never ran on its patch. An unreadable ``check-gates.json``
++    refuses too: it cannot show that no row is pending (fail closed)."""
++    issue = d.name.removeprefix("issue_")
++    out: list[str] = []
++    p = d / gates.GATES_JSON
++    rec = _gates_record(d)
++    if rec is None and p.exists():
++        out.append(f"{gates.GATES_JSON} is unreadable — cannot confirm that no settled-round "
++                   f"gate row is still pending; re-run `pdca run {issue}`")
++    for r in gates.pending_rows(rec or {}):
++        out.append(f"{r.get('check', '?')} ({r.get('rule_id') or 'no id'}) NEVER RAN — "
++                   f"still pending in {gates.GATES_JSON}; `pdca run {issue}` runs it "
++                   "(a §6 tick does not waive this)")
++    if (d / SETTLE_MARKER).exists():
++        out.append(f"settled round unfinished ({SETTLE_MARKER} present); `pdca run {issue}` "
++                   "resumes it (a §6 tick does not waive this)")
++    return out
++
++
++def _older(a: Path, b: Path) -> bool:
++    """True iff ``a`` is missing or was last written before ``b``."""
++    try:
++        return a.stat().st_mtime_ns < b.stat().st_mtime_ns
++    except OSError:
++        return True
++
++
++def settle(d: Path, cfg: Config) -> bool:
++    """Pass B of the settled round (issue #1040), or its resume; True iff it finished.
++
++    Writes :data:`SETTLE_MARKER`, runs every row still ``pending`` and splices the fresh rows
++    in with one write (:func:`gates.run_pending`), re-runs the REVIEWER leaf alone (not the
++    advisory pool) when a settled row came back ``fail`` / ``unverifiable`` so its verdict
++    reads the new evidence (a ``pass`` or a #401 ``deferred`` is not new evidence about the
++    patch), re-measures the size backstop, then re-assembles SUMMARY.md and removes the
++    marker. A death at any step leaves the marker, so accept stays refused and the next
++    ``pdca run`` (or flow pass) resumes: rows still ``pending`` run again; rows already
++    spliced do not, and the reviewer re-runs only if a settled row is non-green and
++    ``check-review.md`` predates the splice.
++
++    Holds instead of re-assembling when the bundle left AWAITING_SIGNOFF, or SUMMARY.md is
++    no longer byte-identical to what this round started from (a §6 tick or a §9 decision
++    recorded while the slow rows ran): the spliced ``check-gates.json`` stays, the marker
++    stays (phase ``held``, so accept stays refused and a flow pass leaves it alone), and
++    stderr says that ``pdca run <id>`` re-assembles — the human's explicit choice to
++    overwrite. The auto-iterate re-decision is the caller's (``flow._settle_round``)."""
++    issue = d.name.removeprefix("issue_")
++    summary = d / "SUMMARY.md"
++    try:
++        snapshot = summary.read_bytes()
++    except OSError:
++        snapshot = None
++    rec = _gates_record(d)
++    if rec is None:
++        _say(f"⚠ {d.name}: settled round not run — {gates.GATES_JSON} is unreadable; "
++             f"accept stays refused (`pdca run {issue}` after repairing it)")
++        return False
++    pending = [r.get("rule_id", "") for r in gates.pending_rows(rec)]
++    prior = _marker(d)
++    if not pending and prior is None:
++        return True                   # nothing owed: no row pending, no round unfinished
++    settled = pending or [i for i in (prior or {}).get("rows", []) if isinstance(i, str)] or [
++        c.get("id", "") for c in cfg.gates_checks
++        if gates.row_rounds(c, cfg) == gates.ROUNDS_SETTLED]
++    _write_marker(d, "running", settled)  # before any row runs: a death from here resumes
++    if pending:
++        _say(f"→ {d.name}: settled round — running {len(pending)} gate row(s) every rebuilt "
++             f"round skipped: {', '.join(pending)}…")
++        rec, fresh = gates.run_pending(d, cfg)
++        _write_marker(d, "spliced", settled)
++        reread = bool(fresh)
++    else:
++        _say(f"→ {d.name}: resuming an unfinished settled round (its rows already ran)…")
++        fresh = [r for r in rec.get("rows", []) if isinstance(r, dict)
++                 and r.get("rule_id") in settled]
++        reread = _older(d / "check-review.md", d / gates.GATES_JSON)
++    if reread and any(r.get("result") in ("fail", "unverifiable") for r in fresh):
++        _say(f"→ {d.name}: settled round — a settled row is not green; re-running the "
++             f"reviewer on the new evidence{_headless_note(cfg.reviewer)}…")
++        leaves.run_review(d, cfg)
++    _size_backstop(d, cfg)
++    try:
++        now = summary.read_bytes()
++    except OSError:
++        now = None
++    if state.state(d) != state.AWAITING_SIGNOFF or now != snapshot:
++        _write_marker(d, _HELD, settled)
++        _say(f"⚠ {d.name}: SUMMARY.md or the bundle's state changed while the settled round "
++             f"ran — kept the settled rows in {gates.GATES_JSON} but did NOT re-assemble, so "
++             f"accept stays refused. `pdca run {issue}` re-assembles (it overwrites "
++             "SUMMARY.md, §6 ticks included).")
++        return False
++    _say(f"→ {d.name}: settled round done — re-assembling SUMMARY…")
++    assemble.assemble_summary(d, cfg, settling=True)
++    (d / SETTLE_MARKER).unlink(missing_ok=True)
++    return True
++
++
+ def held(final: str) -> bool:
+     """True if ``final`` came back from :func:`run_issue` without the bundle finishing.
+ 
+diff --git a/template/src/pdca_harness/flow.py b/template/src/pdca_harness/flow.py
+index b3ba562..a819ff6 100644
+--- a/template/src/pdca_harness/flow.py
++++ b/template/src/pdca_harness/flow.py
+@@ -272,12 +272,19 @@ def accept_blockers(d: Path) -> list[str]:
+     The row is written to, and C6 read from, the same §6: the one ``assemble`` wrote, never a
+     ``## 6. NEEDS-HUMAN`` block a leaf quoted into §5 (``signoff._needs_human_section``).
+     Read from the quote, a block of ticked rows passed an accept over open rows below it.
++
++    Also before reading §6, and returned directly rather than as a §6 row: a gate row still
++    ``pending`` in ``check-gates.json`` and an unfinished settled round
++    (``driver.settle_blockers``, issue #1040). §6 carries a row for each to tell the human
++    why and what to run, but a tick there must not waive them — no bundle is accepted with a
++    gate row that never ran on its patch — so they are read from the files, not from §6.
+     """
+     problem = autoiterate.ledger_problem(d)
+     if problem and signoff.ensure_needs_human_item(d / "SUMMARY.md",
+                                                   autoiterate.UNREADABLE_LEDGER_ITEM):
+         print(f"{d.name} — {problem}; added it to §6 NEEDS-HUMAN", file=sys.stderr)
+-    return signoff.open_needs_human(d / "SUMMARY.md")
++    unwaivable = driver.settle_blockers(d)
++    return unwaivable + signoff.open_needs_human(d / "SUMMARY.md")
+ 
+ 
+ def _same_wave_refused(cfg: Config, d: Path, same_wave: _SameWave) -> bool:
+@@ -810,6 +817,38 @@ def _maybe_auto_iterate(
+                            apply_now=apply_now) == "iterate-do"
+ 
+ 
++@contextlib.contextmanager
++def _settled_deferral(cfg: Config):
++    """Defer ``rounds = "settled"`` gate rows on EVERY Check this flow drives (issue #1040).
++
++    Spans the whole drive, not its first Check: the single-bundle loop Checks a rebuilt round
++    inside ``_apply_decision → driver.run_issue``, and the wave path inside ``_build_all →
++    _advance_one → driver.advance``. Engaged only when this flow may auto-iterate — keyed on
++    the flow, not on ``cfg.auto_iterate`` alone, because ``pdca run`` reads that too and
++    ``driver.run_issue`` outside a flow never defers. Restored on exit, nesting included."""
++    prior = cfg.defer_settled_rows
++    cfg.defer_settled_rows = prior or cfg.auto_iterate
++    try:
++        yield
++    finally:
++        cfg.defer_settled_rows = prior
++
++
++def _settle_round(cfg: Config, d: Path, *, by: str, today: str, apply_now: bool) -> bool:
++    """The settled round's decision point (issue #1040); True iff it routed ``d`` to a rebuild.
++
++    Called once auto-iterate has declined on Pass A's SUMMARY: a bundle at AWAITING_SIGNOFF
++    with a gate row Pass A left ``pending`` (or a settled round a death left unfinished) is
++    going to the human, so the rows run now (``driver.settle``), before the human sees the
++    round — and the auto-iterate decision is taken ONCE more on the SUMMARY they produced: a
++    settled gating red is implementation work like any other, rebuilt within the budget. A
++    round that held for an edited SUMMARY.md is left to ``pdca run`` (``held_too=False``)."""
++    if state.state(d) != state.AWAITING_SIGNOFF or not driver.settle_due(d, held_too=False):
++        return False
++    driver.settle(d, cfg)
++    return _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=apply_now)
++
++
+ def _maybe_run_act(cfg: Config, today: str, *, any_complete: bool) -> None:
+     """Run the Act beat after a flow only when it's *due* by cadence (issue #109).
+ 
+@@ -882,29 +921,37 @@ def flow(
+     d = cfg.bundle(issue_id)
+     today = today or datetime.date.today().isoformat()
+ 
+-    for _ in range(max_iters):
+-        if not _plan_if_unplanned(cfg, d, csv):
+-            break
+-        if driver.run_issue(d, cfg) != state.AWAITING_SIGNOFF:
+-            break  # reached COMPLETE, or halted somewhere the human must look at
+-        # Implementation-only findings? Rebuild without spending the human's attention
+-        # (#264). The `for` bounds this, and so does the per-bundle auto budget.
+-        if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=True):
+-            continue
+-        applied = _signoff_and_apply(cfg, d, by=by, today=today)
+-        if applied == REASSEMBLE:
+-            # A malformed SUMMARY was moved aside; the bundle is back at CHECKED. Loop so
+-            # this pass's `run_issue` rebuilds §1–8 and offers sign-off again, rather than
+-            # stopping one beat short of a usable summary. Bounded by `max_iters` like every
+-            # other retry here, and reassembly is deterministic code, so it cannot spin.
+-            continue
+-        if applied in (None, "blocked"):
+-            break
+-        if state.state(d) == state.COMPLETE:
+-            break
+-    else:  # loop ran to exhaustion — the bundle never reached a halt of its own
+-        _warn_abandoned([d], why=f"iteration budget exhausted after {max_iters} iteration(s); "
+-                                 f"raise [driver].max_passes / PDCA_MAX_PASSES / --max-passes")
++    # Every Check this loop drives — the first and each rebuilt round's — defers a settled
++    # gate row while auto-iterate is on (#1040); the round going to the human runs it.
++    with _settled_deferral(cfg):
++        for _ in range(max_iters):
++            if not _plan_if_unplanned(cfg, d, csv):
++                break
++            if driver.run_issue(d, cfg) != state.AWAITING_SIGNOFF:
++                break  # reached COMPLETE, or halted somewhere the human must look at
++            # Implementation-only findings? Rebuild without spending the human's attention
++            # (#264). The `for` bounds this, and so does the per-bundle auto budget.
++            if _maybe_auto_iterate(cfg, d, by=by, today=today, apply_now=True):
++                continue
++            # Going to the human: run the rows this round deferred, then decide once more.
++            if _settle_round(cfg, d, by=by, today=today, apply_now=True):
++                continue
++            applied = _signoff_and_apply(cfg, d, by=by, today=today)
++            if applied == REASSEMBLE:
++                # A malformed SUMMARY was moved aside; the bundle is back at CHECKED. Loop so
++                # this pass's `run_issue` rebuilds §1–8 and offers sign-off again, rather than
++                # stopping one beat short of a usable summary. Bounded by `max_iters` like
++                # every other retry here, and reassembly is deterministic code, so it cannot
++                # spin.
++                continue
++            if applied in (None, "blocked"):
++                break
++            if state.state(d) == state.COMPLETE:
++                break
++        else:  # loop ran to exhaustion — the bundle never reached a halt of its own
++            _warn_abandoned([d], why=f"iteration budget exhausted after {max_iters} "
++                                     f"iteration(s); raise [driver].max_passes / "
++                                     f"PDCA_MAX_PASSES / --max-passes")
+ 
+     final = state.state(d)
+     if do_publish and final == state.COMPLETE:
+@@ -4158,7 +4205,19 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+     one. A plain C6 refusal has no such record and is offered a session every pass, as
+     before. An iterate-plan its session records instead is parked to the next run
+     (:func:`_park_replan`): the wave neither builds nor waits on it, and the next run that
+-    drives it re-plans it before it sets that run's waves (:func:`_unpark`)."""
++    drives it re-plans it before it sets that run's waves (:func:`_unpark`).
++
++    Every Check of every pass defers a ``rounds = "settled"`` gate row while auto-iterate is
++    on (:func:`_settled_deferral`, #1040); a bundle about to reach the sign-off queue runs
++    them first (:func:`_settle_round`)."""
++    with _settled_deferral(cfg):
++        return _wave_passes(cfg, wave, by=by, today=today, max_passes=max_passes,
++                            same_wave=same_wave)
++
++
++def _wave_passes(cfg: Config, wave: list[Path], *, by: str, today: str,
++                 max_passes: int | None, same_wave: _SameWave | None) -> int:
++    """:func:`_drive_wave`'s pass loop, run under its settled-round deferral (#1040)."""
+     max_passes = cfg.max_passes if max_passes is None else max_passes
+     names = {b.name for b in wave}
+     _same_wave_starts(wave)
+@@ -4180,6 +4239,13 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+                 if _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
+                         cfg, d, by=by, today=today, apply_now=False)):
+                     auto_iterated = True
++        # A bundle auto-iterate left for the human runs the gate rows its round deferred
++        # before the queue is read, then is decided once more (#1040) — a settled gating red
++        # rebuilds like any other. Serial, per bundle, isolated like the decision above.
++        for d in wave:
++            if _isolate(d, "settled round", lambda d=d: _settle_round(
++                    cfg, d, by=by, today=today, apply_now=False)):
++                auto_iterated = True
+         # A bundle the same-wave check refused that has had its one more session is left
+         # out (#782, `_parked`): nothing it carries can settle it this wave.
+         pending = [e.bundle for e in queue.awaiting_signoff(cfg)
+diff --git a/template/src/pdca_harness/gates.py b/template/src/pdca_harness/gates.py
+index a435803..951e07c 100644
+--- a/template/src/pdca_harness/gates.py
++++ b/template/src/pdca_harness/gates.py
+@@ -44,7 +44,7 @@ its full-output evidence log, ``gate-logs/<rule_id>.log``) and ``duration_secs``
+ #370) — additive keys, existing consumers unchanged. When that evidence log could NOT be
+ written, the row instead carries ``log_error`` (the reason) so a persistence failure is
+ never silent — the verdict itself is unaffected either way. ``result`` ∈
+-``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``none``. A ``none`` row is a
++``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``pending`` / ``none``. A ``none`` row is a
+ judgment cell decided by the reviewer + human (docs 04 §judgment cell); it is listed for
+ matrix alignment and never gates. A **gating** ``unverifiable`` row is not a failure, but
+ it is not a green either: unless a gating row failed, it makes ``overall``
+@@ -65,6 +65,17 @@ gate, so a §6 checkbox on every cycle trains the human to tick §6 unread — t
+ depends on. The deferral is honoured only for a row that is genuinely **re-gated later**
+ (:func:`_deferrable` → ``publish.publish_gates``); a row nothing re-runs has no later
+ verdict to defer to and keeps its pass/fail.
++
++A **``pending``** row (issue #1040) is a gate that has NOT RUN YET, and is the only result
++no gate command produces. A ``[[gates.checks]]`` row may declare ``rounds = "settled"``
++(default ``"every"``, :func:`row_rounds`): in a flow that may auto-iterate
++(``cfg.defer_settled_rows``), a Check records such a row ``pending`` instead of running it,
++because the loop may still rebuild the round and the row's verdict cannot change that
++decision. It runs once, on the round that goes to the human, before that round's SUMMARY is
++final (:func:`run_pending`, driven by ``driver.settle``). A gating ``pending`` row rolls
++``overall`` up as ``unverifiable`` (:func:`_finalize`), never as ``pass``; a ``pending``
++row anywhere is a §6 no-verdict item, and ``flow.accept_blockers`` refuses accept while one
++remains, whatever §6's ticks say.
+ """
+ 
+ from __future__ import annotations
+@@ -108,6 +119,20 @@ DEFERRED_MARKER = "PDCA-DEFERRED:"
+ # here because gates is the writer.
+ GATE_LOGS_DIR = state.GATE_LOGS_DIR
+ 
++# Settled-round scheduling (issue #1040). A row's ``rounds`` key: ``"every"`` (the default —
++# today's behaviour) or ``"settled"``. A row Pass A deferred is recorded with the
++# ``PENDING`` result and ``PENDING_REASON`` as its evidence line, and keeps every other
++# field it would have had, so Pass B (:func:`run_pending`) splices its fresh row in place.
++ROUNDS_EVERY = "every"
++ROUNDS_SETTLED = "settled"
++PENDING = "pending"
++PENDING_REASON = ('deferred to the settled round (rounds = "settled") — not run on a round '
++                  "the auto-iterate loop may rebuild")
++# How check-gates.md shows a pending row's result (#1040): the reviewer reads the matrix on
++# Pass A, and a row that "never ran" read as a gate-element defect would be classified IMPL
++# and rebuild every round, so the settled round would never come.
++PENDING_RENDERED = "NOT RUN — scheduled for the settled round (expected; not a finding)"
++
+ 
+ # ----------------------------------------------------------------------------
+ # Gate-promotion lifecycle (issue #156): a check may carry ``promote_after = N``; once it
+@@ -198,12 +223,151 @@ def run_gates(d: Path, cfg: Config) -> dict:
+     (issue #370): the 120-char ``path_line`` is the right *summary*, but it must not be
+     the entire *record* — a gating red that parks the bundle needs its whole basis
+     reconstructable from bundle files alone (the state-is-files doctrine). One file per
+-    rule id, overwritten per Check run."""
++    rule id, overwritten per Check run.
++
++    Under ``cfg.defer_settled_rows`` (set only by a flow that may auto-iterate, issue #1040)
++    each applicable ``rounds = "settled"`` row is recorded ``pending`` instead of run — Pass
++    A of a settled round; :func:`run_pending` is its Pass B. Every other caller — ``pdca
++    run``, ``pdca gates``, the dry and working-tree re-gates — runs every row."""
+     rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
+-                       log_dir=d / GATE_LOGS_DIR, confirm=True)
++                       log_dir=d / GATE_LOGS_DIR, confirm=True,
++                       defer_settled=cfg.defer_settled_rows)
+     return _finalize(rows, name=d.name, write_to=d)
+ 
+ 
++def pending_rows(record: dict) -> list[dict]:
++    """The rows of a ``check-gates.json`` record that have not run yet (issue #1040)."""
++    rows = record.get("rows") if isinstance(record, dict) else None
++    return [r for r in rows or [] if isinstance(r, dict) and r.get("result") == PENDING]
++
++
++def row_rounds(chk: dict, cfg: Config) -> str:
++    """When a ``[[gates.checks]]`` row runs: :data:`ROUNDS_SETTLED` or :data:`ROUNDS_EVERY`
++    (issue #1040).
++
++    Read where the row is consumed, like ``gating`` / ``scope``. Fails CLOSED toward
++    ``"every"`` — a row whose scheduling cannot be read runs more, never less — with a
++    stderr warning naming the row, as ``[gates] confirm_gating_fail`` warns on a bad value:
++    a value other than ``"every"`` / ``"settled"`` (case-insensitive, trimmed), a
++    non-string, and a ``"settled"`` row whose ``id`` is empty or shared with another
++    configured row (``[[gates.checks]]`` or ``[gates] host_ci``), which Pass B could not
++    key its splice on."""
++    raw = chk.get("rounds", ROUNDS_EVERY)
++    rid = chk.get("id", "")
++    value = raw.strip().lower() if isinstance(raw, str) else None
++    if value == ROUNDS_EVERY:
++        return ROUNDS_EVERY
++    if value != ROUNDS_SETTLED:
++        print(f"gates: row {rid or '(no id)'} declares rounds = {raw!r}, which is not "
++              f'"every" or "settled" — running it on every round', file=sys.stderr, flush=True)
++        return ROUNDS_EVERY
++    ids = [c.get("id", "") for c in (*cfg.gates_checks, *cfg.host_ci_checks)]
++    if not rid or ids.count(rid) > 1:
++        why = "has no id" if not rid else "shares its id with another configured row"
++        print(f'gates: row {rid or "(no id)"} declares rounds = "settled" but {why}, so the '
++              "settled round could not key it — running it on every round",
++              file=sys.stderr, flush=True)
++        return ROUNDS_EVERY
++    return ROUNDS_SETTLED
++
++
++def _pending_row(chk: dict) -> dict:
++    """The row Pass A records for a settled row it did not run (issue #1040): the row's own
++    check / rule_id / gating / element, so Pass B's fresh row replaces it in place. Built
++    like the synthetic host-CI ``unverifiable`` row in :func:`_run_checks`."""
++    return _row(f"{chk.get('tier', '?')} {chk.get('label', chk.get('id', ''))}", PENDING,
++                oracle=chk.get("cmd", "") or chk.get("subcmd", ""), rule_id=chk.get("id", ""),
++                path_line=PENDING_REASON, gating=bool(chk.get("gating", True)),
++                element=chk.get("tier", ""))
++
++
++def _unrun_row(row: dict, result: str, why: str) -> dict:
++    """A pending ``row`` resolved WITHOUT running it (issue #1040): same identity, a new
++    ``result`` and the reason as its evidence line."""
++    return _row(row.get("check", ""), result, oracle=row.get("oracle", ""),
++                rule_id=row.get("rule_id", ""), path_line=why[:160],
++                gating=bool(row.get("gating", False)) if result != "none" else False,
++                element=row.get("element", ""))
++
++
++def run_pending(d: Path, cfg: Config) -> tuple[dict, list[dict]]:
++    """Pass B of a settled round (issue #1040): run every row ``d``'s ``check-gates.json``
++    still holds ``pending``, then splice the fresh rows over them in ONE :func:`_finalize`
++    write — all or nothing, so a death while the (slow) rows run leaves every one of them
++    ``pending`` for the resume to re-run.
++
++    Returns ``(record, fresh)``: the record now on disk and the rows that replaced the
++    pending ones. A record with no pending row is returned as read, with ``fresh == []``.
++
++    Each pending id is RESOLVED, never left pending, so ``driver.run_issue`` cannot loop on
++    it: a row still configured under that id runs as configured NOW (with ``confirm=True``,
++    as :func:`run_gates`; a ``target`` that no longer applies records ``none``, as Pass A
++    would leave it out); an id matching no configured row, or more than one, becomes
++    ``unverifiable``; a tree that cannot be reconstructed (or a busy lane) splices in the
++    gating ``worktree-mismatch`` fail row Pass A would have recorded and makes every pending
++    row ``unverifiable`` with the reconstruction error. ``gate-logs/`` is NOT cleared: Pass
++    A's logs stay beside the settled rows'. ``[gates] host_ci`` rows are never pending."""
++    record = json.loads((d / GATES_JSON).read_text(encoding="utf-8"))
++    rows = list(record.get("rows", []))
++    ids: list[str] = []
++    for r in pending_rows(record):
++        if r.get("rule_id", "") not in ids:
++            ids.append(r.get("rule_id", ""))
++    if not ids:
++        return record, []
++    by_id = {r.get("rule_id", ""): r for r in pending_rows(record)}
++    fresh: dict[str, dict] = {}
++    mismatch: list[dict] = []
++    to_run: list[tuple[str, dict]] = []
++    for rid in ids:
++        matches = [c for c in cfg.gates_checks if rid and c.get("id", "") == rid]
++        if len(matches) == 1:
++            to_run.append((rid, matches[0]))
++        else:
++            why = ("row no longer configured" if not matches
++                   else "row id no longer unique in [[gates.checks]]")
++            fresh[rid] = _unrun_row(by_id[rid], "unverifiable", f"settled round: {why}")
++    if to_run:
++        labels = _bundle_target(d, cfg.gate_target_match, cfg.gate_target_default,
++                                cfg.gate_target_flags)
++        hold = contextlib.ExitStack()
++        try:
++            wt, ovf_primary = worktree.for_gate(d, cfg, hold=hold)
++        except worktree.WorktreeError as exc:
++            hold.close()
++            print(f"gates: {exc} — failing closed, no settled row was run", file=sys.stderr)
++            mismatch = [_mismatch_row(exc)]
++            for rid, _chk in to_run:
++                fresh[rid] = _unrun_row(by_id[rid], "unverifiable",
++                                        "settled round could not reconstruct the tree — "
++                                        f"{mismatch[0]['path_line']}")
++        else:
++            try:
++                for rid, chk in to_run:
++                    if not _applies(chk, ("repo", "bundle"), labels):
++                        fresh[rid] = _unrun_row(by_id[rid], "none",
++                                                f"skipped (target={chk.get('target')})")
++                        continue
++                    fresh[rid] = _run_one(chk, cfg=cfg, cwd=cfg.root, bundle=d,
++                                          runner=cfg.gates_runner, worktree_path=wt,
++                                          default_timeout=cfg.gates_default_timeout_secs,
++                                          log_dir=d / GATE_LOGS_DIR, confirm=True)
++            finally:
++                if ovf_primary is not None and wt is not None:
++                    worktree.overflow_remove(ovf_primary, wt)
++                hold.close()
++    spliced: list[dict] = []
++    for r in rows:
++        if isinstance(r, dict) and r.get("result") == PENDING:
++            spliced += mismatch
++            mismatch = []
++            spliced.append(fresh[r.get("rule_id", "")])
++        else:
++            spliced.append(r)
++    result = _finalize(spliced, name=record.get("issue_dir", d.name), write_to=d)
++    return result, [fresh[rid] for rid in ids]
++
++
+ def _close_matrix_rows() -> list[dict]:
+     """The 5/5/1 for a close-disposition bundle: every gate element N/A (no patch to
+     verify). Each gate element is a non-gating ``none`` row, so ``overall`` = pass."""
+@@ -345,13 +509,25 @@ def _applies(chk: dict, scopes: tuple[str, ...], labels: frozenset[str] | None)
+     return want <= labels
+ 
+ 
++def _mismatch_row(exc: Exception) -> dict:
++    """The synthetic gating red for a tree that cannot be made to match patch.diff (#296)."""
++    return _row("C4 Verification (worktree mismatch)", "fail",
++                oracle="worktree reconstruction (base + patch.diff)",
++                rule_id="worktree-mismatch", path_line=str(exc).splitlines()[0][:160],
++                gating=True, element="C4")
++
++
+ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[str, ...],
+                 worktree_override: Path | None = None,
+-                log_dir: Path | None = None, confirm: bool = False) -> list[dict]:
++                log_dir: Path | None = None, confirm: bool = False,
++                defer_settled: bool = False) -> list[dict]:
+     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
+     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
+     # working-tree and integration re-gates keep one run per row, so a red there blocks
+     # exactly as before.
++    # ``defer_settled`` (issue #1040): record each ``rounds = "settled"`` row ``pending``
++    # rather than run it. Only :func:`run_gates` passes it, and only when a flow that may
++    # auto-iterate set ``cfg.defer_settled_rows``; host-CI rows are never deferred.
+     # No configured gates → the offline stub: the full 5/5/1 with the mechanical
+     # gate elements stub-passed (so the offline slice runs green). A declared
+     # [gates] host_ci row counts as real configuration too (#311).
+@@ -383,11 +559,7 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+         except worktree.WorktreeError as exc:
+             hold.close()
+             print(f"gates: {exc} — failing closed, no gate was run", file=sys.stderr)
+-            return _assemble_matrix([_row(
+-                "C4 Verification (worktree mismatch)", "fail",
+-                oracle="worktree reconstruction (base + patch.diff)",
+-                rule_id="worktree-mismatch", path_line=str(exc).splitlines()[0][:160],
+-                gating=True, element="C4")], stub=False)
++            return _assemble_matrix([_mismatch_row(exc)], stub=False)
+     else:
+         wt, ovf_primary = None, None
+     if log_dir is not None:
+@@ -406,6 +578,13 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+                           f"(target={chk.get('target')}, bundle labels {set(labels)})",
+                           file=sys.stderr, flush=True)
+                 continue
++            # Read first, whether or not this run defers: a bad `rounds` warns wherever the
++            # row is consumed, not only in the flow that would have deferred it.
++            if row_rounds(chk, cfg) == ROUNDS_SETTLED and defer_settled:
++                print(f"  · gate {chk.get('id', '')} deferred to the settled round "
++                      '(rounds = "settled")', file=sys.stderr, flush=True)
++                configured.append(_pending_row(chk))
++                continue
+             configured.append(_run_one(chk, cfg=cfg, cwd=cwd, bundle=bundle,
+                                        runner=cfg.gates_runner,
+                                        worktree_path=wt,
+@@ -939,10 +1118,13 @@ def _finalize(rows: list[dict], *, name: str, write_to: Path | None) -> dict:
+     # green: a reader of `overall` with no §6 in its path (the CLI's exit code, the flow's
+     # between-waves re-gate) must see that no verdict was reached; the row is also routed to
+     # §6 NEEDS-HUMAN. `deferred` (#401) owes its verdict to the later re-gate that re-runs
+-    # the row, so it does not count; nor do `none` rows or advisory rows.
++    # the row, so it does not count; nor do `none` rows or advisory rows. A gating `pending`
++    # row (#1040) has not run at all, so it is no green either: it rolls up as
++    # `unverifiable`, the existing no-verdict value, and every reader of `overall` keeps
++    # its three values.
+     gating = {r["result"] for r in rows if r["gating"]}
+     overall = ("fail" if "fail" in gating
+-               else "unverifiable" if "unverifiable" in gating
++               else "unverifiable" if "unverifiable" in gating or PENDING in gating
+                else "pass")
+     result = {"issue_dir": name, "overall": overall, "rows": rows}
+     if write_to is not None:
+@@ -1033,8 +1215,9 @@ def render_md(result: dict) -> str:
+                       "| Check | Result | Oracle | Rule | Evidence | Gating |",
+                       "|---|---|---|---|---|---|"])
+         for r in rows:
++            shown = PENDING_RENDERED if r["result"] == PENDING else r["result"]
+             lines.append(
+-                f"| {r['check']} | {r['result']} | {r['oracle']} | "
++                f"| {r['check']} | {shown} | {r['oracle']} | "
+                 f"{r['rule_id'] or '—'} | {r['path_line'] or '—'} | "
+                 f"{'yes' if r['gating'] else 'no'} |"
+             )
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 6db729a..a020905 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -7834,7 +7834,10 @@ _REVIEW_PROMPT = (
+     "finding: the gate ran, found its subject absent BY DESIGN (the artifacts it audits "
+     "are drafted later), and its substantive verdict is owed to a gate that re-runs it at "
+     "publish — the row's evidence line says which. Record it `N/A` with that reason and do "
+-    "NOT escalate it to NEEDS-HUMAN. Write check-review.md: open it "
++    "NOT escalate it to NEEDS-HUMAN. A row whose `result` is `pending` is "
++    f"{gates.PENDING_RENDERED}: the row has not run on this round yet, by schedule, and runs "
++    "before the round reaches the human. Record it `N/A` with that reason; do NOT read it as "
++    "a FAIL and do NOT escalate it to NEEDS-HUMAN. Write check-review.md: open it "
+     "with a one-line outline of the task under review (the bug to fix / functionality to "
+     "implement), then a complete verdict table — one row for EVERY element of the "
+     "5/5/1 matrix, in order:\n"
+diff --git a/template/src/pdca_harness/state.py b/template/src/pdca_harness/state.py
+index c6817c4..86a84fb 100644
+--- a/template/src/pdca_harness/state.py
++++ b/template/src/pdca_harness/state.py
+@@ -133,6 +133,13 @@ _QUOTED_SUFFIX = "(quoted from the leaf's own output — not the harness's marke
+ # writer) and the archive list below share one spelling.
+ GATE_LOGS_DIR = "gate-logs"
+ 
++# The settled round's resume marker (issue #1040): ``driver.settle`` writes it before Pass B
++# runs the ``rounds = "settled"`` gate rows Pass A recorded ``pending``, and removes it only
++# once the fresh rows are spliced into ``check-gates.json`` and SUMMARY.md is re-assembled.
++# While it exists, §6 carries a no-verdict item (``assemble.collect_needs_human``) and
++# ``flow.accept_blockers`` refuses accept, ticked or not; ``driver.run_issue`` resumes it.
++SETTLE_MARKER = "check-settle.inprogress"
++
+ # Everything Do and Check write, i.e. everything downstream of brief.md. Includes the
+ # close marker (issue #60) so an iterate archives it too — reopening a close bundle to a
+ # fix path then clears the marker and runs the real Do+Check band.
+@@ -179,6 +186,9 @@ DOWNSTREAM_OF_BRIEF = [
+     # A refused accept's record (#782): about THIS attempt's patch, so it goes with it, and
+     # the count of sessions offered since starts over for the rebuilt attempt.
+     SAME_WAVE_REFUSAL,
++    # An unfinished settled round (#1040): about THIS attempt's gate record, so an iterate
++    # archives it with that record and the rebuilt attempt starts with no Pass B owed.
++    SETTLE_MARKER,
+ ]
+ 
+ # Cycle artifacts matched by pattern rather than name. ONE definition, read by both
+@@ -266,6 +276,7 @@ EVIDENCE_OWNERS: dict[str, str] = {
+     "check-*.error.log": OWNER_CHECK,
+     "check-*.memory.jsonl": OWNER_CHECK,
+     "size-signal.json": OWNER_CHECK,
++    SETTLE_MARKER: OWNER_CHECK,
+     DEPENDENCY_ADJUDICATION: OWNER_CHECK,
+     "SUMMARY.md": OWNER_CHECK,
+     # Sign-off and after: the decision (applied with no human present when found), its
+diff --git a/template/tests/test_settled_rounds.py b/template/tests/test_settled_rounds.py
+new file mode 100644
+index 0000000..996850a
+--- /dev/null
++++ b/template/tests/test_settled_rounds.py
+@@ -0,0 +1,397 @@
++"""Settled-round gate rows (issue #1040; stdlib unittest).
++
++A ``[[gates.checks]]`` row may declare ``rounds = "settled"``. In a flow that may
++auto-iterate, such a row is not run on a Check round the loop rebuilds: Pass A records it
++``pending``, and it runs exactly once, on the round that stops for the human, before that
++round's SUMMARY is final (Pass B). No bundle reaches the human with a row that never ran on
++its patch: a ``pending`` row, or an unfinished Pass B (``check-settle.inprogress``), is a §6
++no-verdict item, and accept is refused on it whatever §6's ticks say. ``pdca run``
++(``driver.run_issue`` outside a deferring flow) never defers, and settles a leaked row.
++
++Offline: stub builder, a stubbed reviewer and sign-off, and REAL gate commands. Each settled
++row's command appends a line to a counter file under the test's tmpdir, so "how many times
++did it run" is read off the disk, never off a mock. The gating row fails on rounds 1 and 2
++and passes on round 3, keyed on the round's archives (``iteration-v2/`` exists only from
++round 3 on) rather than on a raw invocation count, because #371 confirm-once re-runs a
++failed gating row once per Check.
++
++Red-leg constraint (brief, run-verify.sh): the module imports only names that exist before
++the change. The new result, the new row value and the resume marker are spelled here as
++string literals (``"pending"``, ``"settled"``, ``"check-settle.inprogress"``), so with the
++production change reverted the module still imports and every leg that binds goes red.
++"""
++
++from __future__ import annotations
++
++import io
++import json
++import shutil
++import tempfile
++import unittest
++from contextlib import redirect_stderr, redirect_stdout
++from pathlib import Path
++from types import SimpleNamespace
++from unittest import mock
++
++from pdca_harness import assemble, autoiterate, cli, driver, flow, gates, leaves, state
++from pdca_harness.config import Config, LeafConfig
++
++# The literals the brief fixes (see the module docstring for why they are not imported).
++PENDING = "pending"
++MARKER = "check-settle.inprogress"
++
++_CLEAN_REVIEW = "All advisory items PASS.\n"
++_TODAY = "2026-12-11"
++
++# Fails on rounds 1 and 2, passes on round 3: `iteration-v2/` is archived by the second
++# rebuild, so it exists only once round 3 is being Checked. Deterministic per round, so the
++# #371 confirm re-run of a red (same command, same tree) agrees with the first run.
++_GATING = {"id": "C4-verify", "tier": "C4", "label": "verify red->green", "scope": "bundle",
++           "gating": True, "cmd": 'test -d "$PDCA_BUNDLE/iteration-v2"'}
++
++
++def _config(root: Path) -> Config:
++    cfg = Config(
++        root=root,
++        bundle_root=root / "results",
++        process_dir=root / "process",
++        templates_dir=root / "templates",
++        default_branch="main",
++        tracker_system="github",
++        tracker_url="",
++        issue_id_example="#1",
++        builder=LeafConfig(mode="stub", family="claude"),
++        reviewer=LeafConfig(mode="stub", family="codex"),
++        planner=LeafConfig(mode="stub", family="claude", interactive=True),
++        signoff=LeafConfig(mode="stub", family="claude", interactive=True),
++        publisher=LeafConfig(mode="stub", family="claude", interactive=True),
++        act=LeafConfig(mode="stub", family="claude", interactive=True),
++        auto_iterate=True,
++        max_auto_iters=3,
++        # Hermetic: an absent target checkout inside the tmp root, so worktree isolation
++        # legitimately does not apply and the gates run in place.
++        repo_checkouts={"example-org/example-repo": str(root / "example-repo")},
++    )
++    # The size backstop fires at 2 rounds by design (#324) and would stop the loop for a
++    # different reason than the one under test (as test_autoiterate.py:619 does).
++    cfg.size_signal = {"rounds": 0}
++    return cfg
++
++
++def _rows(path: Path) -> list[dict]:
++    return json.loads(path.read_text(encoding="utf-8"))["rows"]
++
++
++def _row(path: Path, rule_id: str) -> dict:
++    found = [r for r in _rows(path) if r.get("rule_id") == rule_id]
++    assert len(found) == 1, f"{rule_id} rows in {path}: {found}"
++    return found[0]
++
++
++def _section6(summary: Path) -> str:
++    """The §6 assembly wrote: the section under the LAST `## 6. NEEDS-HUMAN` heading."""
++    text = summary.read_text(encoding="utf-8")
++    return text.rsplit("## 6. NEEDS-HUMAN", 1)[1].split("\n## ", 1)[0]
++
++
++def _gate_lines(summary: Path) -> list[str]:
++    """SUMMARY §3 / §4 gate lines (`- <check>: <result> — <evidence>`)."""
++    text = summary.read_text(encoding="utf-8")
++    body = text.split("## 3. Correctness", 1)[1].split("## 5. Advisory review", 1)[0]
++    return [ln for ln in body.splitlines() if ln.startswith("- ")]
++
++
++def _tick_all(summary: Path) -> None:
++    summary.write_text(summary.read_text(encoding="utf-8").replace("- [ ]", "- [x]"),
++                       encoding="utf-8")
++
++
++class _Base(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.cfg = _config(self.tmp)
++        self.counter = self.tmp / "settled-row-runs"
++        self.reviews: list[int] = []   # the settled row's run count at each reviewer call
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    # -- fixtures ---------------------------------------------------------------------
++    def runs(self) -> int:
++        """How many times the settled row's command actually ran."""
++        if not self.counter.exists():
++            return 0
++        return len(self.counter.read_text(encoding="utf-8").splitlines())
++
++    def settled_row(self, *, rounds: object = "settled", fails: bool = False,
++                    gating: bool = False) -> dict:
++        cmd = f'echo run >> "{self.counter}"' + ("; exit 1" if fails else "")
++        return {"id": "T3-slow", "tier": "T3", "label": "slow suite", "scope": "bundle",
++                "gating": gating, "rounds": rounds, "cmd": cmd}
++
++    def planned(self, iid: str) -> Path:
++        """A fresh PLANNED bundle: an authored brief, nothing built yet."""
++        d = self.cfg.bundle(iid)
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text("- **Slug:** settled-rows\n", encoding="utf-8")
++        self.assertEqual(state.state(d), state.PLANNED)
++        return d
++
++    def at_signoff(self, iid: str, rows: list[dict]) -> Path:
++        """A bundle at AWAITING_SIGNOFF whose check-gates.json holds ``rows``, assembled the
++        way the driver assembles it."""
++        d = self.planned(iid)
++        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
++        (d / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")
++        gates._finalize(gates._assemble_matrix(rows, stub=False), name=d.name, write_to=d)
++        assemble.assemble_summary(d, self.cfg)
++        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
++        return d
++
++    def pending_row(self, *, gating: bool = False) -> dict:
++        """What Pass A records for the settled row (built from pre-existing API)."""
++        chk = self.settled_row(gating=gating)
++        return gates._row("T3 slow suite", PENDING, oracle=chk["cmd"], rule_id="T3-slow",
++                          path_line='deferred to the settled round (rounds = "settled")',
++                          gating=gating, element="T3")
++
++    # -- stubbed leaves ---------------------------------------------------------------
++    def review(self, bundle: Path, cfg: Config) -> None:
++        self.reviews.append(self.runs())
++        (bundle / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")
++
++    @staticmethod
++    def accept(b: Path) -> None:
++        """A human who clears §6 and accepts."""
++        _tick_all(b / "SUMMARY.md")
++        (b / leaves.SIGNOFF_DECISION).write_text("accept\n", encoding="utf-8")
++
++    def drive_wave(self, d: Path) -> str:
++        """`pdca flow <id>`'s path (`flow_ids` → `_drive_and_act` → `_drive_wave`)."""
++        buf = io.StringIO()
++        with mock.patch.object(leaves, "run_signoff_batch",
++                               lambda cfg, bundles: [self.accept(b) for b in bundles]), \
++             mock.patch.object(leaves, "run_review", self.review), \
++             redirect_stderr(buf), redirect_stdout(io.StringIO()):
++            flow._drive_wave(self.cfg, [d], by="t", today=_TODAY, max_passes=6)
++        return buf.getvalue()
++
++    def drive_flow(self, iid: str) -> str:
++        """The single-bundle loop: rounds 2 and 3 are Checked inside
++        `_apply_decision → driver.run_issue`, not by the loop's own `run_issue`."""
++        buf = io.StringIO()
++        with mock.patch.object(leaves, "run_signoff", lambda b, cfg: self.accept(b)), \
++             mock.patch.object(leaves, "run_review", self.review), \
++             redirect_stderr(buf), redirect_stdout(io.StringIO()):
++            flow.flow(self.cfg, iid, today=_TODAY, do_publish=False)
++        return buf.getvalue()
++
++    # -- shared assertions ------------------------------------------------------------
++    def assert_rebuilt_rounds_recorded_pending(self, d: Path) -> None:
++        """(b) Each archived (rebuilt) round recorded the settled row `pending`, with a
++        reason — never `pass`, and never #401's `deferred`."""
++        for n in (1, 2):
++            row = _row(d / f"iteration-v{n}" / "check-gates.json", "T3-slow")
++            self.assertEqual(row["result"], PENDING, f"iteration-v{n}: {row}")
++            self.assertTrue(row["path_line"].strip(), f"iteration-v{n}: no reason given")
++
++    def assert_handed_over_without_pending(self, d: Path) -> None:
++        """(c) The round handed to the human holds no `pending` row anywhere."""
++        self.assertEqual([r for r in _rows(d / "check-gates.json")
++                          if r.get("result") == PENDING], [])
++        self.assertFalse(any(": pending" in ln for ln in _gate_lines(d / "SUMMARY.md")),
++                         _gate_lines(d / "SUMMARY.md"))
++        self.assertNotIn("NEVER RAN", (d / "SUMMARY.md").read_text(encoding="utf-8"))
++        self.assertFalse((d / MARKER).exists())
++
++
++class WavePath(_Base):
++    """(a) The path `pdca flow <id>` takes: every Check runs through `_build_all →
++    _advance_one → driver.advance`."""
++
++    def test_settled_row_runs_once_on_the_round_handed_to_the_human(self) -> None:
++        self.cfg.gates_checks = [_GATING, self.settled_row()]
++        d = self.planned("SWAVE")
++        self.drive_wave(d)
++
++        self.assertEqual(autoiterate.count(d), 2)              # two rebuilt rounds …
++        self.assertEqual(self.runs(), 1)                       # … and ONE settled run
++        self.assertEqual(_row(d / "check-gates.json", "T3-slow")["result"], "pass")
++        self.assert_rebuilt_rounds_recorded_pending(d)         # (b)
++        self.assert_handed_over_without_pending(d)             # (c)
++        self.assertEqual(state.state(d), state.COMPLETE)       # the human could accept it
++
++    def test_a_typo_in_rounds_runs_the_row_every_round_and_names_it(self) -> None:
++        """(g) Fail closed: an unreadable schedule makes a row run more, never less."""
++        self.cfg.gates_checks = [_GATING, self.settled_row(rounds="setled")]
++        d = self.planned("STYPO")
++        err = self.drive_wave(d)
++
++        self.assertEqual(self.runs(), 3)
++        warned = [ln for ln in err.splitlines() if "T3-slow" in ln and "setled" in ln]
++        self.assertTrue(warned, "no stderr warning names the row and its bad `rounds`")
++        self.assertEqual(_row(d / "iteration-v1" / "check-gates.json", "T3-slow")["result"],
++                         "pass")
++
++    def test_a_non_green_settled_row_re_runs_the_reviewer_after_pass_b(self) -> None:
++        """(i) The reviewer's verdict must not predate the settled row's evidence."""
++        self.cfg.gates_checks = [_GATING, self.settled_row(fails=True)]
++        d = self.planned("SREVIEW")
++        self.drive_wave(d)
++
++        # Three Pass-A reviews (none had the row's evidence), then one more AFTER it ran.
++        self.assertEqual(self.reviews, [0, 0, 0, 1])
++        self.assertEqual(_row(d / "check-gates.json", "T3-slow")["result"], "fail")
++        self.assert_handed_over_without_pending(d)
++
++    def test_a_green_settled_row_does_not_re_run_the_reviewer(self) -> None:
++        """(i), the negative: a `pass` is not new evidence about the patch."""
++        self.cfg.gates_checks = [_GATING, self.settled_row()]
++        d = self.planned("SNOREVIEW")
++        self.drive_wave(d)
++
++        self.assertEqual(self.reviews, [0, 0, 0])
++        self.assertEqual(self.runs(), 1)
++
++
++class SingleBundleLoop(_Base):
++    """(a′) `flow.flow`: rounds 2 and 3 are Checked inside `_apply_decision →
++    driver.run_issue`, so a deferral set only around the first Check fails here."""
++
++    def test_settled_row_runs_once_across_rebuilds_inside_apply_decision(self) -> None:
++        self.cfg.gates_checks = [_GATING, self.settled_row()]
++        d = self.planned("SFLOW")
++        self.drive_flow("SFLOW")
++
++        self.assertEqual(autoiterate.count(d), 2)
++        self.assertEqual(self.runs(), 1)
++        self.assert_rebuilt_rounds_recorded_pending(d)
++        self.assert_handed_over_without_pending(d)
++        self.assertEqual(state.state(d), state.COMPLETE)
++
++
++class PdcaRunNeverDefers(_Base):
++    def test_run_issue_with_auto_iterate_on_runs_the_settled_row_once(self) -> None:
++        """(e) `cfg.auto_iterate` is also set by `[driver].auto_iterate` /
++        `PDCA_AUTO_ITERATE`, which plain `pdca run` reads — and `pdca run` never defers."""
++        self.cfg.gates_checks = [self.settled_row()]
++        d = self.planned("SRUN")
++        with mock.patch.object(leaves, "run_review", self.review), \
++             redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            final = driver.run_issue(d, self.cfg)
++
++        self.assertEqual(final, state.AWAITING_SIGNOFF)
++        self.assertEqual(self.runs(), 1)
++        self.assertEqual(_row(d / "check-gates.json", "T3-slow")["result"], "pass")
++        self.assertFalse((d / MARKER).exists())
++
++
++class UnwaivableRefusal(_Base):
++    """(d) No accept over a row that never ran, or over an unfinished Pass B — and a §6 tick
++    does not change that: the refusal reads check-gates.json and the marker, not §6."""
++
++    def _assert_refused(self, d: Path, needle: str) -> None:
++        _tick_all(d / "SUMMARY.md")
++        self.assertNotIn("- [ ]", _section6(d / "SUMMARY.md"))     # every §6 row ticked
++        blockers = flow.accept_blockers(d)
++        self.assertTrue(any(needle in b for b in blockers), blockers)
++        # Both accept paths take their C6 read from `accept_blockers`.
++        args = SimpleNamespace(issue_id=d.name.removeprefix("issue_"), accept=True,
++                               iterate_do=False, iterate_plan=False, discontinue=False,
++                               by="t", delta="")
++        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            self.assertEqual(cli._signoff(self.cfg, args), 1)
++            (d / leaves.SIGNOFF_DECISION).write_text("accept\n", encoding="utf-8")
++            outcome = flow._apply_decision(self.cfg, d, by="t", today=_TODAY,
++                                           apply_now=False)
++        self.assertEqual(outcome, "blocked")
++        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
++
++    def test_a_pending_row_is_a_section_6_item_and_a_tick_does_not_clear_it(self) -> None:
++        self.cfg.gates_checks = [self.settled_row()]
++        d = self.at_signoff("SREFUSE", [self.pending_row()])
++        self.assertIn("T3-slow", _section6(d / "SUMMARY.md"))
++        self._assert_refused(d, "T3-slow")
++
++    def test_an_unfinished_pass_b_is_a_section_6_item_and_refuses_accept(self) -> None:
++        self.cfg.gates_checks = [self.settled_row()]
++        d = self.at_signoff("SMARKER", [gates._row("T3 slow suite", "pass", oracle="true",
++                                                   rule_id="T3-slow", element="T3")])
++        (d / MARKER).write_text("", encoding="utf-8")
++        assemble.assemble_summary(d, self.cfg)
++        self.assertIn(MARKER, _section6(d / "SUMMARY.md"))
++        self._assert_refused(d, MARKER)
++
++
++class RollUp(_Base):
++    """(f) A gating row that never ran is no green; an advisory one changes nothing."""
++
++    def test_gating_pending_rolls_overall_up_as_unverifiable(self) -> None:
++        green = gates._row("C4 verify", "pass", oracle="true", rule_id="C4", gating=True,
++                           element="C4")
++        result = gates._finalize([green, self.pending_row(gating=True)], name="x",
++                                 write_to=None)
++        self.assertEqual(result["overall"], "unverifiable")
++
++    def test_a_fail_still_outranks_a_gating_pending_row(self) -> None:
++        red = gates._row("C4 verify", "fail", oracle="false", rule_id="C4", gating=True,
++                         element="C4")
++        result = gates._finalize([red, self.pending_row(gating=True)], name="x",
++                                 write_to=None)
++        self.assertEqual(result["overall"], "fail")
++
++    def test_advisory_pending_leaves_overall_unchanged(self) -> None:
++        green = gates._row("C4 verify", "pass", oracle="true", rule_id="C4", gating=True,
++                           element="C4")
++        result = gates._finalize([green, self.pending_row(gating=False)], name="x",
++                                 write_to=None)
++        self.assertEqual(result["overall"], "pass")
++
++
++class Resume(_Base):
++    """(h) An interrupted Pass B is resumed by `driver.run_issue` (`pdca run`), and an
++    iterate archives its marker with the attempt."""
++
++    def test_the_marker_is_archived_with_its_attempt(self) -> None:
++        self.assertIn(MARKER, state.DOWNSTREAM_OF_BRIEF)
++
++    def test_a_death_while_the_rows_ran_re_runs_every_row_still_pending(self) -> None:
++        """(h1) The marker is present and the row is still `pending`."""
++        self.cfg.gates_checks = [self.settled_row()]
++        d = self.at_signoff("SRESUME1", [self.pending_row()])
++        (d / MARKER).write_text("", encoding="utf-8")
++        with mock.patch.object(leaves, "run_review", self.review), \
++             redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            final = driver.run_issue(d, self.cfg)
++
++        self.assertEqual(final, state.AWAITING_SIGNOFF)
++        self.assertEqual(self.runs(), 1)
++        self.assertEqual(_row(d / "check-gates.json", "T3-slow")["result"], "pass")
++        self.assertFalse((d / MARKER).exists())
++        self.assertNotIn("NEVER RAN", (d / "SUMMARY.md").read_text(encoding="utf-8"))
++        self.assertEqual(flow.accept_blockers(d), [])      # nothing left to refuse on
++
++    def test_a_death_after_the_splice_does_not_pay_for_the_rows_again(self) -> None:
++        """(h2) The marker is present and the rows are already spliced."""
++        self.cfg.gates_checks = [self.settled_row()]
++        d = self.at_signoff("SRESUME2", [self.pending_row()])  # SUMMARY from Pass A …
++        spliced = gates._row("T3 slow suite", "pass", oracle="true", rule_id="T3-slow",
++                             path_line="ran on the settled round", element="T3")
++        gates._finalize(gates._assemble_matrix([spliced], stub=False), name=d.name,
++                        write_to=d)                           # … rows already spliced
++        (d / MARKER).write_text("", encoding="utf-8")
++        with mock.patch.object(leaves, "run_review", self.review), \
++             redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            final = driver.run_issue(d, self.cfg)
++
++        self.assertEqual(final, state.AWAITING_SIGNOFF)
++        self.assertEqual(self.runs(), 0)                       # the paid row is not re-run
++        self.assertEqual(self.reviews, [])                     # a green row: no re-review
++        self.assertFalse((d / MARKER).exists())
++        # Re-assembled from the spliced record, not left as Pass A wrote it.
++        self.assertIn("- T3 slow suite: pass — ran on the settled round",
++                      _gate_lines(d / "SUMMARY.md"))
++
++
++if __name__ == "__main__":
++    unittest.main()
