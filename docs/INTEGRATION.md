@@ -38,12 +38,15 @@
     says which kind it is.
   - **Candidate soak on this instance before any release tag.** pdca-pdca runs every
     `vX.Y.Z` before third parties get it:
-    1. Once the milestone's issues are merged, tag a candidate on `main` in PEP 440
-       form, e.g. `v0.61.0rc1` (not `-rc.1`). Copier skips pre-release tags unless
-       `--prereleases` is passed or the tag is named, so third parties' plain
-       `copier update` never picks it up.
+    1. Once the milestone's issues are merged, tag the first candidate,
+       `vX.Y.Z-rc1` (e.g. `v0.60.0-rc1`), as the target README §Releases does. For a
+       `vX.Y.0` this commit also cuts `release/<X.Y>` from `main`; add it to the live
+       lines in §2's branch map. §2's
+       release-candidate rule says where later changes go. Copier reads the tag as a
+       pre-release under PEP 440 and skips it unless `--prereleases` is passed or the
+       tag is named, so third parties' plain `copier update` never picks it up.
     2. Upgrade on a branch or a separate worktree, never on `main` directly:
-       `copier update --vcs-ref v0.61.0rc1`. Resolve the three-way merges on
+       `copier update --vcs-ref v0.61.0-rc1`. Resolve the three-way merges on
        template-owned files this instance has edited, then `make check`.
     3. Run real cycles on the candidate. `pdca-pdca flow` on issues from the next
        milestone, so the candidate builds its successor. `pdca-pdca status` over the
@@ -52,8 +55,10 @@
        codex Check leaf, gate evidence, the sign-off guard), and one Act review on
        the candidate-built bundles.
     4. Exit: no regression over the agreed number of cycles → tag `vX.Y.Z` on the
-       **same commit** as the last candidate and close the milestone. A regression
-       is filed against the milestone, fixed, and re-tagged `rc<N+1>`.
+       **same commit** as the last candidate, close the milestone, and update the
+       live lines in §2's branch map. A regression
+       is filed against the milestone, fixed on the release branch (§2), and
+       re-tagged `rc<N+1>` there.
     5. Keep the way back: this instance is what repairs the harness, so `main` stays
        on the released version until the candidate passes.
 
@@ -64,14 +69,37 @@
   planner reads the full issue thread via `gh`; no scrape script exists or is needed.
 
 ## 2. Branch-target rules
-- **Per-area branch map** (both in `eduralph/pdca-harness`):
+- **Per-area branch map** (all in `eduralph/pdca-harness`). Live lines:
+  **`release/0.59`** (maintained, latest release `v0.59.1`) and **`release/0.60`**
+  (candidate, `v0.60.0-rc1`, until `v0.60.0` ships).
+  - A fix for a regression in the candidate → the candidate's branch, then merged
+    forward to `main` (see the release-candidate rule).
   - A bug fix that qualifies for maintenance (see the rule below) → both `main` and
-    `release/<X.Y>` of the latest release, currently **`release/0.59`**, in either order
-    (see the cross-version rules).
+    the maintained `release/<X.Y>`, in either order (see the cross-version rules).
   - Everything else → `main`.
+
+  Keep the live lines current in the same PR that records a release step: add the
+  candidate's branch when `vX.Y.0-rc1` is tagged, mark it maintained and drop the
+  previous branch when `vX.Y.0` ships, and update the latest-release tag when a
+  maintenance patch is tagged.
 
   Changes to **this instance itself** (pdca.toml, engine/, docs/) are ordinary
   pdca-pdca PRs to its own `main`, outside the cycle machinery.
+- **Release-candidate rule:** from the first candidate `vX.Y.0-rc1` until `vX.Y.0`
+  ships, `release/<X.Y>` (cut from `main` at `rc1`) is the candidate's line, as the
+  target README §Releases says:
+  - A fix for a candidate regression, filed against the milestone being soaked, targets
+    `release/<X.Y>`. It goes **release first** (see the cross-version rules): merge it
+    forward to `main`, and tag `rc<N+1>` and the final `vX.Y.0` on the release branch.
+  - Everything else, including the next milestone's issues that the soak runs on the
+    candidate (§1), targets `main`. It does not go on the release branch, so a
+    candidate changes only by fixes.
+  - The previous release branch is still the maintained line until `vX.Y.0` ships.
+    A maintenance fix goes there and to `main`, and also to the candidate's branch if
+    it reproduces on the candidate; otherwise `vX.Y.0` ships without it.
+
+  A regression found while soaking `v0.60.0-rc1` is fixed on `release/0.60`, while
+  0.61 work merges to `main`.
 - **Override convention:** the brief's `Repo + branch target` field; disputes in
   the PR review thread.
 - **Cross-version rules:** a fix can travel in either direction, as ADR-0020 §4 of the target
