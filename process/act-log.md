@@ -2785,3 +2785,91 @@ Open Act items (owner: the human; revisit at the next review):
 - #1117: no reviewer T3 row cites `test_leaf_sandbox_install`.
 - #761 / #1093: split-child plan advisories stop reporting stale sibling citations and
   missing `sources/`.
+
+# Act review — 2026-12-10 — cycles considered: issue_918, issue_1038, issue_1060, issue_1066, issue_1089
+
+Twenty-fourth Act review (held 2026-12-11 against the index frozen 2026-12-10). Five
+bundles, all `merged-wider`. Draft PRs on eduralph/pdca-harness (all still draft/OPEN):
+1060 → #1121, 1066 → #1122, 1089 → #1123, 918 → #1124, 1038 → #1125. The index lists 183
+bundles; the other 178 were handled at earlier reviews. **No process delta.** Seven issues
+filed upstream and one comment.
+
+## What the cycles' records exposed
+
+- **A codex reviewer failed with no verdict again, and the bundle does not record why.**
+  1089's Check reviewer (codex) exited 1. `results/issue_1089/check-review.error.log`
+  holds only `Reading prompt from stdin...` plus memory telemetry. 1099's log has no cause
+  either; the `cyber_policy` diagnosis behind #1105 came from reading the session. That is
+  2 codex reviewer failures with no verdict in about 11 patch bundles across two reviews.
+  Cause: on `rc != 0`, `_invoke` writes only the stderr tail and telemetry to
+  `*.error.log` (`../pdca-harness/template/src/pdca_harness/leaves.py:893-905`, main
+  `f2a472e`). The codex `--json` stream's error event is dropped. #1105 cannot classify a
+  refusal it never sees. Filed as #1126 (below).
+- **Sign-off follow-ups are still not filed at publish. This is the fifth review in a
+  row.** No `publish.json` in this wave has a follow-up field. There are 7 §10 follow-ups:
+  one each from 1038, 1060 and 1089, and four from 918. #636 and #1095 are still OPEN.
+  Act filed six of them by hand (the human later declined one, #1131). The seventh is a host check, not a code change; it is
+  kept as an open Act item.
+- **The same two false T3 failures appear in 1060 and 918.** One is the publisher `PATH`
+  mismatch (#1066). The other is `template/tests/test_leaf_sandbox_install.py:1299`
+  (#1117). The 1066 cycle produced the #1066 fix, but #1122 is still a draft and the issue
+  is still OPEN. Effectiveness cannot be judged until it merges.
+- **Rounds to pass:** 1066: 0, 1089: 2, 1060: 3, 1038: 4, 918: 5. Median 3 (2026-12-09:
+  3). 918 was sized "watch" (score 3) and took 5 rounds, a sizer under-estimate. 1038 was
+  sized "oversized" and took 4. Both are already covered by #719 and instance #123; no new
+  item.
+- **Expected repeats, no action:** T5 / C1 prior-art rows (pending #575), fitness-to-purpose
+  rows (only the human decides these), and plan-advisory benefit lines. All 5 briefs were
+  revised (4–7 findings). 1060's advisory found an incomplete list of tests to update,
+  which would have gone red at Do.
+
+## Process deltas
+
+None, agreed with the human. Revisited and not taken: moving `[leaves.reviewer]`
+(`pdca.toml:352`) off `codex`. The 2026-12-09 entry said to revisit this if the reviewer
+failure recurred. It has, but 1089's cause is unknown. Decision: capture the cause first
+(#1126), then decide on evidence. Revisit at the next review if a third codex reviewer
+failure occurs.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness, all on Milestone 0.61.0:
+
+- 1089 / 1099: a failed stream-family leaf's `*.error.log` omits the stream's error event.
+  This is a prerequisite for #1105 → https://github.com/eduralph/pdca-harness/issues/1126
+  (comment linking it on #1105: https://github.com/eduralph/pdca-harness/issues/1105#issuecomment-7607707179)
+- 1038: flow publishes the sibling a refused forging Do named as changed
+  → https://github.com/eduralph/pdca-harness/issues/1127
+- 1060: the carry hold for a re-gate that reached no verdict gives the wrong "open" hint
+  → https://github.com/eduralph/pdca-harness/issues/1128
+- 1089: the strict inode check refuses Do on a concurrent remove-then-add of `worktrees/`.
+  This is a design trade-off against #1029's contract
+  → https://github.com/eduralph/pdca-harness/issues/1129
+- 918: unify `_sizer_audit` / `_audit_bundle` / `_audit_known`
+  → https://github.com/eduralph/pdca-harness/issues/1130
+- 918: backport to `release/0.59` → https://github.com/eduralph/pdca-harness/issues/1131.
+  **Closed as not planned on the same day: the human decided no backport is needed.**
+- 918: a "do not trust" marker for a bundle left COMPLETE on a reopen-denied host
+  → https://github.com/eduralph/pdca-harness/issues/1132
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **918: confirm a clean full T3 run on the publish host once #1066 (#1122) merges.** This
+  is not a code change, so it was not filed.
+- **Codex reviewer:** if another reviewer fails with no verdict before #1126 lands, re-open
+  the family question (`pdca.toml:352`).
+- Carried from 2026-12-09, unchanged: the empty `pr_url` in 893 / 894 `publish.json`
+  (no new re-frozen bundle this wave, so no new evidence); applying instance #123 / #124
+  (still OPEN); the design item #1118 (owner: the human).
+- Carried, open upstream, no new filing: #575, #636, #719, #761, #1066, #1093–#1095,
+  #1105, #1117.
+
+(Upstream filing count: 7 issues, #1126–#1132. #1131 was closed as not planned, so 6 remain open.)
+
+## How effectiveness will be judged
+
+- #1126: the next codex reviewer failure's `check-review.error.log` names its cause (a
+  refusal class, an error message, or a usage limit).
+- #1066 (once #1122 merges): no bundle's T3 row cites the publisher `PATH` assertion.
+- #1117: no reviewer T3 row cites `test_leaf_sandbox_install`.
+- #636 / #1095: `publish.json` carries follow-up issue numbers and Act files none by hand.

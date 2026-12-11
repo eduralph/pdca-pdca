@@ -1,0 +1,809 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index 9b97176..78184b5 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -467,6 +467,25 @@ git's) and never followed through a symbolic link:
+   `worktrees/` that cannot be listed refuses copy-in too. One that could not be put back is
+   named; move it out by hand before the next Do.
+ 
++  Nothing is read, put back, removed or run through a directory that no longer stands as
++  it did when the builder launched (#1089). Just before launch, each step of the way to the
++  common dir, its `worktrees/` and each entry there, the lane worktree and the lane's entry
++  is recorded: its device, inode and type, read without following that step, and for a
++  link what it holds and where it leads. Once the builder stops, a step that differs —
++  another directory, a link where a directory was or the reverse, nothing, or something
++  that cannot be read — is named, copy-in is refused, and nothing beyond it is touched.
++  When that step is on the way to the lane, the lane's entry or the common dir — what git
++  in the lane goes through — the `HEAD` check below runs no git in the lane and leaves the
++  launch record. So a builder that swaps its lane or the common dir for a link to another
++  repository has nothing written into that repository. The common dir, the lane and the
++  lane's entry are held to this whatever is found there. `worktrees/` and another entry
++  there are held to it before anything would be written there, since git itself removes
++  and makes them again when another lane or a person runs it; one made since launch must
++  be a directory, never a link. A link on the way that was there at launch and is still
++  the same one (macOS's `/var`, a linked `$HOME/src`) is gone through as before. Put back
++  what stood there; for the lane, remove what stands at its path and run `git worktree
++  prune`, and the next Do makes it again.
++
+ **Symbolic links there are not supported.** Git never makes one on those paths. A link
+ found there refuses Do (before launch) or copy-in (after), naming the link; a worktree you
+ added through a linked directory must be re-created from its real path with
+@@ -552,7 +571,9 @@ reviewers ground on — runs on state the driver checked:
+   names no commit git can read (a commit of the builder's whose object it removed, a
+   blob's id, an id of nothing), or one git cannot read at all is put back detached at the
+   commit it launched at. That check runs after #1029's own put-back, whatever that found,
+-  so a `HEAD` planted beside a redirect is taken off too. Copy-in is then refused like the
++  so a `HEAD` planted beside a redirect is taken off too. Its git goes through the lane,
++  the lane's entry and the common dir recorded at launch, never the target checkout
++  (#1089). Copy-in is then refused like the
+   git-metadata findings above, with one `Do refused:` line naming `HEAD`. Both checks also
+   run before each retry of one Do, the launch record kept: what an earlier attempt left
+   there is put back the same way, and the retry is not spawned, for it would build on that
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index a19bbd3..e6d7e4d 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -4006,6 +4006,16 @@ _GIT_LINKED = ("symbolic link(s) on a path git follows to find a repository and
+                "supported. A link you made yourself (a worktree added through a linked "
+                "directory): re-create that worktree from its real path with `git worktree "
+                "add`; a link the builder made: remove it")
++#: Why the check once a builder stops goes no further than a directory that no longer stands
++#: as it did when the builder launched (#1089).
++_GIT_MOVED = ("each no longer the directory that stood there when the builder launched "
++              "(another directory or a symbolic link stands there now, or nothing does, or it "
++              "cannot be read), so nothing was read, put back, removed or run through it, and "
++              "what lies beyond it was left as it is. Look at what stands there (a link: where "
++              "it leads, and what is there), take it out — a link itself, never what it leads "
++              "to — and put back what stood there at launch; for the lane worktree, `git "
++              "worktree prune` from the main checkout once nothing stands at its path does "
++              "too, and the next Do makes the lane again")
+ #: A git config section header, alone on its line but for a comment: ``[name]`` or
+ #: ``[name "subsection"]``. Git also takes a setting after the header on the same line; such
+ #: a line matches nothing here, so a file holding one is never read past
+@@ -4166,6 +4176,29 @@ def _lstat_id(p: Path) -> tuple | None:
+     return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns)
+ 
+ 
++def _steps(p: Path) -> list[Path]:
++    """Each step of the way to ``p`` as it is spelled, from the top down: every directory above
++    it and ``p`` itself."""
++    return [*reversed(p.parents), p]
++
++
++def _dir_id(p: Path) -> tuple | None:
++    """What stands at ``p`` as the kernel finds it on its way through (#1089): its device,
++    inode and type, read by ``lstat`` — the steps above it followed, ``p`` itself not — and,
++    for a symbolic link, what it holds and the file it leads to. Not :func:`_lstat_id`: a
++    directory's size and mtime change whenever a file is made in it. None when nothing can be
++    read there. Never raises."""
++    try:
++        st = os.lstat(p)
++        if not stat.S_ISLNK(st.st_mode):
++            return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
++        to = os.stat(p)
++        return (st.st_dev, st.st_ino, stat.S_IFLNK, os.readlink(p),
++                to.st_dev, to.st_ino, stat.S_IFMT(to.st_mode))
++    except Exception:  # noqa: BLE001 — never raises: what cannot be read is never the same
++        return None
++
++
+ def _plantable(p: Path) -> bool:
+     """Whether a builder could have made the link ``p``: the directory it is in is this
+     user's, or writable by it. A link in a directory that is neither (macOS's ``/var`` and
+@@ -4509,6 +4542,10 @@ class _GitLinks(NamedTuple):
+     gitfile: Path | None = None               # the lane worktree's own ``.git`` file
+     ids: dict[Path, tuple | None] | None = None  # each ``"?"`` file's :func:`_lstat_id`
+     lane: Path | None = None                  # the git dir that ``.git`` names back
++    dirs: dict[Path, tuple | None] | None = None  # each step of the way to the common dir,
++    #                                         # its ``worktrees/`` and each entry there, the
++    #                                         # lane worktree and its git dir: its
++    #                                         # :func:`_dir_id` at launch (:func:`_moved`)
+ 
+ 
+ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+@@ -4526,12 +4563,16 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+     (never taken for a pass). ``lane_wt``, when given, is the lane worktree whose git the
+     driver runs next, checked as well: its ``.git`` must lead to its own git dir and back
+     (:func:`_lane_git`), and that git dir needs its ``commondir`` and a ``config.worktree``
+-    that sends its work tree nowhere else. ``made``: ``worktree.ensure`` made that lane, so it
+-    must have its ``.git``. ``when`` ends the "was not started" of a refusal line."""
++    that sends its work tree nowhere else. ``made``: this is the record at launch
++    (:func:`_git_links`): ``worktree.ensure`` made that lane, so it must have its ``.git``,
++    and what stands at each step of the way to every directory the check once the builder
++    stops reads, writes or runs git in is recorded too (:attr:`_GitLinks.dirs`), never
++    refused on (#1089). ``when`` ends the "was not started" of a refusal line."""
+     if not os.path.lexists(target / ".git"):
+         return None  # no git checkout (or no checkout): no git metadata, and no lane git
+     links: list[Path] = []
+     found: list[Path] = []
++    entries: list[os.DirEntry] = []
+     gitfile = lane = common = None
+     try:
+         common = _static_common(target, links)
+@@ -4574,7 +4615,17 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+                          f"{_GIT_LINKED}; then re-run. The builder was not started{when}.")
+     if common is None or found:  # no common dir worked out, with no link to blame: the .git
+         raise _refuse(d, _not_git_line(found or [target / ".git"], when))
+-    return _GitLinks(common, seen, gitfile, ids, lane)
++    dirs: dict[Path, tuple | None] | None = None
++    if made:
++        # `worktrees/` is recorded only if it is there: one made since is new (`_moved`).
++        wts = common / "worktrees"
++        dirs = {}
++        for at in (common, wts if os.path.lexists(wts) else None,
++                   *(Path(e.path) for e in entries), lane_wt, lane):
++            for step in _steps(Path(at)) if at is not None else ():
++                if step not in dirs:
++                    dirs[step] = _dir_id(step)
++    return _GitLinks(common, seen, gitfile, ids, lane, dirs)
+ 
+ 
+ def _git_hold_before_do(d: Path, cfg: Config, target: Path, *, lane: bool) -> None:
+@@ -4600,6 +4651,25 @@ def _git_links(d: Path, wt: Path | None, target: Path) -> _GitLinks | None:
+     return _scan_git(d, target, wt, made=True, when="")
+ 
+ 
++def _moved(links: _GitLinks, p: Path) -> Path | None:
++    """The first step of the way to directory ``p`` (:func:`_steps`) that no longer stands as
++    it did when the builder launched (#1089), or None when each still does. A step recorded
++    then (:attr:`_GitLinks.dirs`) must be the same file now (:func:`_dir_id`), so a link on
++    the way that was there then is gone through as then; one made since (a new
++    ``worktrees/``, or a new git dir there) must be a directory itself, never a link.
++    Another directory, a link where a directory was or the reverse, nothing, or a step that
++    cannot be read is that step — and with nothing recorded, ``p`` itself. Never raises."""
++    dirs = links.dirs
++    if dirs is None:
++        return p
++    for step in _steps(p):
++        now = _dir_id(step)
++        if (step in dirs and (dirs[step] is None or now != dirs[step])) \
++                or (step not in dirs and (now is None or now[2] != stat.S_IFDIR)):
++            return step
++    return None
++
++
+ def _put_back(p: Path, want: bytes | None) -> bool:
+     """Make ``p`` read ``want`` again, or be gone when it is ``None``, whatever is there now
+     (a file, a link, a directory); True when done. Never raises. A file goes in by one
+@@ -4691,19 +4761,39 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+     * this Do's own lane git dir must still be there.
+ 
+     A link in ``worktrees/`` goes; a ``worktrees/`` that cannot be listed fails the check, so
+-    copy-in is refused."""
++    copy-in is refused.
++
++    Nothing is read, put back or removed beyond a directory that no longer stands as it did
++    when the builder launched (:func:`_moved`, #1089): each such directory is named instead,
++    and copy-in is refused. The common dir and the lane worktree are held to that whatever
++    is found there, for the driver's git goes through both next; ``worktrees/`` and a git
++    dir in it, before anything is written there, for git itself removes and makes them again
++    when another lane or a person runs it. A link at the last step — the lane's ``.git``,
++    ``worktrees/``, a git dir in it — is still removed or replaced, never followed."""
+     if links is None:
+         return [], []
+-    common, before, gitfile, ids, lane = links
+-    ids = ids or {}
++    common, before, gitfile, lane = links.common, links.seen, links.gitfile, links.lane
++    ids = links.ids or {}
+     changed: list[Path] = []
+     linked: list[Path] = []
++    moved: list[Path] = []
+     # What `git worktree add` copies into a git dir it adds: the `config.worktree` of the
+     # worktree it runs in, any of them — each as read at launch.
+     copies = tuple(v for k, v in before.items()
+                    if k.name == "config.worktree" and isinstance(v, bytes))
+ 
++    def through(where: Path) -> bool:
++        """Whether directory ``where`` lies beyond one that no longer stands as it did at
++        launch (:func:`_moved`): that one is named, once, and nothing is read or written in
++        ``where``."""
++        step = _moved(links, where)
++        if step is not None and step not in moved:
++            moved.append(step)
++        return step is not None
++
+     def fix(f: Path, want: bytes | None) -> None:
++        if through(f.parent):  # never written through: the directory is named instead
++            return
+         changed.append(f)
+         done = ("put back" if want is not None else "removed") if _put_back(f, want) \
+             else "it could NOT be put back; move it out by hand before the next Do"
+@@ -4711,6 +4801,8 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+               f"and its settings, was changed while the builder ran; {done}.", file=sys.stderr)
+ 
+     def leave(f: Path, what: str) -> None:  # refused, but not this Do's to write
++        if through(f.parent):  # what was read there is not this repository's
++            return
+         changed.append(f)
+         print(f"leaves: {d.name} — {json.dumps(str(f))} {what}; it was left as it is (not this "
+               "Do's lane: its owner may have done it) — check it before git runs there again.",
+@@ -4741,16 +4833,23 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+ 
+     try:
+         own, wts = common / "commondir", common / "worktrees"
+-        if os.path.lexists(own):  # none at launch (`_scan_git` refused one)
++        # The common dir, where all but the lane's `.git` lies, and the lane worktree, where
++        # that does: nothing in either is read unless it is the one recorded at launch.
++        in_common = not through(common)
++        if in_common and os.path.lexists(own):  # none at launch (`_scan_git` refused one)
+             fix(own, None)
+-        if gitfile is not None and _link_state(gitfile) != before.get(gitfile):
++        if gitfile is not None and not through(gitfile.parent) \
++                and _link_state(gitfile) != before.get(gitfile):
+             fix(gitfile, before[gitfile] if isinstance(before.get(gitfile), bytes) else None)
+-        if not settings_kept(common / "config.worktree", removing=False, copied=False):
++        if in_common and not settings_kept(common / "config.worktree", removing=False,
++                                           copied=False):
+             leave(common / "config.worktree", "— the main checkout's own settings — changed "
+                   "while the builder ran to a setting that is not sparse checkout's")
+-        entries = _worktree_entries(common)  # unlistable: raises, so copy-in is refused below
+-        linked = _git_symlinks(common, entries)
+-        if os.path.islink(wts):  # not followed, but removed: git in a lane then fails, closed
++        # Unlistable: raises, so copy-in is refused below.
++        entries = _worktree_entries(common) if in_common else []
++        linked = _git_symlinks(common, entries) if in_common else []
++        # A link at `worktrees/` is not followed, but removed: git in a lane then fails, closed.
++        if in_common and os.path.islink(wts):
+             fix(wts, None)
+         for entry in entries:
+             p = Path(entry.path)
+@@ -4782,22 +4881,28 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+                 leave(f_cw, "changed while the builder ran to a setting that is not sparse "
+                             "checkout's nor git's copy of a worktree's own (or, unreadable or "
+                             "oversized at launch, is no longer that file)")
+-        if lane is not None and not os.path.lexists(lane):
++        if lane is not None and in_common and not through(lane.parent) \
++                and not os.path.lexists(lane):
+             # Nothing to put back — its HEAD and index went with it — and git finds no
+             # repository in the lane now: the next Do holds until the lane is removed.
+             changed.append(lane)
+             print(f"leaves: {d.name} — {json.dumps(str(lane))}, the git dir of this Do's lane "
+                   "worktree, was deleted while the builder ran; git finds no repository in the "
+                   "lane any more.", file=sys.stderr)
++        elif lane is not None and in_common:
++            through(lane)  # another directory in its place: git in the lane would go there
+     except Exception as exc:  # noqa: BLE001 — never raises: an unfinished check is a refusal
+         print(f"leaves: {d.name} — could not finish checking the git files under "
+               f"{json.dumps(str(common))} after the builder stopped ({json.dumps(repr(exc))}).",
+               file=sys.stderr)
+         changed.append(common)
++    if moved:
++        print(f"leaves: {d.name} — {json.dumps([str(p) for p in moved])}: {_GIT_MOVED}.",
++              file=sys.stderr)
+     if linked:
+         print(f"leaves: {d.name} — {json.dumps([str(p) for p in linked])}: {_GIT_LINKED}.",
+               file=sys.stderr)
+-    return changed, linked
++    return list(dict.fromkeys([*moved, *changed])), linked
+ 
+ 
+ # ----------------------------------------------------------------------------
+@@ -6085,7 +6190,9 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
+     :func:`_lane_head_kept` — after :func:`_git_redirects`, whatever that found and put
+     back, so a branch the builder pointed the lane's HEAD at is taken off however else it
+     tampered there. ``settle``: False between two attempts of one Do, when a retry may still
+-    be spawned in the lane, so its launch record stays (#1052). Never raises."""
++    be spawned in the lane, so its launch record stays (#1052). Neither goes through a
++    directory that no longer stands as it did at launch (:func:`_moved`, #1089); a path both
++    name is returned once. Never raises."""
+     if unconfined:
+         with contextlib.suppress(Exception):
+             print(f"leaves: {d.name} — the Do builder ran unconfined ({unconfined}): no "
+@@ -6093,7 +6200,8 @@ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
+                   "after it stopped stood between them.", file=sys.stderr, flush=True)
+     changed, linked = _git_redirects(d, links)
+     if lane is not None:
+-        changed = [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]
++        changed = list(dict.fromkeys(
++            [*changed, *_lane_head_kept(d, *lane, links, settle=settle)]))
+     return changed, linked
+ 
+ 
+@@ -6118,10 +6226,30 @@ def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *
+     git can read — found so, or put back so — the launch record (``worktree.record_launch``)
+     is settled, unless ``settle`` is False (a retry may still be spawned there); a HEAD that
+     could not be put back leaves it, so the next Do never takes the branch it names for one
+-    the lane held. Never raises."""
++    the lane held. Never raises.
++
++    Git goes through the lane worktree, its git dir and the common dir alone: each git here
++    is handed the common dir recorded at launch, so the checkout the lane was made beside is
++    not asked (``worktree._lane_git_paths``). While one of those three, or a directory on the
++    way to it, no longer stands as it did at launch (:func:`_moved`, #1089), none of this
++    runs — no git, no put-back, no settling: what moved is named and returned, and the
++    launch record stays."""
++    moved: list[Path] = [wt] if links is None else []  # nothing recorded: nothing to go by
++    for p in ((wt, links.lane, links.common) if links is not None else ()):
++        step = _moved(links, p) if p is not None else None
++        if step is not None and step not in moved:
++            moved.append(step)
++    if moved:
++        with contextlib.suppress(Exception):
++            print(f"leaves: {d.name} — the HEAD of this Do's lane {json.dumps(str(wt))} was not "
++                  "checked, and its launch record stays: no git runs in the lane while "
++                  f"{json.dumps([str(p) for p in moved])} no longer stands as it did when the "
++                  "builder launched.", file=sys.stderr)
++        return moved
++    common = links.common
+     try:
+-        now = worktree.attached(wt)
+-        at = worktree.head(wt) if now == "" else None
++        now = worktree.attached(wt, common=common)
++        at = worktree.head(wt, common=common) if now == "" else None
+     except Exception:  # noqa: BLE001 — never raises: what cannot be read is put back
+         now = at = None
+     if now == "" and at is not None:
+@@ -6131,15 +6259,16 @@ def _lane_head_kept(d: Path, wt: Path, launched: str, links: _GitLinks | None, *
+     head_file = links.lane / "HEAD" if links is not None and links.lane is not None else None
+     done = False
+     with contextlib.suppress(Exception):
+-        done = worktree.detach_at(wt, launched)
++        done = worktree.detach_at(wt, launched, common=common)
+         if not done:
+             # A HEAD git cannot read at all, which git then takes for no repository: put back
+             # as its file (the whole HEAD, unless refs lie in a reftable), in the git dir the
+             # lane's files lead to, never through a link — or, with them astray, not at all.
+-            found = worktree._lane_git_paths(wt)
++            found = worktree._lane_git_paths(wt, common=common)
+             done = (found is not None
+                     and _put_back(Path(found[0]) / "HEAD", f"{launched}\n".encode()))
+-        done = done and worktree.attached(wt) == "" and worktree.head(wt) == launched
++        done = (done and worktree.attached(wt, common=common) == ""
++                and worktree.head(wt, common=common) == launched)
+     if done and settle:
+         _settle_launch(wt)
+     named = [head_file or wt / ".git"]
+@@ -6418,7 +6547,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
+             # and its commit would move a branch the HEAD names.
+             changed, linked = _after_builder(d, "", links, lane, settle=False)
+             if changed or linked:
+-                between[:] = [*changed, *linked]
++                between[:] = list(dict.fromkeys([*changed, *linked]))  # each named once
+                 raise _RetryHalt(attempt)
+             if not hold.before_retry(d, before, owned):
+                 raise _RetryHalt(attempt)  # attempt N is not spawned (#920)
+@@ -6532,7 +6661,8 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
+         # — put back or not: nothing the driver ran since went through it (#1029) — or
+         # attached its lane's HEAD to a branch (#1052).
+         changed, linked = redirects
+-        why = (f"while the builder ran, {json.dumps([str(p) for p in [*changed, *linked]])} "
++        why = (f"while the builder ran, "
++               f"{json.dumps([str(p) for p in dict.fromkeys([*changed, *linked])])} "
+                "— what tells git where a repository and its settings are, or which branch a "
+                "reset moves — changed, held a symbolic link or could not be checked (named "
+                "above)" if changed or linked else "")
+diff --git a/template/src/pdca_harness/worktree.py b/template/src/pdca_harness/worktree.py
+index 9c4eccf..a5de526 100644
+--- a/template/src/pdca_harness/worktree.py
++++ b/template/src/pdca_harness/worktree.py
+@@ -189,21 +189,28 @@ def _line(p: str) -> bytes | None:
+     return data.rstrip(b"\r\n") if isinstance(data, bytes) else None
+ 
+ 
+-def _lane_git_paths(wt: Path) -> tuple[str, str] | None:
++def _lane_git_paths(wt: Path, *, common: str | os.PathLike | None = None
++                    ) -> tuple[str, str] | None:
+     """``(git dir, common dir)`` of lane ``wt`` as the files alone say it, no git run in the
+     lane (#1052); None unless the lane's ``.git`` leads into ``worktrees/`` of the git dir of
+     the checkout the lane was made beside (:func:`_wt_dir`; asked of that checkout, never of
+     the lane), that git dir's ``commondir`` leads back to it, and its ``gitdir`` names this
+-    lane's ``.git``. Both are real paths: a link on the way leads elsewhere, and fails."""
++    lane's ``.git``. Both are real paths: a link on the way leads elsewhere, and fails.
++    ``common``: that checkout's common dir as the caller recorded it and has checked it
++    since, so no git runs in the checkout either — a builder may have put another directory
++    or a link in its place (``leaves._lane_head_kept``, #1089)."""
+     name, suffix, slot = wt.name.rpartition(WT_SUFFIX)
+     if not (name and suffix and re.fullmatch(r"(-l[0-9]+)?", slot)):
+         return None
+     primary = wt.parent / name
+     try:
+-        rc, top = _git_out(primary, "rev-parse", "--git-common-dir")
+-        if rc != 0 or not top.strip():
+-            return None
+-        common = os.path.realpath(os.path.join(primary, os.fsdecode(top.strip())))
++        if common is not None:
++            common = os.path.realpath(common)
++        else:
++            rc, top = _git_out(primary, "rev-parse", "--git-common-dir")
++            if rc != 0 or not top.strip():
++                return None
++            common = os.path.realpath(os.path.join(primary, os.fsdecode(top.strip())))
+         dotgit = _line(os.path.join(wt, ".git"))
+         if dotgit is None or not dotgit.startswith(b"gitdir: "):
+             return None
+@@ -260,12 +267,12 @@ def _added_refused(wt: Path) -> str:
+             "checkout)")
+ 
+ 
+-def _lane_git_dir(wt: Path) -> str | None:
++def _lane_git_dir(wt: Path, *, common: str | os.PathLike | None = None) -> str | None:
+     """Lane ``wt``'s own git dir, or None unless its files lead there and back
+-    (:func:`_lane_git_paths`), its ``HEAD`` is a regular file, a ``reftable`` there is a
+-    directory, its ``config.worktree`` sets nothing beyond sparse checkout's own keys
+-    (:func:`_lane_settings_ok`), and git, asked only then, finds the same git dir and common
+-    dir (#1052).
++    (:func:`_lane_git_paths`, handed ``common``), its ``HEAD`` is a regular file, a
++    ``reftable`` there is a directory, its ``config.worktree`` sets nothing beyond sparse
++    checkout's own keys (:func:`_lane_settings_ok`), and git, asked only then, finds the same
++    git dir and common dir (#1052).
+ 
+     A builder writes the lane's ``.git`` and its git dir, and may make a repository wherever
+     it writes. Git sent there would run what that repository's config names (a
+@@ -278,7 +285,7 @@ def _lane_git_dir(wt: Path) -> str | None:
+     checkout's ``reftable/`` has the lane read that checkout's ``HEAD`` and an ``update-ref``
+     in the lane write it. So the driver looks at those files itself first, running no git in
+     the lane."""
+-    found = _lane_git_paths(wt)
++    found = _lane_git_paths(wt, common=common)
+     if found is None:
+         return None
+     gitdir, common = found
+@@ -324,12 +331,14 @@ def _clear_head_log(gitdir: str) -> bool:
+     return True
+ 
+ 
+-def detach_at(wt: Path, base: str, *, gitdir: str | None = None) -> bool:
++def detach_at(wt: Path, base: str, *, gitdir: str | None = None,
++              common: str | os.PathLike | None = None) -> bool:
+     """Point lane ``wt``'s HEAD straight at the commit ``base`` names, whatever HEAD names now:
+     ``update-ref --no-deref`` writes HEAD itself and moves no ref (#1052), and logs it in the
+     lane's own ``logs/HEAD`` alone (:func:`_clear_head_log`). ``gitdir``: the lane's git dir,
+-    when the caller has just checked it (:func:`_lane_git_dir`). True when done."""
+-    gitdir = gitdir or _lane_git_dir(wt)
++    when the caller has just checked it (:func:`_lane_git_dir`); ``common``: as
++    :func:`_lane_git_paths` takes it. True when done."""
++    gitdir = gitdir or _lane_git_dir(wt, common=common)
+     return (gitdir is not None and _clear_head_log(gitdir)
+             and _git(wt, "update-ref", "--no-deref", "HEAD", base) == 0)
+ 
+@@ -1198,11 +1207,12 @@ def ensure(d: Path, cfg: Config, *, record: dict | None = None) -> Path | None:
+         return None
+ 
+ 
+-def attached(wt: Path) -> str | None:
++def attached(wt: Path, *, common: str | os.PathLike | None = None) -> str | None:
+     """The branch lane ``wt``'s HEAD names, as a full ref name (#1052); ``""`` when its HEAD is
+     detached; None when there is no lane there, its ``.git`` and git dir do not lead to each
+-    other (:func:`_lane_git_dir`, so no git runs there), or git cannot read its HEAD."""
+-    if not os.path.lexists(wt / ".git") or _lane_git_dir(wt) is None:
++    other (:func:`_lane_git_dir`, so no git runs there), or git cannot read its HEAD.
++    ``common``: as :func:`_lane_git_paths` takes it."""
++    if not os.path.lexists(wt / ".git") or _lane_git_dir(wt, common=common) is None:
+         return None
+     rc, out = _git_out(wt, "symbolic-ref", "--quiet", "HEAD")
+     if rc == 0:
+@@ -1210,10 +1220,10 @@ def attached(wt: Path) -> str | None:
+     return "" if rc == 1 else None
+ 
+ 
+-def head(wt: Path) -> str | None:
++def head(wt: Path, *, common: str | os.PathLike | None = None) -> str | None:
+     """The commit lane ``wt``'s HEAD is at, or None when git cannot say (or the lane's ``.git``
+-    and git dir do not lead to each other)."""
+-    return _commit_id(wt, "HEAD") if _lane_git_dir(wt) is not None else None
++    and git dir do not lead to each other). ``common``: as :func:`_lane_git_paths` takes it."""
++    return _commit_id(wt, "HEAD") if _lane_git_dir(wt, common=common) is not None else None
+ 
+ 
+ def reattach(wt: Path, ref: str, *, was: str | None = None) -> bool:
+diff --git a/template/tests/test_builder_sandbox.py b/template/tests/test_builder_sandbox.py
+index cd6dbe1..5f6fb9f 100644
+--- a/template/tests/test_builder_sandbox.py
++++ b/template/tests/test_builder_sandbox.py
+@@ -40,6 +40,7 @@ import contextlib
+ import io
+ import json
+ import os
++import re
+ import shutil
+ import subprocess as sp
+ import tempfile
+@@ -65,6 +66,10 @@ FAMILIES = (("claude", ["claude", "-p"]),
+             ("generic", ["local-build"]))
+ #: What `git worktree add` writes into a linked worktree's `commondir`.
+ COMMONDIR = b"../..\n"
++#: The line the check after the builder prints for each file it put back or removed, or
++#: could not put back; group 1 is the path, as JSON.
++PUT_BACK = re.compile(r'— ("(?:[^"\\]|\\.)*"), which git reads to find a repository and its '
++                      r'settings, was changed while the builder ran; ')
+ 
+ 
+ def _claude_builder_ready(case: unittest.TestCase, root: Path) -> None:
+@@ -108,6 +113,33 @@ def _git_dir(tree: Path) -> Path:
+     return (Path(out) if Path(out).is_absolute() else tree / out).resolve()
+ 
+ 
++def _tree(root: Path) -> dict[str, object]:
++    """Every path at and under ``root``, read without following a link: ``"dir"``, a link's
++    ``("link", target)``, or a file's bytes."""
++    out: dict[str, object] = {}
++
++    def walk(p: Path, rel: str) -> None:
++        if p.is_symlink():
++            out[rel] = ("link", os.readlink(p))
++        elif p.is_dir():
++            out[rel] = "dir"
++            for name in sorted(os.listdir(p)):
++                walk(p / name, f"{rel}/{name}")
++        else:
++            out[rel] = p.read_bytes()
++
++    walk(root, ".")
++    return out
++
++
++def _put_back_under(err: str, root: Path) -> list[str]:
++    """The lines of ``err`` saying a file at or under ``root`` was put back or removed, or
++    could not be (:data:`PUT_BACK`)."""
++    return [ln for ln in err.splitlines()
++            if (m := PUT_BACK.search(ln))
++            and (root == (p := Path(json.loads(m[1]))) or root in p.parents)]
++
++
+ def _stage(dest: Path) -> None:
+     (dest / "patch.diff").write_text("--- a/f\n+++ b/f\n@@ staged @@\n", encoding="utf-8")
+     (dest / "build-notes.md").write_text("# notes\n", encoding="utf-8")
+@@ -942,6 +974,263 @@ class TheAuditAfterTheBuilder(_Case):
+         self.assertIn("could not finish checking", err)
+ 
+ 
++# --------------------------------------------------------------------------------------
++# After the builder: nothing is put back, removed or run through a directory that no longer
++# stands as it did at launch (#1089). An unconfined builder can swap its lane, the common dir,
++# `worktrees/`, a git dir there or a directory above one of them for another directory or a
++# link to another repository (the instance's, say); a put-back there lands in that
++# repository. Each cell's stand-in for it is a repository of its own under the test's tmp dir.
++# --------------------------------------------------------------------------------------
++class TheAuditGoesThroughNoMovedDirectory(_Case):
++
++    def _stand_in(self) -> Path:
++        """A separate git repository with one commit, standing in for the instance."""
++        repo = self.tmp / "stand-in"
++        sp.run(["git", "init", "-q", str(repo)], check=True)
++        (repo / "kept.txt").write_text("kept\n", encoding="utf-8")
++        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T"),
++                     ("add", "-A"), ("commit", "-q", "-m", "stand-in")):
++            self._git(*args, cwd=repo)
++        return repo
++
++    def _swap(self, path: Path, there: Path | None = None) -> None:
++        """The builder's act: the directory ``path`` renamed aside — out of the repository, so
++        no git dir it held turns up in `worktrees/` under another name — and, in its place, a
++        link to ``there`` or, with no ``there``, a new directory holding a copy of what it
++        held."""
++        aside = self.tmp / f"{path.name}-aside"
++        os.rename(path, aside)
++        if there is not None:
++            os.symlink(there, path, target_is_directory=True)
++        else:
++            shutil.copytree(aside, path, symlinks=True)
++        self.swapped = True
++
++    def _git_after_the_swap(self):
++        """`worktree._git_out` — the one runner of every git the driver's lane code runs —
++        wrapped: the patch, and the directory each git ran in once the builder swapped one."""
++        ran: list[Path] = []
++        real = leaves.worktree._git_out
++        self.swapped = False
++
++        def spy(repo, *a, **kw):
++            if self.swapped:
++                ran.append(Path(repo))
++            return real(repo, *a, **kw)
++
++        return mock.patch.object(leaves.worktree, "_git_out", spy), ran
++
++    def _ran_in(self, ran: list[Path], root: Path) -> list[Path]:
++        return [r for r in ran if r == root or root in r.parents]
++
++    def _refusal(self, err: str) -> str:
++        lines = [ln for ln in err.splitlines() if "Do refused:" in ln]
++        self.assertTrue(lines, err)
++        return lines[-1]
++
++    def _is_kept(self, repo: Path, was: dict, err: str) -> None:
++        git = repo / ".git"
++        self.assertTrue(git.is_dir() and not git.is_symlink(),
++                        f"the stand-in's .git is no directory any more\n{err}")
++        self.assertEqual(_tree(git), was, f"the stand-in's .git was changed\n{err}")
++
++    def test_a_lane_swapped_for_a_link_to_another_repository_is_not_written_through(
++            self) -> None:
++        # (a)–(c): its `.git` would be put back through the link, over the stand-in's `.git`.
++        self._new_lane_then_bundle()
++        repo = self._stand_in()
++        was = _tree(repo / ".git")
++        self.assertEqual(was["."], "dir")
++        spy, ran = self._git_after_the_swap()
++        with spy:
++            err = self._copy_in_refused(lambda rec: self._swap(self.wt, repo))
++        self.assertTrue(self.swapped)  # the fixture holds the fault
++        self._is_kept(repo, was, err)
++        self.assertEqual(_put_back_under(err, self.wt), [],
++                         "a file was put back or removed through the link at the lane")
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
++
++    def test_a_common_dir_swapped_for_a_link_is_not_written_through(self) -> None:
++        # (e): the `commondir` planted through the link would be removed from the stand-in.
++        self._new_lane_then_bundle()
++        repo = self._stand_in()
++        planted = repo / ".git" / "commondir"
++
++        def swap(rec: dict) -> None:
++            self._swap(self.common, repo / ".git")
++            (self.common / "commondir").write_bytes(b"/elsewhere/.git\n")  # lands in repo
++
++        spy, ran = self._git_after_the_swap()
++        with spy:
++            err = self._copy_in_refused(swap)
++        self.assertEqual(planted.read_bytes() if planted.exists() else None,
++                         b"/elsewhere/.git\n", f"the driver removed it through the link\n{err}")
++        self.assertEqual(_put_back_under(err, self.common), [],
++                         "a file was put back or removed through the link at the common dir")
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertIn(json.dumps(str(self.common)), self._refusal(err))
++
++    def test_a_lane_swapped_for_another_directory_refuses_copy_in(self) -> None:
++        # (f): the same path, a new directory holding the lane's own `.git` file — what the
++        # lane held, so its files read as at launch. Not the directory recorded then.
++        self._new_lane_then_bundle()
++        spy, ran = self._git_after_the_swap()
++        with spy:
++            err = self._copy_in_refused(lambda rec: self._swap(self.wt))
++        self.assertEqual(_put_back_under(err, self.wt), [], err)
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
++
++    def test_a_lane_renamed_away_is_named_and_nothing_is_tried_there(self) -> None:
++        # Nothing stands at the lane's path, so it cannot be shown to be the lane: refused,
++        # naming it, with no put-back tried there (none could be) and no git run there.
++        self._new_lane_then_bundle()
++        spy, ran = self._git_after_the_swap()
++
++        def away(rec: dict) -> None:
++            os.rename(self.wt, self.tmp / "lane-away")
++            self.swapped = True
++
++        with spy:
++            err = self._copy_in_refused(away)
++        self.assertEqual(_put_back_under(err, self.wt), [], err)
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
++
++    def test_the_lane_git_dir_swapped_for_another_directory_refuses_copy_in(self) -> None:
++        # A copy of the lane's own git dir in its place reads as at launch, file by file; git
++        # in the lane would go through it all the same, so no git runs there.
++        self._new_lane_then_bundle()
++        entry = self._lane_entry()
++        spy, ran = self._git_after_the_swap()
++        with spy:
++            err = self._copy_in_refused(lambda rec: self._swap(entry))
++        self.assertEqual(_put_back_under(err, entry), [], err)
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertIn(json.dumps(str(entry)), self._refusal(err))
++
++    def test_a_lane_swapped_before_a_retry_is_not_written_through(self) -> None:
++        # (g), as `test_gate_input_integrity`'s retry cell: the REAL retry wrapper, only its
++        # spawn (`leaves._invoke`) faked. Attempt 1 swaps the lane for a link to the stand-in
++        # and fails as transient infra does; the check before a retry must not write there.
++        self._new_lane_then_bundle()
++        repo = self._stand_in()
++        was = _tree(repo / ".git")
++        attempts: list[str] = []
++
++        def spawn(leaf, workdir, prompt, **kw):
++            attempts.append(prompt)
++            if callable(kw.get("on_spawn")):
++                kw["on_spawn"]()   # the builder's process has started
++            if len(attempts) == 1:
++                self._swap(self.wt, repo)
++                raise leaves.LeafError(1, list(leaf.argv), produced=False)
++            _stage(Path(kw["env"][OUT_ENV]))
++
++        err, raised = io.StringIO(), None
++        spy, ran = self._git_after_the_swap()
++        with mock.patch.object(leaves, "_invoke", spawn), spy, \
++                mock.patch.object(leaves.time, "sleep"), \
++                redirect_stderr(err), redirect_stdout(io.StringIO()):
++            try:
++                driver.advance(self.d, self.cfg)
++            except Exception as exc:  # noqa: BLE001 — the refusal is expected
++                raised = exc
++        err = err.getvalue()
++        self.assertTrue(self.swapped)  # the fixture holds the fault
++        self._is_kept(repo, was, err)
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertEqual(len(attempts), 1, f"attempt 2 was spawned in the lane\n{err}")
++        self.assertIsInstance(raised, REFUSED, f"{raised!r}\n{err}")
++        self.assertEqual(state.state(self.d), state.PLANNED, err)
++        self.assertIn(json.dumps(str(self.wt)), self._refusal(err))
++
++    def _a_git_dir_swapped(self, lane: bool, swapped: str) -> None:
++        """Another worktree's git dir, there at launch, holds a `commondir` naming the
++        stand-in once the builder stops, in a new directory: ``swapped`` is that git dir
++        itself, or the `worktrees/` holding it. Put back, `../..` would go into a directory
++        that is not the one recorded at launch."""
++        self.cfg.worktree = lane
++        entry = _git_dir(self._other_lane())
++        moved = entry if swapped == "git dir" else entry.parent
++        planted = f"{self._stand_in() / '.git'}\n".encode()
++
++        def swap(rec: dict) -> None:
++            self._swap(moved)
++            (entry / "commondir").write_bytes(planted)
++
++        err = self._copy_in_refused(swap)
++        self.assertEqual((entry / "commondir").read_bytes(), planted,
++                         f"it was written into the new directory\n{err}")
++        self.assertEqual(_put_back_under(err, moved), [], err)
++        self.assertIn(json.dumps(str(moved)), self._refusal(err))
++
++    def test_a_git_dir_swapped_in_worktrees_with_no_lane_is_not_written_through(self) -> None:
++        self._a_git_dir_swapped(lane=False, swapped="git dir")
++
++    def test_a_worktrees_dir_swapped_with_no_lane_is_not_written_through(self) -> None:
++        self._a_git_dir_swapped(lane=False, swapped="worktrees")
++
++    def test_another_worktrees_git_dir_swapped_beside_a_lane_is_not_written_through(
++            self) -> None:
++        self._a_git_dir_swapped(lane=True, swapped="git dir")
++
++    def test_a_target_swapped_beside_its_common_dir_gets_no_git_and_the_head_is_put_back(
++            self) -> None:
++        # The target is a linked worktree of another checkout: its `.git` is a file and its
++        # common dir lies outside it, so git in the lane goes through the lane, its git dir and
++        # that common dir alone. A builder that attaches the lane's HEAD to `main` and swaps
++        # the target for a new directory holding a copy of that file: no git runs in the
++        # target, which is not the directory recorded at launch, and the HEAD is put back
++        # detached all the same (#1052), for nothing git in the lane goes through moved.
++        feature = self.tmp / "feature"
++        self._git("worktree", "add", "-q", "--detach", str(feature), "origin/main")
++        self.cfg.repo_checkouts = {"org/repo": str(feature)}
++        lane = self.tmp / "feature.pdca-wt"
++        main = self._git("rev-parse", "refs/heads/main").strip()
++
++        def act(rec: dict) -> None:
++            self._git("symbolic-ref", "HEAD", "refs/heads/main", cwd=lane)
++            self._swap(feature)
++
++        spy, ran = self._git_after_the_swap()
++        with spy:
++            err = self._copy_in_refused(act)
++        self.assertTrue(self.swapped)  # the fixture holds the fault
++        self.assertEqual(self._ran_in(ran, feature), [], f"git ran in the target\n{err}")
++        held = sp.run(["git", "-C", str(lane), "symbolic-ref", "-q", "HEAD"],
++                      capture_output=True, text=True)
++        self.assertEqual((held.returncode, held.stdout.strip()), (1, ""),
++                         f"the lane's HEAD was left on a branch\n{err}")
++        self.assertEqual(self._git("rev-parse", "HEAD", cwd=lane).strip(), main, err)
++        self.assertEqual(self._git("rev-parse", "refs/heads/main").strip(), main, err)
++        self.assertIn(str(_git_dir(lane) / "HEAD"), self._refusal(err))
++
++    def test_a_link_on_the_way_there_at_launch_is_gone_through_as_before(self) -> None:
++        # The rule is "differs from launch", not "is a link": a link on the way that was there
++        # at launch (macOS's `/var`, a linked `$HOME/src`) is gone through as before —
++        # nothing named, the lane's HEAD checked — and the same record still finds the lane
++        # swapped after it was taken. The driver records real paths today; this one is not.
++        self._new_lane_then_bundle()
++        via = self.tmp / "via"
++        via.symlink_to(self.tmp, target_is_directory=True)
++        lane = via / self.wt.name
++        self.assertIn(via, lane.parents)  # the fixture holds the case: a link on the way
++        launched = self._git("rev-parse", "HEAD", cwd=self.wt).strip()
++        links = leaves._git_links(self.d, lane, via / self.primary.name)
++        with redirect_stderr(io.StringIO()) as said:
++            got = leaves._after_builder(self.d, "", links, (lane, launched))
++        self.assertEqual(got, ([], []), said.getvalue())
++        repo = self._stand_in()
++        was = _tree(repo / ".git")
++        self._swap(self.wt, repo)
++        with redirect_stderr(io.StringIO()) as said:
++            changed, _linked = leaves._after_builder(self.d, "", links, (lane, launched))
++        self._is_kept(repo, was, said.getvalue())
++        self.assertIn(lane, changed, said.getvalue())
++
++
+ # --------------------------------------------------------------------------------------
+ # The lane's own `.git` file: recorded before launch, put back after, for every family.
+ # --------------------------------------------------------------------------------------
