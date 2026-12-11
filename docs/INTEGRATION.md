@@ -31,7 +31,8 @@
     (≤ ~20 issues); the rest go to `Milestone X.Y.1` … `X.Y.N`, about 10 issues each,
     grouped by topic. These ship in order from `main` as `vX.Y.1` … tags, each a
     separate `copier update` step for instances. 0.61 is the first:
-    0.61.0 (security and evidence provenance) then 0.61.1–0.61.5.
+    0.61.0 (security and evidence provenance), then 0.61.1 (the harness changes proven
+    in getwyrd/wyrd-pdca, upstreamed), then the follow-ups 0.61.2–0.61.6.
   - These differ from **maintenance** patch milestones (e.g. `Milestone 0.59.1`),
     which hold backports tagged on `release/<X.Y>` (§2). A milestone's description
     says which kind it is.
