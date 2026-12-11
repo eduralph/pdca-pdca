@@ -25,8 +25,25 @@ bundle_root = "results"
 process_dir = "process"
 templates_dir = "templates"
 
-
-# ── Driver ────────────────────────────────────────────────────────────────────
+# In-driver lane concurrency (docs 09 §parallel lanes). `lanes` is the worker-pool
+# size for the UNATTENDED Do+Check band only — Plan, sign-off, publish, and Act stay
+# serial. 1 (the default) is the strictly-serial driver. Override for a single run
+# with `PDCA_LANES=N` or `--lanes N` on `pdca-pdca flow`.
+#
+# A pool > 1 runs N bundles concurrently in ONE workspace. Each worker is pinned to a
+# fixed lane slot 0..N-1 and exposes it to every gate command as `$PDCA_LANE`. A gate
+# that backs onto a shared mutable resource (a target checkout it applies/reverts, a
+# container, a port, a scratch dir) MUST name that resource by `$PDCA_LANE` so two
+# lanes can't collide — e.g. `--name app-l$PDCA_LANE`, a `repo-lane$PDCA_LANE`
+# checkout. Bundles in the same lane reuse that lane's resources serially, so you need
+# only N copies, not one per bundle. Leave at 1 unless per-lane disk / sign-off
+# ergonomics actually bite (then prefer this over N separate workspaces).
+#
+# Keep 1 while the Do builder runs unconfined (its Do says "ran unconfined": the generic
+# family, `sandbox = false`). Such a Do is refused when anything else writes the bundle
+# root while it runs, another lane's Do or Check included, so a wave of them can be
+# refused on every pass until `max_passes` (#1038, docs 04). `PDCA_LANES` or `--lanes`
+# above 1 does the same.
 [driver]
 # Worker-pool size for the UNATTENDED Do+Check band (Plan, sign-off, publish, Act stay
 # serial). Each worker owns a fixed slot exported to gates as `$PDCA_LANE`; any gate that
@@ -49,7 +66,7 @@ max_passes = 20
 # `max_auto_iters` (clamped below max_passes) or when the [driver.size_signal] backstop
 # fires. `PDCA_AUTO_ITERATE=1` / `--auto-iterate` override.
 auto_iterate = true
-max_auto_iters = 3
+max_auto_iters = 5
 
 # Run Do/Check in a dedicated git worktree per lane (#94), exported as `$PDCA_WORKTREE`;
 # the host's primary checkout is never mutated. Gates should target `$PDCA_WORKTREE`.
@@ -64,15 +81,53 @@ overflow = 0
 # run automatically; `lane_preflight` is an extra command ({lanes} interpolated) whose
 # non-zero exit aborts before any lane spawns. It verifies, never provisions.
 # lane_preflight = "test -e ../repo-lane{lanes}/.git || { echo 'run: make worktrees LANES={lanes}'; exit 1; }"
-
-# How a multi-id flow carries accepted work from one dependency wave to the next:
-#   "stack" — fold each wave's published PR branches onto a run-scoped
-#             pdca-integration/<base>-r<key> branch the next wave builds on. Push-only, never
-#             merges into the target; merge the PR stack bottom-up yourself with a merge
-#             commit. Fork-safe. (If origin refuses the first fold's force-push, delete the old
-#             integration branch or allow force-push on pdca-integration/*.)
-#   "merge" — `gh pr merge` each non-final wave's PRs. Needs merge rights and relaxes STOP;
-#             own-repo / continuous delivery only. Enable `strict` branch protection with it.
+# Wave-based batch sequencing (#wave-model). When `pdca-pdca flow` is given several ids it runs
+# them as an ordered sequence of dependency waves (computed from each brief's `Depends on`
+# / `Conflicts with`): a wave's bundles build in parallel, then its accepted work reaches
+# the NEXT wave's base one of two ways, or (`none`) not at all.
+#   wave_mode = "stack"  (default) — merge each wave's accepted, published PR branches onto a
+#       run-scoped integration branch the next wave builds on; every PR targets the real
+#       base. This is PUSH-ONLY (a fork has push), keeps the STOP discipline (the harness
+#       never merges into your target; you merge the PR stack bottom-up with a merge commit,
+#       not squash or rebase), and completes a dependent batch in one run. Each batch gets
+#       its own line, pdca-integration/<base>-r<key> (the key comes from the ids the run
+#       was asked to drive), so two runs on one base never share one. Within a run the
+#       line only grows: the first fold force-pushes it fresh off the base (if origin refuses
+#       force-pushes, delete the old pdca-integration/<base>-r<key> or allow force-pushes
+#       on pdca-integration/*), later folds push without force. A bundle whose publish pushed
+#       no branch holds only its dependents and its `Conflicts with` partners. The fork-safe
+#       default.
+#   wave_mode = "merge"  (own-repo / continuous-delivery ONLY) — `gh pr merge` each
+#       non-final wave's PRs so the next wave builds on the genuinely-merged base. Needs
+#       MERGE RIGHTS on the base remote (a fork contributor lacks them upstream — keep
+#       "stack" there) and relaxes the STOP discipline for the batch. Fail-closed: a
+#       non-mergeable PR stops the run. Each PR it tries is marked (`merge_eligible` in
+#       publish.json), and a later merge-mode run merges a marked prerequisite through the
+#       same gates before wave 0; an unmarked one holds its dependent until merged by hand.
+#       A wave's PRs merge one after another, so under merge_requires = "all" a PR found
+#       BEHIND its base (an earlier PR of the wave just merged) is first brought up to date
+#       and its new head verified again before it merges — see merge_requires. Turn on
+#       "require branches to be up to date" (`strict`) in the base's branch protection for
+#       merge mode: the host then also refuses a merge if the base moves after the driver's
+#       last read, a window no client-side check can close.
+#   wave_mode = "none"   — carry nothing between waves: each accepted bundle is built on,
+#       and opens its draft PR against, its own target base, as in a single-bundle run. No
+#       integration line is created or pushed, nothing is folded, readied or merged, and a
+#       `stack-base` file an earlier stack-mode run left moves no base (it is left as it is).
+#       Waves still order the builds: of a `Conflicts with` pair the later one is built on
+#       the plain base. `Depends on`, `Depends on (merged)` and `Stacks on` all mean the
+#       same here: the dependent is built only once its prerequisite's PR has merged into
+#       the dependent's own target base and that base, as fetched, has the merge. Until
+#       then the run holds the dependent before building it (exit 3) and names the PR to
+#       merge: merge it, then re-run. A prerequisite with no PR on record for that base, or
+#       whose PR state or base cannot be read, fails the run instead (exit 1). An edge that
+#       can never land on the dependent's base (the prerequisite targets another repo or
+#       branch or declares `Onto branch`, or the dependent declares `Onto branch` while the
+#       prerequisite has work to land there) is refused before anything is built (exit 2),
+#       and publish refuses it too. A dry run (`--no-publish`, or a stub publisher) asks no
+#       host and holds nothing. A target base that is a branch another bundle's publish
+#       record names is refused at publish. `Onto branch` (with no edge) and `Merges with`
+#       behave as under "stack".
 wave_mode = "stack"
 
 # Merge mode only. The strategy for the final merge (a behind PR is always updated with a
@@ -91,20 +146,41 @@ merge_requires = "all"
 # this budget (so 1–14 refuses every PR). 0 = single read, no wait. On any refusal after the
 # ready-mark the PR goes back to draft before the run stops.
 merge_wait_secs = 300
-
-# Stack mode only: re-run the repo-scoped gates on each folded integration tip, so a
-# combination that is red though every fix was green alone stops the run.
+# Checks a complete rollup must contain (merge mode, merge_requires = "all"; issue #621).
+# The confirm read above must list the same checks as the green it confirms, but it cannot
+# know about a slow job that has not registered yet: with nothing declared, green(dco) then
+# green(dco) still merges before a late `e2e` shows up. Name such checks here and a green
+# read missing one counts as pending (the wait goes on, then refuses naming it). A declared
+# check counts once it passes or is skipped/neutral (e.g. a path filter skipped it). A bare
+# string is one name. A malformed value (not a name or a list of names) refuses every PR.
+#   []   (default) — declare nothing.
+#   ["dco", "e2e"] — merge only once both have reported and passed.
+# expected_checks = ["dco", "e2e"]
+# Optional integration re-gate (#wave-model). After each wave folds (stack mode), run the
+# repo-scoped gates over the folded integration tip before the next wave builds on it, so a
+# combination that is red though each fix was green ALONE stops the run, and so does a
+# re-gate that reaches no verdict (a gating row unverifiable, #1060). Off by default
+# (needs your repo-scoped gates). It has NO effect in merge mode (it applies to the stack
+# fold only): there the check at the merge boundary is each PR's own CI, which
+# merge_requires = "all" reads on a head brought up to date with its base.
 regate_between_waves = false
 
 # Auto-run Act from `flow` only once this many cycles have frozen since the last Act review,
 # counted across invocations (#109). `pdca-pdca act log` runs it on demand; `--no-act` skips.
 act_cadence = 5
-
-# Worktree footprint sweep after a run's waves complete (#297) — unbounded build dirs once
-# filled the disk and false-redded gates mid-test.
-#   "clean"  strip lane worktrees of build state, keep them warm; remove integration/overflow
-#   "remove" also remove lane worktrees (recreated on demand)
-#   "off"    never; `pdca-pdca sweep` still works on demand
+# Footprint sweep (issue #297). What `pdca-pdca flow` does with the harness's sibling
+# worktrees once a run's waves complete (the publish/freeze boundary). Left unbounded,
+# stale lane/integration/overflow trees and their build dirs (target/, node_modules, …)
+# have accumulated >200 GB and false-redded GATING gates with 'Disk quota exceeded'
+# mid-`cargo test` — an environment fault misattributed to the patch.
+#   "clean"  (default) — strip lane worktrees of build state (HEAD detached and checked
+#            out again by plumbing, then `git clean -ffdxq`; the bulk of the footprint; a
+#            file that is not HEAD's is named, #1052) but keep the checkouts warm;
+#            remove integration + overflow trees outright (each fold resets its tree to a
+#            freshly fetched ref — the base, or the run's pushed tip — so their reuse value
+#            is nil).
+#   "remove" — remove lane worktrees too (Do / `pdca-pdca try` recreate them on demand).
+#   "off"    — never sweep automatically; `pdca-pdca sweep` still reclaims on demand.
 sweep_worktrees = "clean"
 
 # Close-disposition fast path (#60): a brief whose `Disposition hint` contains one of these
@@ -261,6 +337,24 @@ agent = "builder"
 effort = "medium"
 argv = ["claude", "-p", "--agent", "builder", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Bash,Grep,Glob", "--model", "claude-opus-5-5"]
 
+# A claude builder (this leaf, a variant or a rung of family "claude") runs in its Do output
+# directory, never this instance root, under a seed the driver writes there and hands it by
+# flag (`--setting-sources ""`, `--strict-mcp-config`, `--settings`, `--agents`): Claude
+# Code's sandbox on and fail-closed, no MCP server, writes only to the tree it edits, its
+# lane's git dir, the shared object store and its output directory; the bundle and this
+# instance root read-only to it (docs 04, "Where the claude builder runs"). It runs headless:
+# `--agents` is read from a file only under `-p`, so Do refuses one that is `interactive` or
+# has no `-p`. Do refuses its argv if it could undo that seed (an `--add-dir`, `--settings`,
+# `--setting-sources`, `--agents`, `--mcp-config`, `--dangerously-skip-permissions`, an
+# `mcp__…` tool in `--allowedTools`), and refuses to launch it on a host where the sandbox
+# cannot start — `pdca-pdca doctor` checks the same rows. On a host that cannot run it,
+# opt out: the builder keeps everything but the sandbox, and every Do says it ran unconfined.
+# Unconfined, a Do is refused when anything else writes the bundle root while it runs
+# (another lane, a sign-off in another shell; #1038), so run it serially: `[driver].lanes
+# = 1`, and no `PDCA_LANES` or `--lanes` above 1. It is refused before launch while a
+# symbolic link to a directory (a linked `completed/`) stands there (docs 04).
+# sandbox = false
+
 # Escalation ladder (#135): the entry with the highest `min_iteration` <= attempt wins;
 # omitted fields inherit from [leaves.builder]. From attempt 2: opus/max, which must outrank
 # every first-attempt tier (incl. the opus/xhigh difficulty route) so a retry never lands on
@@ -402,15 +496,29 @@ effort = "medium"
 argv = ["claude", "-p", "--agent", "publisher", "--permission-mode", "acceptEdits", "--allowedTools", "Read,Write,Edit,Bash,Grep,Glob"]
 
 
-# Family profiles: vendor-CLI behaviour is data (pdca_harness.families). Built-ins: claude,
-# codex, gemini, generic (unknown names fall back to generic). Non-claude builders get the
-# `gh` PATH-shim guard automatically. To add a vendor:
+# FAMILY PROFILES (vendor neutrality). Every vendor-CLI-specific behavior is DATA
+# (pdca_harness.families): how to stream, how to grant an extra read dir, how a role
+# prompt is injected, whether the CLI finds its config from its cwd (then a Do builder of it
+# is run from the Do output directory, never the harness root), whether it has
+# its own STOP-discipline hook. Built-ins ship for claude / codex / gemini / generic /
+# other; any UNKNOWN family name falls back to generic (prompt on stdin, no vendor flags),
+# and a non-claude BUILDER automatically gets the driver's `gh` PATH-shim guard —
+# the same builder_guard.py rules as claude's PreToolUse hook, vendor-neutrally.
+# A Check leaf the harness confines (docs 05, "The leaf sandbox") ignores these tables.
+# Override or extend per instance; adding a vendor is config, not a driver change:
 # [families.mycli]
 # grounding_flag = "--include-directories"   # "" ⇒ env-only ($PDCA_TARGET/$PDCA_WORKTREE)
 # role_injection = "inline"                  # "flag" | "inline" | "none"
 # stream_argv = []                           # flags for a live tool-use stream, if any
-# cwd_discovery = false                      # true ⇒ run from harness root (claude-style)
-# native_guard = false                       # true ⇒ skip the driver's gh PATH shim
+# cwd_discovery = false                      # true ⇒ Do runs it from its output dir, unconfined
+# native_guard = false                       # true ⇒ skip the driver's gh PATH shim, except
+#                                            # for a cwd_discovery Do builder, whose own hook
+#                                            # is not found from its output dir
+# temp_roots_off_argv = []                   # flags taking /tmp and $TMPDIR out of the CLI's
+#                                            # own sandbox; a list of strings (#1031). codex
+#                                            # ships the two sandbox_workspace_write.exclude_*
+#                                            # = true overrides; a codex Do builder's argv,
+#                                            # these included, is read for its confinement
 
 
 # ── Check advisory leaves ─────────────────────────────────────────────────────
@@ -507,9 +615,14 @@ when = { field = "kind", substring = "enhancement" }
 #   command in the leaf while the filesystem stays confined. Enabled here so the codex
 #   reviewer can reach api.github.com for the T5 prior-art check (#277), which otherwise
 #   went NEEDS-HUMAN most cycles.
+# 0.60: every claude Check leaf ALWAYS runs under the seeded policy (#936); its argv must
+#   be a shape docs 05 lists ("The leaf sandbox") or the leaf is not run.
+# posture_reason (#917): why this instance accepts a reviewer sandbox weaker than the
+#   harness's own; doctor fails the "reviewer sandbox posture" row until it is set.
 [leaves.sandbox]
 # unsandboxed_commands = ["cargo xtask fdb-conformance", "cargo xtask etcd-conformance"]
 network_access = true
+posture_reason = "The codex reviewer is the cross-vendor check on the claude builder (INTEGRATION §4). network_access lets it reach api.github.com for the T5 prior-art check (#277). Revisit once #1126 says why codex reviews fail."
 
 
 # ── Doctor ────────────────────────────────────────────────────────────────────
@@ -640,6 +753,9 @@ level = "WARN"
 # An hour means hung here (suites take minutes, docs seconds); without a bound a hung gate
 # looks alive forever behind the heartbeat. Expiry is UNVERIFIABLE, not a fail.
 default_timeout_secs = 3600
+# Re-run a failing gating row once before recording it (#371). On by default; set here so
+# the choice is visible, as in getwyrd/wyrd-pdca.
+confirm_gating_fail = true
 
 checks = [
   # C4 — the gating per-fix check: bundle test red with production hunks reverted, green
