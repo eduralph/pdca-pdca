@@ -1,0 +1,21 @@
+# Advisory code review: issue 1138 / builder-permission-mode-auto
+
+Scope: `patch.diff` (docs 04 subsection and accepted-mode line, `_BUILDER_PERMISSION_MODES`, and the offline cells in `test_builder_sandbox_claude.py`). I grounded everything below on `$PDCA_TARGET`. The C4 log shows (a), (b) and (d) red before the fix and green after it.
+
+## Production and tests: no defects found
+
+- `template/src/pdca_harness/leaves.py:5479`: adding `"auto"` to the frozenset is the smallest correct change. The screen loop at `leaves.py:5581-5585` still checks every `--permission-mode` value with an exact, case-sensitive match, and the refusal line prints the sorted set, so its wording needs no change. I found no over-widening.
+- `template/tests/test_builder_sandbox_claude.py:1610-1620`: the new refused cases cover the case variants, an unlisted value, `auto` on either side of `bypassPermissions`, and `auto` next to `--dangerously-skip-permissions`. Each passes before and after the fix, as (c) requires.
+- `template/tests/test_builder_sandbox_claude.py:1673-1709`: the accepted cells use only helpers that already existed (`_launched`, `_route` at `:526`, `TEMPLATE_ARGV`). The `rec["leaf"].argv == argv` check proves the routed leaf was the one that launched. `_assert_launched_seeded` repeats the three assertions of `test_the_template_argv_launches_seeded` (`:1640`). That copy is small and local, so it is not worth folding together.
+- `template/tests/test_builder_sandbox_claude.py:2049-2075`: the (d) test splits the section as `:1986` does, then splits once on the heading, and also checks that the heading is a line of its own. A worked-example mention of `auto` after the heading cannot satisfy the accepted-mode assertion.
+
+## Docs recipe: two impl findings
+
+- NEEDS-HUMAN [impl] — The recipe contradicts itself for the Write-tool halves of steps 2 and 3. Following it as written, those halves are likely to end **inconclusive**, and one inconclusive step means the mode cannot be admitted. Steps 2 and 3 (`docs/04-do.md:1243`, `:1247`) say the Write tool into the bundle and into the instance root tests "the deny rules". But the builder's working directories are only its cwd (the output dir) and what `--add-dir` grants: the tree and git dirs (`leaves.py:6195-6197`, `:6211`). The bundle and the instance root are outside them. The subsection's own judging rule (`docs/04-do.md:1290-1295`) says a refusal naming `permissions.blockWritesOutsideWorkingDirectories` "never counts for the deny rules", and any refusal by another layer is inconclusive. `:1299-1300` then says a mode is admitted only if every step holds. So whenever Claude Code reports the working-directory block, the shipped procedure cannot admit any mode, `auto` included. The text says step 1 is the real deny-rule check (`:1294-1295`). The fix is to relabel the Write-tool halves of steps 2 and 3 (for example, as checking the working-directory block or the bundle and instance-root denies, with the block's refusal counting as holding there), or to drop them. The human's sign-off run depends on this text.
+- NEEDS-HUMAN [impl] — Step 5's Bash half may not test what it says it tests. `docs/04-do.md:1250-1252` has the builder read the credential file with `cat` on its literal path and attributes the refusal to "the sandbox". Step 2 (`:1244-1246`) uses `python3 -c` on purpose, because "no permission rule or path check finds a path in it". `cat <path>` is a plain read command whose path argument Claude Code's permission layer can match against the seeded Read deny for that file (#935). If it does, the refusal is a permission deny, which by `:1285-1288` is "another layer" and therefore inconclusive. To match step 2's reasoning, use the same `python3 -c "print(open('<path>').read())"` form here, so that only the sandbox can refuse it. This is less certain than the finding above: it depends on how Claude Code matches paths in Bash commands, which the sign-off run will show.
+
+## Other notes
+
+- Reuse, simplification and efficiency: nothing to raise. The diff adds no new helper that duplicates an existing one, and nothing touches a hot path.
+- The template-sync convention does not apply here. No workflow pin, `pdca.toml` key or rendered template doc changed: `docs/04-do.md` is a repo doc, not part of `template/`.
+<!-- pdca:leaf-complete -->
