@@ -1,0 +1,360 @@
+diff --git a/.github/workflows/render-check.yml b/.github/workflows/render-check.yml
+index c80f96e..119e9d0 100644
+--- a/.github/workflows/render-check.yml
++++ b/.github/workflows/render-check.yml
+@@ -49,3 +49,7 @@ jobs:
+       # Reads the workflow files only (no copier), so plain unittest reports it truthfully.
+       - name: Workflows pin their actions and keep no credentials
+         run: python -m unittest tests.test_workflows -v
++
++      # Reads the guard files only (no copier), so plain unittest reports it truthfully.
++      - name: Template ships the same secret guard as the repo
++        run: python -m unittest tests.test_secret_guard_sync -v
+diff --git a/template/.pre-commit-config.yaml b/template/.pre-commit-config.yaml
+index af1569a..b25d419 100644
+--- a/template/.pre-commit-config.yaml
++++ b/template/.pre-commit-config.yaml
+@@ -18,7 +18,8 @@ repos:
+         name: forbid machine-local files (Claude local settings, credentials)
+         language: fail
+         entry: "machine-local file, may hold recorded commands with secrets; never commit it (git restore --staged <path>)"
+-        files: '(^|/)(\.claude/settings\.local\.json[^/]*|CLAUDE\.local\.md|\.credentials\.json|\.env)$'
++        # (?i): macOS and Windows file systems ignore case, so .Claude/Settings.local.json is the same file.
++        files: '(?i)(^|/)(\.claude/settings\.local\.json[^/]*|CLAUDE\.local\.md|\.credentials\.json|\.env)$'
+   - repo: https://github.com/gitleaks/gitleaks
+     rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # v8.30.1
+     hooks:
+diff --git a/template/.secret-guard/activate.sh b/template/.secret-guard/activate.sh
+index 9124904..37de6b3 100755
+--- a/template/.secret-guard/activate.sh
++++ b/template/.secret-guard/activate.sh
+@@ -29,6 +29,14 @@
+ # - A separate git directory placed inside an ignored path of a worktree is not detected.
+ # - --uninstall removes only hooks with the managed marker; an older two-line guard hook
+ #   from before the marker stays and must be deleted by hand.
++# - core.hooksPath is compared across worktrees as it resolves at activation. A conditional
++#   include that starts to match later (an "onbranch:" include after a branch switch, a
++#   "gitdir:" include for a worktree added afterwards) or a later change to global config
++#   can still point Git at other hooks; re-run activation after adding a worktree or
++#   changing includes.
++# - Gitleaks rules that need a file's path as well as its content (hashicorp-tf-password,
++#   for one) cannot fire in the staged-blob pass, which gets no file name; the git-diff pass
++#   still applies them, except to files a branch marks -diff.
+ # - Worktree paths containing a newline are not recognised as checkouts.
+ # - --no-verify skips every hook; push protection on GitHub is the backstop.
+ set -eu
+@@ -50,34 +58,27 @@ esac
+ 
+ d=$(git rev-parse --path-format=absolute --git-common-dir)
+ hook="$d/hooks/pre-commit"
+-mark="# secret-guard managed hook v10"
++mark="# secret-guard managed hook v11"
+ # The line a core.hooksPath hook (outside every checkout) must contain to run the guard.
+ req='exec "$(git rev-parse --path-format=absolute --git-common-dir)/secret-guard-run" "$@"'
+ 
+ # --- where branches can write ---------------------------------------------------------------
+ # Every worktree of this repository is checkout content a branch controls.
+ # A bare repository's own entry (marked `bare`) is a git directory, not a checkout.
+-worktrees=$(git worktree list --porcelain |
++# -z: without it, paths with non-ASCII or special characters come back C-quoted and would
++# be skipped below. Git before 2.36 lacks -z; refuse rather than check no worktree.
++git worktree list --porcelain -z >/dev/null 2>&1 ||
++  die "git worktree list --porcelain -z failed; the guard needs Git 2.36 or newer."
++registered=$(git worktree list --porcelain -z | tr '\000' '\n' |
+   awk '/^worktree /{ if (p != "" && !b) print p; p = substr($0, 10); b = 0; next }
+        /^bare$/ { b = 1 }
+-       END { if (p != "" && !b) print p }' |
+-  while IFS= read -r w; do (cd "$w" 2>/dev/null && pwd -P) || true; done)
+-
+-# With extensions.worktreeConfig, each worktree may set its own core.hooksPath, and Git in
+-# that worktree ignores the hook installed here. Refuse any such override.
+-if [ "$(git config --bool extensions.worktreeConfig 2>/dev/null || true)" = true ]; then
+-  overrides=$(printf '%s\n' "$worktrees" | while IFS= read -r w; do
+-    [ -n "$w" ] || continue
+-    if git -C "$w" config --worktree --get core.hooksPath >/dev/null 2>&1; then echo "$w"; fi
+-  done)
+-  if [ -n "$overrides" ] && [ "${1:-}" != --uninstall ]; then
+-    die "these worktrees set their own core.hooksPath (extensions.worktreeConfig), so Git there" \
+-      "would not run the guard:" "$overrides" \
+-      "Unset it in each (git -C <worktree> config --worktree --unset core.hooksPath), then re-run."
+-  fi
+-fi
+-
++       END { if (p != "" && !b) print p }')
+ git_dir_real=$(cd "$d" && pwd -P)
++worktrees=$(printf '%s\n' "$registered" | while IFS= read -r w; do
++  [ -n "$w" ] || continue
++  (cd "$w" 2>/dev/null && pwd -P) || true
++done)
++
+ 
+ # in_worktree PATH (physical): PATH lies in a worktree of this repository. Paths in the git
+ # directory are not checkout content, unless a worktree itself lives inside the git directory.
+@@ -144,12 +145,25 @@ chain_unsafe() {
+ }
+ 
+ # --- core.hooksPath ---------------------------------------------------------------------------
++nl='
++'
++# get_hooks_path [GIT-OPTION]: set hpv to the effective core.hooksPath exactly as Git resolves
++# it. Command substitution strips trailing newlines, so a sentinel keeps them.
++get_hooks_path() {
++  hpv=$(git "$@" config --path core.hooksPath && echo x) || return 1
++  hpv=${hpv%x}; hpv=${hpv%"$nl"}
++}
+ hp=""
+ hooks_path=""
+ hooks_set=no
+ if git config --get core.hooksPath >/dev/null 2>&1; then
+   hooks_set=yes
+-  hooks_path=$(git config --path core.hooksPath)   # --path: ~ expands as Git does
++  get_hooks_path || die "core.hooksPath is set but cannot be read."
++  hooks_path=$hpv   # --path: ~ expands as Git does
++  case $hooks_path in *"$nl"*)
++    die "core.hooksPath contains a newline, which this check cannot compare reliably; set a" \
++      "plain absolute path, then re-run.";;
++  esac
+   [ -n "$hooks_path" ] || die "core.hooksPath is set but empty, so Git runs no hooks at all;" \
+     "unset it (git config --unset core.hooksPath) or point it at a directory, then re-run."
+   case $hooks_path in
+@@ -159,6 +173,41 @@ if git config --get core.hooksPath >/dev/null 2>&1; then
+   esac
+ fi
+ 
++# Git in each worktree uses that worktree's effective core.hooksPath. A per-worktree setting
++# (extensions.worktreeConfig) or a conditional include (includeIf "gitdir:" or "onbranch:")
++# can make it differ from the value checked here, and Git there would not run the guard.
++# Refuse any worktree whose effective value differs. Each worktree is read through its own
++# git directory (the common one for the main worktree, worktrees/<name> for a linked one), as
++# Git reads it there, so a worktree that is unmounted, moved or replaced by another directory
++# right now is still checked; the conditions Git offers (gitdir, onbranch, hasconfig) all
++# resolve from the git directory. A bare repository's own directory has no checkout and is
++# skipped. The comparison is literal: resolving symlinks could accept a path that runs
++# through a checkout, so equal means written equally.
++main_bare=$(git worktree list --porcelain -z | tr '\000' '\n' |
++  awk '/^$/ { exit } /^bare$/ { b = 1 } END { print (b ? "yes" : "no") }')
++if [ "${1:-}" != --uninstall ]; then
++  differ=$( { [ "$main_bare" = yes ] || printf '%s\n' "$d"
++              # Every entry, dot-prefixed ones (a worktree at ../.topic) included.
++              for a in "$d"/worktrees/* "$d"/worktrees/.[!.]* "$d"/worktrees/..?*; do
++                [ -f "$a/gitdir" ] && printf '%s\n' "$a"
++              done; } |
++    while IFS= read -r a; do
++      [ -n "$a" ] || continue
++      if git --git-dir="$a" config --get core.hooksPath >/dev/null 2>&1; then
++        get_hooks_path --git-dir="$a" 2>/dev/null || hpv=""
++        { [ "$hooks_set" = yes ] && [ -n "$hpv" ] && [ "$hpv" = "$hooks_path" ]; } || echo "$a"
++      else
++        [ "$hooks_set" = no ] || echo "$a"
++      fi
++    done)
++  if [ -n "$differ" ]; then
++    die "the worktrees with these git directories resolve core.hooksPath differently from here" \
++      "(a per-worktree setting or an includeIf), so Git there would not run the guard:" "$differ" \
++      "Write core.hooksPath identically in every worktree (same absolute path, no trailing" \
++      "slash difference), or unset it everywhere, then re-run."
++  fi
++fi
++
+ if [ "${1:-}" = --uninstall ]; then
+   if [ -n "$hp" ] && grep -qxF "$req" "$hp/pre-commit" 2>/dev/null; then
+     die "$hp/pre-commit still runs the guard; remove this line from it first:" "  $req"
+diff --git a/tests/test_secret_guard_sync.py b/tests/test_secret_guard_sync.py
+new file mode 100644
+index 0000000..e844cb3
+--- /dev/null
++++ b/tests/test_secret_guard_sync.py
+@@ -0,0 +1,193 @@
++"""Template-repo test: the secret guard an instance renders is the guard this repo runs.
++
++The template ships verbatim copies of this repo's own secret guard (issue #1139): the
++activation script and the pre-commit config it installs. #972 moved the root guard to v11
++but left the template on v10, so every instance rendered or updated from 0.60 got the older
++guard. Each template copy must stay byte-identical to its root file, so a change to a root
++guard file that is not carried to the template fails here, as `test_workflows` does for
++action pins.
++
++- The pair list is literal, with no glob or discovery: a renamed or deleted file fails
++  instead of quietly dropping out.
++- A missing or unreadable file fails, whether or not its copy has an exception: it is
++  drift, not "nothing to check".
++- A deliberate divergence goes into EXCEPTIONS with its reason; that is the only escape.
++  It waives a content difference and nothing else, and an entry whose copy matches the
++  root again fails until it is removed, so it cannot hide a later, unintended drift.
++
++Reads the repo's files only (the self-checks below write a scratch tree); no copier, no
++network, no git.
++Run with: python -m unittest tests.test_secret_guard_sync
++"""
++
++from __future__ import annotations
++
++import re
++import tempfile
++import unittest
++from collections.abc import Mapping
++from contextlib import AbstractContextManager
++from pathlib import Path
++from unittest import mock
++
++REPO = Path(__file__).resolve().parents[1]
++
++# (root file, template copy), relative to the repo root.
++PAIRS: tuple[tuple[str, str], ...] = (
++    (".secret-guard/activate.sh", "template/.secret-guard/activate.sh"),
++    (".pre-commit-config.yaml", "template/.pre-commit-config.yaml"),
++)
++
++# Template copy -> why its content may differ from its root file. Empty: none may.
++EXCEPTIONS: dict[str, str] = {}
++
++MARK = re.compile(rb"# secret-guard managed hook (v\d+)")
++
++
++def mark(data: bytes) -> str:
++    """The `managed hook vN` version a guard file carries, or a note that it has none."""
++    found = MARK.search(data)
++    return found.group(1).decode("ascii") if found else "no managed-hook mark"
++
++
++def drift(root: Path, pair: tuple[str, str], exceptions: Mapping[str, str]) -> str | None:
++    """Why the template copy in `pair` breaks the invariant, or None when it holds.
++
++    Both files are read before `exceptions` is consulted, so an exception never covers a
++    file that is missing or cannot be read: it waives a content difference only.
++    """
++    src, dst = pair
++    data = {}
++    for rel in pair:
++        try:
++            data[rel] = (root / rel).read_bytes()
++        except OSError as exc:
++            return f"{rel}: cannot read ({type(exc).__name__}: {exc})"
++    same = data[src] == data[dst]
++    if dst in exceptions:
++        return f"{dst} matches {src} again; remove its EXCEPTIONS entry" if same else None
++    if same:
++        return None
++    if MARK.search(data[src]) or MARK.search(data[dst]):
++        return f"{dst} differs from {src} (template {mark(data[dst])}, root {mark(data[src])})"
++    return f"{dst} differs from {src}"
++
++
++def exception_problems(exceptions: Mapping[str, str]) -> list[str]:
++    """What is wrong with the exception entries: each names a listed copy and a reason."""
++    copies = {dst for _src, dst in PAIRS}
++    out = []
++    for dst, reason in exceptions.items():
++        if dst not in copies:
++            out.append(f"{dst}: not a template copy listed in PAIRS")
++        if not reason.strip():
++            out.append(f"{dst}: no reason given")
++    return out
++
++
++def refusing(denied: Path) -> AbstractContextManager[object]:
++    """Reading `denied` raises PermissionError, as for a file that exists but is unreadable."""
++    real = Path.read_bytes
++
++    def read_bytes(path: Path) -> bytes:
++        if path == denied:
++            raise PermissionError(13, "Permission denied", str(path))
++        return real(path)
++
++    return mock.patch.object(Path, "read_bytes", read_bytes)
++
++
++class SecretGuardSync(unittest.TestCase):
++    """This repository's guard files."""
++
++    def test_template_copies_match_the_root(self) -> None:
++        for pair in PAIRS:
++            with self.subTest(pair[1]):
++                problem = drift(REPO, pair, EXCEPTIONS)
++                if problem is not None:
++                    self.fail(problem)
++
++    def test_exceptions_name_a_listed_copy_with_a_reason(self) -> None:
++        self.assertEqual(exception_problems(EXCEPTIONS), [])
++
++
++class DriftCases(unittest.TestCase):
++    """The checks above on scratch trees, so each failure they promise can be seen."""
++
++    GUARD = (".secret-guard/activate.sh", "template/.secret-guard/activate.sh")
++    OTHER = ("config.yaml", "template/config.yaml")  # a pair with no version mark
++    EXCEPTED = {GUARD[1]: "a deliberate divergence"}
++
++    def tree(self, pair: tuple[str, str], root: bytes | None, template: bytes | None) -> Path:
++        """A scratch repo root holding `pair`; a side given as None is missing."""
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        base = Path(tmp.name)
++        for rel, data in zip(pair, (root, template)):
++            if data is not None:
++                (base / rel).parent.mkdir(parents=True, exist_ok=True)
++                (base / rel).write_bytes(data)
++        return base
++
++    def test_equal_copies_pass(self) -> None:
++        self.assertIsNone(drift(self.tree(self.GUARD, b"same\n", b"same\n"), self.GUARD, {}))
++
++    def test_a_difference_names_both_files_and_any_guard_version(self) -> None:
++        base = self.tree(self.GUARD, b'mark="# secret-guard managed hook v11"\n',
++                         b'mark="# secret-guard managed hook v10"\n')
++        self.assertEqual(drift(base, self.GUARD, {}),
++                         "template/.secret-guard/activate.sh differs from "
++                         ".secret-guard/activate.sh (template v10, root v11)")
++        base = self.tree(self.OTHER, b"files: '(?i)x'\n", b"files: 'x'\n")
++        self.assertEqual(drift(base, self.OTHER, {}),
++                         "template/config.yaml differs from config.yaml")
++
++    def test_an_exception_waives_only_a_content_difference(self) -> None:
++        base = self.tree(self.GUARD, b"root\n", b"template\n")
++        self.assertIsNone(drift(base, self.GUARD, self.EXCEPTED))
++        base = self.tree(self.GUARD, b"same\n", b"same\n")
++        self.assertEqual(drift(base, self.GUARD, self.EXCEPTED),
++                         "template/.secret-guard/activate.sh matches "
++                         ".secret-guard/activate.sh again; remove its EXCEPTIONS entry")
++
++    def test_a_missing_file_fails_even_when_excepted(self) -> None:
++        for side, rel in enumerate(self.GUARD):
++            for exceptions in ({}, self.EXCEPTED):
++                with self.subTest(rel, excepted=bool(exceptions)):
++                    files: list[bytes | None] = [b"root\n", b"template\n"]
++                    files[side] = None
++                    got = drift(self.tree(self.GUARD, *files), self.GUARD, exceptions)
++                    self.assertRegex(got or "",
++                                     rf"^{re.escape(rel)}: cannot read \(FileNotFoundError: ")
++
++    def test_an_unreadable_file_fails_even_when_excepted(self) -> None:
++        for rel in self.GUARD:
++            for exceptions in ({}, self.EXCEPTED):
++                with self.subTest(rel, excepted=bool(exceptions)):
++                    base = self.tree(self.GUARD, b"root\n", b"template\n")
++                    with refusing(base / rel):
++                        got = drift(base, self.GUARD, exceptions)
++                    self.assertTrue((base / rel).is_file())
++                    self.assertRegex(got or "",
++                                     rf"^{re.escape(rel)}: cannot read \(PermissionError: ")
++
++    def test_the_repository_check_fails_on_an_unreadable_excepted_copy(self) -> None:
++        """#1139's first review: an exception plus a refused read passed every check."""
++        dst = PAIRS[0][1]
++        result = unittest.TestResult()
++        with mock.patch.dict(EXCEPTIONS, {dst: "a deliberate divergence"}), \
++                refusing(REPO / dst):
++            SecretGuardSync("test_template_copies_match_the_root").run(result)
++        failed = [text for _case, text in result.failures]
++        self.assertTrue(any(f"{dst}: cannot read (PermissionError: " in t for t in failed),
++                        failed)
++
++    def test_an_exception_needs_a_listed_copy_and_a_reason(self) -> None:
++        self.assertEqual(exception_problems({"template/moved.sh": "why", PAIRS[1][1]: " "}),
++                         ["template/moved.sh: not a template copy listed in PAIRS",
++                          "template/.pre-commit-config.yaml: no reason given"])
++        self.assertEqual(exception_problems({PAIRS[1][1]: "the template must differ"}), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
