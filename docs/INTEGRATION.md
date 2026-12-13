@@ -69,19 +69,13 @@
   planner reads the full issue thread via `gh`; no scrape script exists or is needed.
 
 ## 2. Branch-target rules
-- **Per-area branch map** (all in `eduralph/pdca-harness`). Live lines:
-  **`release/0.59`** (maintained, latest release `v0.59.1`) and **`release/0.60`**
-  (candidate, `v0.60.0-rc1`, until `v0.60.0` ships).
+- **Per-area branch map** (all in `eduralph/pdca-harness`; the branches live now are
+  under **Live lines** below):
   - A fix for a regression in the candidate → the candidate's branch, then merged
     forward to `main` (see the release-candidate rule).
   - A bug fix that qualifies for maintenance (see the rule below) → both `main` and
     the maintained `release/<X.Y>`, in either order (see the cross-version rules).
   - Everything else → `main`.
-
-  Keep the live lines current in the same PR that records a release step: add the
-  candidate's branch when `vX.Y.0-rc1` is tagged, mark it maintained and drop the
-  previous branch when `vX.Y.0` ships, and update the latest-release tag when a
-  maintenance patch is tagged.
 
   Changes to **this instance itself** (pdca.toml, engine/, docs/) are ordinary
   pdca-pdca PRs to its own `main`, outside the cycle machinery.
@@ -100,6 +94,12 @@
 
   A regression found while soaking `v0.60.0-rc1` is fixed on `release/0.60`, while
   0.61 work merges to `main`.
+- **Live lines:** **`release/0.59`** (maintained, latest release `v0.59.1`) and
+  **`release/0.60`** (candidate, `v0.60.0-rc2`, until `v0.60.0` ships). Keep them current
+  in the same PR that records a release step: add the candidate's branch when
+  `vX.Y.0-rc1` is tagged, update the candidate tag at each `rcN`, mark it maintained and
+  drop the previous branch when `vX.Y.0` ships, and update the latest-release tag when a
+  maintenance patch is tagged.
 - **Override convention:** the brief's `Repo + branch target` field; disputes in
   the PR review thread.
 - **Cross-version rules:** a fix can travel in either direction, as ADR-0020 §4 of the target
