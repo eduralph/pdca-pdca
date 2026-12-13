@@ -1,0 +1,19 @@
+Issue #1148 addresses missing release-candidate routing and live-branch maintenance guidance in rendered integrations.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | A fresh render can establish the prompt contract, and the release-step rule is defined for projects with different release schedules. `template/docs/INTEGRATION.md.jinja:22` `brief.md:19` |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, a fresh Copier render produced §2 and the search for the two prompts returned exit 1 with zero matches. `template/docs/INTEGRATION.md.jinja:22` |
+| C3 Change | PASS | After stash pop, both prompts rendered directly after the maintenance rule, and the paired guidance leaves branch-creation timing to each project. `template/docs/INTEGRATION.md.jinja:26` `template/PCDA/quality-cycle/05-repository-integration.md:57` |
+| C4 Verification (red→green) | NEEDS-HUMAN | Decide whether the rendered-text red→green suffices for docs-only sign-off — both prompts appeared after restoring the patch, and the bundle verifier exited 77 because there is no per-fix test. `template/docs/INTEGRATION.md.jinja:27` `gate-logs/C4-verify.log:10` |
+| C5 Causal adequacy | PASS | The shipped template addresses the original routing gap at instance creation, and the release-step Act record gives maintainers a way to keep the branch map current. The production-path scanner had no new tests to inspect. `template/docs/INTEGRATION.md.jinja:27` `template/PCDA/quality-cycle/05-repository-integration.md:58` `gate-logs/C5-prod-path.log:10` |
+| T1 Structure | PASS | Both prompts sit in the existing §2 branch-target lists, and the guidance points to the established Act maintenance procedure. `template/docs/INTEGRATION.md.jinja:22` `template/PCDA/quality-cycle/05-repository-integration.md:49` `template/PCDA/quality-cycle/05-repository-integration.md:183` |
+| T2 Shape | PASS | The local docs lint, 76-page site link audit, and host workflow checker steps passed. Both frozen docs logs also show clean lint and link audits. `.github/workflows/docs-check.yml:40` `gate-logs/T2-docs.log:11` `gate-logs/host-ci-docs.log:11` |
+| T3 Runtime | PASS | The frozen run passed the root and driver suites, including all five prior-release update cases. The local suite reruns hit the same `bwrap` trust failure reproduced in both the pre-fix and patched renders, and the tagless local snapshot skipped the prior-release update. `gate-logs/T3-suite.log:77` `gate-logs/T3-suite.log:93` `gate-logs/T3-suite.log:3878` `template/tests/test_leaf_sandbox_install.py:1299` `tests/test_update_compat.py:245` |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check, so the deferred audit runs at publish. `gate-logs/T4-contribution.log:10` |
+| T5 Judgment | NEEDS-HUMAN | Confirm the reported merged-history and closed/rejected PR searches for both changed paths before publishing — the disposable target returned only its synthetic base commit for those paths and has no PR corpus, so duplication or prior rejection remains independently unresolved. `brief.md:99` `template/docs/fork-discipline.md.jinja:133` |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Walk the 0.60 candidate scenario using the rendered prompts and confirm that a maintainer can place candidate and unrelated fixes, identify the forward-merge route, and know when a live-branch change needs an Act entry. `template/docs/INTEGRATION.md.jinja:27` `template/PCDA/quality-cycle/05-repository-integration.md:57` |
+
+The local T3 failure was the sole failing case in each local suite. The installed `bwrap` and its directory appeared under UID 65534, while the trust check requires UID 0. The independent pre-fix and patched Copier renders both succeeded, and both reproduced that same sandbox-test failure when it was run directly. `template/src/pdca_harness/leaves.py:688` `template/tests/test_leaf_sandbox_install.py:1299`
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,19 @@
+# Advisory code review — issue 1149 (doctor worktree core.hooksPath, v11 rule)
+
+Lenses: correctness bugs the patch introduces, plus reuse, simplification and efficiency. Grounded on `$PDCA_TARGET` with the patch applied. Gates: C4 shows red before the fix and green after it, and T3 (the root and driver suites) is green.
+
+**Verdict: no P1 or P2 defects.** I checked `_worktree_divergence` against the guard loop at `template/.secret-guard/activate.sh:186-209`, cell by cell, and it matches:
+- Bare detection on the main record reads `-z` up to the first blank line, as the guard's awk does.
+- Enumeration includes dot-prefixed entries and skips entries with no `gitdir` file.
+- Set or unset comes from `--get`.
+- A value that is set but fails `--path` becomes `b""` and is flagged.
+- Exactly one trailing `\n` is removed, the comparison is literal bytes, and `R == ""` skips to the empty-path hint.
+
+The new tests reach the behaviour only through `secret_guard_status`. `_assert_names` pins the exact parenthesised list, so a stray extra directory would fail it. Each test also cross-checks that the real activation refuses the same git directory, so the tests can fail. The P3 notes below are advisory only. None of them needs a human decision.
+
+- `template/src/pdca_harness/doctor.py:838` (with `:870`): this patch now keeps the common directory `d` byte-exact through `os.fsdecode`. Before, `_git_raw` text-decoded it and `.strip()` trimmed it. Only the divergence hint goes through `_printable_path` (`doctor.py:843`). The row's later hints still interpolate `d` raw: the symlink hint `f"... in {d} is a symlink"` at `:870`, and any hint that reaches `print` at `doctor.py:64`. So a git directory ending in `\r` can now overwrite the row on a terminal. A non-UTF-8 directory now carries lone surrogates into `print` and can raise `UnicodeEncodeError` there. Before the patch it failed earlier, inside `subprocess.run(text=True)`. That is the same "a name cannot forge a line of the report" class that `_printable_path`'s docstring (`:655-658`) claims to close, but it is only half closed. One fix is to route `d` through `_printable_path` wherever a hint embeds it. P3 hardening; it needs a pathological directory name to trigger.
+- `template/src/pdca_harness/doctor.py:647-651`: `_git_bytes` is a copy of `_git_raw` (`:641-644`) without `text=True` and without the `env` pass-through. The brief asked for no new git helper. The byte read is justified by the round-1 finding about CR and non-UTF-8 values, but a `text: bool = True` keyword on `_git_raw` would give the same result without a second subprocess wrapper. It would also keep the `env=` option, which `_git_bytes` silently drops. This is a simplification nit, not a bug, because no caller of `_git_bytes` needs `env`.
+- `template/src/pdca_harness/doctor.py:756` and `:849-850`: the reference core.hooksPath at `repo` is now read twice per doctor run. `_worktree_divergence` reads it as bytes with `--get` and `--path`, then the row's own path checks read it again as stripped text. The two reads cannot disagree on set versus unset, so this is not a bug. It costs two extra git processes per clone, on top of the 2 + 2N that the per-git-directory loop needs. Passing `ref` back, or computing it once in `secret_guard_status`, would remove that. Efficiency nit only.
+- `template/src/pdca_harness/doctor.py:654-661`: `_printable_path` escapes non-printable characters and non-UTF-8 bytes, but leaves a literal backslash and the `", "` separator alone. A worktree whose name is written literally as `caf\xe9`, or one that contains `", "`, renders the same as an escaped name or as two directories in the hint. This is cosmetic, because the hint is advisory text and the guard's own refusal names the directory unambiguously. I'm noting it, not asking for a fix.
+
+<!-- pdca:leaf-complete -->
