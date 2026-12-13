@@ -1,0 +1,21 @@
+Review of #1148 for `release/0.60` — add release-candidate routing and Act-maintained live-branch prompts to the rendered integration template and its §2 guidance.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines a model-neutral routing rule and ties branch-map updates to release steps under the existing Act policy. `brief.md:20` `template/PCDA/quality-cycle/05-repository-integration.md:181` |
+| C2 Reproduction (red pre-fix) | PASS | With only the documentation changes stashed, a fresh Copier render failed both document subtests because each §2 ended at the master-vs-maintenance rule. `tests/test_render_and_run.py:262` |
+| C3 Change | NEEDS-HUMAN | Decide whether to expand the approved two-document scope to retain a regression and Markdown parser across three test files — the §2 prose meets the brief and the brief explicitly excluded a new render test. `brief.md:63` `brief.md:80` `tests/test_render_and_run.py:94` `tests/test_render_and_run.py:253` |
+| C4 Verification (red→green) | PASS | Restoring both documentation changes made the same fresh-render test pass. The configured bundle verifier recorded exit 77 for a docs-only production change. `tests/test_render_and_run.py:265` `gate-logs/C4-verify.log:10` |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | If retaining the regression, make it catch loss of the release-step update obligation — replacing the guidance's requirement to update the map at each step with a warning that it may go stale still passed, allowing the original staleness problem to recur. `template/PCDA/quality-cycle/05-repository-integration.md:58` `tests/test_render_and_run.py:78` |
+| T1 Structure | PASS | An independent Markdown parse put both prompts immediately after the master-vs-maintenance item in each fresh render, and the guidance's Maintenance section matched the base. `template/docs/INTEGRATION.md.jinja:26` `template/PCDA/quality-cycle/05-repository-integration.md:56` `template/PCDA/quality-cycle/05-repository-integration.md:181` |
+| T2 Shape | PASS | Local lint, site rendering and the link audit passed, as did the equivalent frozen docs and host CI gates. `.github/workflows/docs-check.yml:40` `gate-logs/T2-docs.log:10` `gate-logs/host-ci-docs.log:10` |
+| T3 Runtime | PASS | Fresh render, Copier availability and prior-release selection checks passed locally. The frozen run passed all 62 root tests, including Copier update, and the 3,928-test driver suite with five skips. `gate-logs/T3-suite.log:40` `gate-logs/T3-suite.log:79` `gate-logs/T3-suite.log:3880` |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and the publish gate reruns their audit. `gate-logs/T4-contribution.log:10` |
+| T5 Judgment | NEEDS-HUMAN [impl] | If retaining the regression, require both prompts in the same list as the master-vs-maintenance rule — moving the prompts under a separate “Historical examples” heading passed for both rendered files. `tests/test_render_and_run.py:130` `tests/test_render_and_run.py:170` |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm the rendered §2 lets a maintainer route candidate and routine fixes, transfer fixes between lines and record branch-map updates through Act at release time — this docs-only change and the quality-cycle guidance require maintainer sign-off on the instructions' usability. `template/docs/INTEGRATION.md.jinja:27` `template/PCDA/quality-cycle/05-repository-integration.md:57` `brief.md:33` |
+
+The frozen production-path scan reports zero added test files. The regression lives in an existing test file, and the re-run exercised the actual Copier render through its class fixture. The disposable target has one base commit and no release tags, so the full Copier update result comes from the frozen suite. `gate-logs/C5-prod-path.log:10` `tests/test_render_and_run.py:204` `gate-logs/T3-suite.log:79`
+
+Prior art was checked by all five changed paths in merged history on `main` and `release/0.60` and against the changed-file lists for all 14 unmerged PRs among 406 closed PRs. None of the 14 touched those paths, and there were zero open PRs. The two documentation files on both branches matched the reviewed base blobs and had neither prompt. `brief.md:99` `template/PCDA/quality-cycle/06-quality-cycle-guidelines.md:96`
+
+<!-- pdca:leaf-complete -->

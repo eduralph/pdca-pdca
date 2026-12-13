@@ -1,0 +1,183 @@
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index ddcfa1d..cd66ac5 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -622,10 +622,11 @@ def failing_dependencies(brief_path, cfg) -> list[str]:
+ # The secret guard (.secret-guard/activate.sh, .pre-commit-config.yaml). The harness commits
+ # into the instance repo (records, reverts) and into each target checkout (publish), as the
+ # user running the driver, so the guard only protects those commits where that user activated
+-# it. Doctor does not re-implement the guard's rules: it runs the default branch's reviewed
+-# activation script in a throwaway shared copy of the clone and compares every artifact it
+-# writes, byte for byte, with the clone's own, so drift, a stale version or a modified hook,
+-# runner or policy all show up as a difference.
++# it. Doctor does not re-implement the guard's artifact rules: it runs the default branch's
++# reviewed activation script in a throwaway shared copy of the clone and compares every
++# artifact it writes, byte for byte, with the clone's own, so drift, a stale version or a
++# modified hook, runner or policy all show up as a difference. That copy has no worktrees, so
++# the guard's worktree core.hooksPath rule is mirrored here (_worktree_divergence).
+ GUARD_SCRIPT = ".secret-guard/activate.sh"
+ GUARD_ACTIVATE = ('s=$(PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin git show '
+                   'refs/remotes/origin/HEAD:.secret-guard/activate.sh) && /bin/sh -c "$s" activate')
+@@ -715,19 +716,42 @@ def _in_repo_worktrees(path: Path, roots: list[Path], git_dir: Path) -> bool:
+     return inside(path)
+ 
+ 
+-def _worktree_overrides(repo: Path) -> list[str]:
+-    """Worktrees that set their own core.hooksPath (extensions.worktreeConfig): Git there
+-    ignores the hook activation installed. Activation refuses these; doctor reports them."""
+-    if (_git_raw(repo, "config", "--bool", "extensions.worktreeConfig") or "").strip() != "true":
++def _hooks_path_at(repo: Path, *git_dir: str) -> tuple[bool, str]:
++    """``(set, value)`` of the effective core.hooksPath at ``repo`` (or through the git
++    directory ``--git-dir=<dir>`` names), read as activation's ``get_hooks_path`` does: set
++    when ``config --get`` succeeds, the value from ``config --path`` with exactly one trailing
++    newline removed and nothing else stripped, "" when ``--path`` fails."""
++    if _git_raw(repo, *git_dir, "config", "--get", "core.hooksPath") is None:
++        return False, ""
++    value = _git_raw(repo, *git_dir, "config", "--path", "core.hooksPath") or ""
++    return True, value[:-1] if value.endswith("\n") else value
++
++
++def _worktree_divergence(repo: Path, common: Path) -> list[str]:
++    """The git directories whose worktree resolves core.hooksPath differently from ``repo``
++    (a per-worktree setting or an includeIf "gitdir:" / "onbranch:"), so Git there skips the
++    guard. Mirrors activation's v11 worktree rule: the common directory unless bare, then each
++    ``worktrees/<name>`` entry (dot-prefixed ones too) with a ``gitdir`` file, each read through
++    its own git directory and compared literally. Activation refuses these; doctor reports
++    them. Skipped when the value here is set but empty or unreadable: activation stops before
++    this rule then, and the row's empty-path check reports it."""
++    ref_set, ref = _hooks_path_at(repo)
++    if ref_set and not ref:
+         return []
+-    listing = _git_raw(repo, "worktree", "list", "--porcelain") or ""
++    listing = (_git_raw(repo, "worktree", "list", "--porcelain", "-z") or "").split("\0")
++    main = listing[:listing.index("")] if "" in listing else listing
++    dirs = [] if "bare" in main else [common]
++    try:
++        entries = sorted((common / "worktrees").iterdir())
++    except OSError:
++        entries = []
++    dirs += [a for a in entries if (a / "gitdir").is_file()]
+     found = []
+-    for block in listing.split("\n\n"):
+-        lines = block.splitlines()
+-        path = next((ln[9:] for ln in lines if ln.startswith("worktree ")), None)
+-        if path and "bare" not in lines and \
+-                _git_raw(Path(path), "config", "--worktree", "--get", "core.hooksPath") is not None:
+-            found.append(path)
++    for a in dirs:
++        w_set, w = _hooks_path_at(repo, f"--git-dir={a}")
++        same = (ref_set and bool(w) and w == ref) if w_set else not ref_set
++        if not same:
++            found.append(str(a))
+     return found
+ 
+ 
+@@ -796,11 +820,13 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
+         return None
+     d = Path(common.strip())
+     again = f"run there: {GUARD_ACTIVATE}"
+-    overrides = _worktree_overrides(repo)
+-    if overrides:
+-        return WARN, (f"worktrees set their own core.hooksPath ({', '.join(overrides)}), so Git "
+-                      "there skips the guard; unset it in each (git -C <worktree> config "
+-                      f"--worktree --unset core.hooksPath), then {again}")
++    diverging = _worktree_divergence(repo, d)
++    if diverging:
++        return WARN, ("the worktrees with these git directories resolve core.hooksPath "
++                      f"differently from here ({', '.join(diverging)}), so Git there would not "
++                      "run the guard; write core.hooksPath identically in every worktree (same "
++                      "absolute path, no trailing slash difference), or unset it everywhere, "
++                      f"then {again}")
+ 
+     # Where Git looks for the hook, and nothing a branch could replace on the way.
+     hooks_set = _git_raw(repo, "config", "--get", "core.hooksPath") is not None
+diff --git a/template/tests/test_doctor.py b/template/tests/test_doctor.py
+index 3a1a684..aaaf998 100644
+--- a/template/tests/test_doctor.py
++++ b/template/tests/test_doctor.py
+@@ -1161,7 +1161,84 @@ class SecretGuard(unittest.TestCase):
+         wt = self.tmp / "linked"
+         _git(self.clone, "worktree", "add", "-q", str(wt), "-b", "linked")
+         _git(wt, "config", "--worktree", "core.hooksPath", "")
+-        self.assertIn("set their own core.hooksPath", self._status()[1])
++        status, hint = self._status()
++        self.assertEqual(status, doctor.WARN)
++        self.assertIn("resolve core.hooksPath differently from here", hint)
++        self.assertIn(str(self.d.resolve() / "worktrees" / "linked"), hint)
++
++    # v11's worktree rule (activate.sh): every worktree's *effective* core.hooksPath, read
++    # through its own git directory, must equal the value here, written equally.
++    def _assert_names(self, gitdir: str) -> None:
++        status, hint = self._status()
++        self.assertEqual(status, doctor.WARN, hint)
++        self.assertIn(str(self.d.resolve() / "worktrees" / gitdir), hint)
++        self.assertIn("resolve core.hooksPath differently from here", hint)
++
++    def _include(self, condition: str, hooks_path: str) -> None:
++        inc = self.tmp / "inc.cfg"
++        inc.write_text(f"[core]\n\thooksPath = {hooks_path}\n", encoding="utf-8")
++        _git(self.clone, "config", f"includeIf.{condition}.path", str(inc))
++
++    def _linked(self, name: str = "linked", branch: str = "linked") -> Path:
++        wt = self.tmp.resolve() / name
++        _git(self.clone, "worktree", "add", "-q", str(wt), "-b", branch)
++        return wt
++
++    def test_a_gitdir_include_in_a_worktree_warns(self) -> None:
++        self._activate()
++        self._linked()
++        gitdir = self.d.resolve() / "worktrees" / "linked"
++        self._include(f"gitdir:{gitdir}", str(self.tmp / "elsewhere"))
++        self._assert_names("linked")
++
++    def test_an_onbranch_include_in_a_worktree_warns(self) -> None:
++        self._activate()
++        self._linked()
++        self._include("onbranch:linked", str(self.tmp / "elsewhere"))
++        self._assert_names("linked")
++
++    def test_a_dot_prefixed_worktree_git_dir_is_checked(self) -> None:
++        self._activate()
++        wt = self._linked(".topic", "topic")
++        worktrees = self.d.resolve() / "worktrees"
++        (worktrees / "-topic").rename(worktrees / ".topic")
++        (wt / ".git").write_text(f"gitdir: {worktrees / '.topic'}\n", encoding="utf-8")
++        self._include(f"gitdir:{worktrees / '.topic'}", str(self.tmp / "elsewhere"))
++        self._assert_names(".topic")
++
++    def test_a_trailing_slash_difference_warns(self) -> None:
++        self._activate()
++        ext = self.tmp.resolve() / "ext-hooks"
++        ext.mkdir()
++        (ext / "pre-commit").write_text(f"#!/bin/sh\n{doctor._GUARD_REQ}\n", encoding="utf-8")
++        (ext / "pre-commit").chmod(0o755)
++        _git(self.clone, "config", "core.hooksPath", str(ext))
++        self.assertEqual(self._status(), (doctor.OK, ""))
++        self._linked()
++        self.assertEqual(self._status(), (doctor.OK, ""))   # the worktree inherits it: same
++        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", f"{ext}/")
++        self._assert_names("linked")
++
++    def test_a_worktree_value_that_cannot_be_expanded_warns(self) -> None:
++        self._activate()
++        self._linked()
++        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", "~nosuchuserzz/h")
++        self._assert_names("linked")
++
++    def test_a_bare_repository_directory_is_never_named(self) -> None:
++        bare = self.tmp.resolve() / "bare.git"
++        _git(self.tmp, "clone", "-q", "--bare", str(self.up), str(bare))
++        _git(bare, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
++        _git(bare, "fetch", "-q", "origin")
++        _git(bare, "remote", "set-head", "origin", "-a")
++        wt = self.tmp.resolve() / "wt"
++        _git(bare, "worktree", "add", "-q", str(wt), "-b", "wt", "origin/main")
++        self.clone, self.d = wt, bare
++        self._activate()
++        self.assertEqual(self._status(), (doctor.OK, ""))
++        self._include(f"gitdir:{bare}", str(self.tmp / "elsewhere"))
++        self._activate()                                    # the guard accepts it too
++        self.assertEqual(self._status(), (doctor.OK, ""))
+ 
+     def test_an_unused_default_hooks_symlink_is_ignored_with_external_hooks_path(self) -> None:
+         self._activate()
