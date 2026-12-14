@@ -94,8 +94,8 @@
 
   A regression found while soaking `v0.60.0-rc1` is fixed on `release/0.60`, while
   0.61 work merges to `main`.
-- **Live lines:** **`release/0.59`** (maintained, latest release `v0.59.1`) and
-  **`release/0.60`** (candidate, `v0.60.0-rc2`, until `v0.60.0` ships). Keep them current
+- **Live lines:** **`release/0.60`** (maintained, latest release `v0.60.0`); no candidate
+  is open, and `release/0.59` is retired. Keep them current
   in the same PR that records a release step: add the candidate's branch when
   `vX.Y.0-rc1` is tagged, update the candidate tag at each `rcN`, mark it maintained and
   drop the previous branch when `vX.Y.0` ships, and update the latest-release tag when a
