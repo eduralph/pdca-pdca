@@ -1,0 +1,96 @@
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index dcb8c89..ed2cb39 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -625,8 +625,10 @@ def failing_dependencies(brief_path, cfg) -> list[str]:
+ # it. Doctor does not re-implement the guard's rules: it runs the default branch's reviewed
+ # activation script in a throwaway shared copy of the clone and compares every artifact it
+ # writes, byte for byte, with the clone's own, so drift, a stale version or a modified hook,
+-# runner or policy all show up as a difference. The one exception is activation's worktree
+-# core.hooksPath rule (_worktree_divergence): that copy has no worktrees, so doctor applies it.
++# runner or policy all show up as a difference. There are two exceptions, both rules on the
++# clone's own core.hooksPath that the copy cannot see, so doctor applies them: activation's
++# newline rule (checked first, as activation does) and its worktree rule (_worktree_divergence),
++# since that copy has no worktrees.
+ GUARD_SCRIPT = ".secret-guard/activate.sh"
+ GUARD_ACTIVATE = ('s=$(PATH=/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin git show '
+                   'refs/remotes/origin/HEAD:.secret-guard/activate.sh) && /bin/sh -c "$s" activate')
+@@ -838,6 +840,11 @@ def secret_guard_status(repo: Path) -> tuple[str, str] | None:
+     # as text, a name ending in a space or a CR would be another directory, or none.
+     d = Path(os.fsdecode(common.removesuffix(b"\n")))
+     again = f"run there: {GUARD_ACTIVATE}"
++    # Activation's newline rule comes before its other core.hooksPath rules. The value is read
++    # as activation reads it (bytes, one trailing newline dropped), so a CR is not a newline.
++    if b"\n" in (_hooks_path_at(repo) or b""):
++        return WARN, ("core.hooksPath contains a newline, which the guard cannot compare "
++                      f"reliably; set a plain absolute path, then {again}")
+     diverging = _worktree_divergence(repo, d)
+     if diverging:
+         return WARN, ("the worktrees with these git directories resolve core.hooksPath "
+diff --git a/template/tests/test_doctor.py b/template/tests/test_doctor.py
+index 3b8a8f9..6beccd2 100644
+--- a/template/tests/test_doctor.py
++++ b/template/tests/test_doctor.py
+@@ -1491,3 +1491,62 @@ class SecretGuard(unittest.TestCase):
+                 self._assert_printable(hint)
+                 self.assertEqual(hint, self._pre_commit_hint(
+                     "recorded", f"{self.clone}/{shown}/pre-commit"))
++
++    # Activation's newline rule (#1182): it reads core.hooksPath as `config --path` bytes minus
++    # one trailing newline and refuses any newline left, before its other core.hooksPath rules.
++    def _set_hooks_path_raw(self, written: bytes) -> None:
++        """Write core.hooksPath into the clone's config as ``"<written>"``, byte for byte, so a
++        quoted escape such as ``\\n`` reaches Git as written."""
++        _git(self.clone, "config", "--unset-all", "core.hooksPath")
++        with (self.d / "config").open("ab") as f:
++            f.write(b'[core]\n\thooksPath = "' + written + b'"\n')
++
++    def _assert_newline(self, ext: Path) -> None:
++        """Doctor warns with the guard's newline reason, on one line and naming no value, and
++        activation refuses the same state for that reason."""
++        status, hint = self._status()
++        self.assertEqual(status, doctor.WARN, repr(hint))
++        self.assertIn("core.hooksPath contains a newline", hint)
++        self.assertIn("set a plain absolute path", hint)
++        self.assertTrue(hint.endswith(doctor.GUARD_ACTIVATE), hint)
++        self.assertNotIn("\n", hint)
++        self.assertNotIn(str(ext), hint)
++        self.assertIn("contains a newline", self._activate(refused=True))
++
++    def test_a_trailing_newline_in_hooks_path_warns(self) -> None:
++        self._activate()
++        ext = self._ext_hooks()
++        self.assertEqual(self._status(), (doctor.OK, ""))
++        self._set_hooks_path_raw(os.fsencode(ext) + b"\\n")
++        self._assert_newline(ext)
++
++    def test_a_newline_inside_hooks_path_warns(self) -> None:
++        self._activate()
++        ext = self._ext_hooks()
++        self._set_hooks_path_raw(os.fsencode(ext) + b"\\nx")
++        self._assert_newline(ext)
++
++    def test_a_hooks_path_of_only_a_newline_warns_as_a_newline(self) -> None:
++        self._activate()
++        ext = self._ext_hooks()
++        self._set_hooks_path_raw(b"\\n")
++        self._assert_newline(ext)
++
++    def test_a_newline_in_hooks_path_comes_before_a_diverging_worktree(self) -> None:
++        self._activate()
++        ext = self._ext_hooks()
++        self._linked()
++        self._set_hooks_path_raw(os.fsencode(ext) + b"\\n")
++        self._include(f"gitdir:{self.d.resolve() / 'worktrees' / 'linked'}", self.tmp / "elsewhere")
++        self.assertEqual(doctor._worktree_divergence(self.clone, self.d.resolve()),
++                         [self.d.resolve() / "worktrees" / "linked"])
++        self._assert_newline(ext)
++
++    def test_a_carriage_return_in_hooks_path_is_not_a_newline(self) -> None:
++        # Git prints such a value as ...\r\n; a text-mode read turns that into ...\n.
++        self._activate()
++        ext = self._ext_hooks()
++        for written in (os.fsencode(ext) + b"\r", os.fsencode(ext) + b"\rx"):
++            with self.subTest(written=written):
++                self._set_hooks_path_raw(written)
++                self.assertNotIn("contains a newline", self._status()[1])
