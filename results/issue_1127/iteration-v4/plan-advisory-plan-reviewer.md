@@ -1,0 +1,22 @@
+# Plan advisory — plan-reviewer — issue 1127 / flow-hold-publish-of-do-named-sibling
+
+I tried to fault the root cause, the target and the cited lines, and could not. On
+`origin/main` = bb9d9ec, `_siblings_changed` (`leaves.py:7012-7088`) returns the named paths
+and the root (`:7046-7052`). They reach only `_siblings_said` (`:7091-7096`) and the
+`DoRefused` line (`:3305-3312`). `grep -nE "strayed|_siblings|DoRefused|must not be trusted"`
+over `flow.py`, `driver.py` and `publish.py` finds only the unrelated `_same_wave_siblings`
+(`flow.py:303-330`). The wave loop picks bundles by on-disk COMPLETE alone
+(`flow.py:4876-4877`). `publish.publish` checks only the state (`publish.py:158-163`). Do runs
+in-process through `_advance_one`, then `driver.advance`, then `leaves.do_build`
+(`flow.py:946-953`), so the names can be passed into the run. The thread's Ask, "in a flow
+run, skip publishing (and hold, with a reason) any bundle a Do in that run named as
+changed", matches the Scope. The faults below are about how far the criterion reaches and
+what happens after the run.
+
+- NEEDS-HUMAN — **The success criterion is narrower than the invariant, so Check could pass a fix that fails the brief's own self-test.** The Invariant says "this cannot be met by guarding `publish.publish` for one bundle. It spans the draft-texts pre-pass, the publish call, the fold/merge boundary and the dependent/partner holds". The Success criterion tests only case (i), with B in the same wave, B absent from `publish`/`draft_texts`, one hold line and one control. Cases (ii) `_RetryHalt` and (iii) failed-after-planting are only "a test cell is wanted". The same goes for the "not checked" root that holds every bundle, B in a later wave, and the dependent/`Conflicts with` holds. With a stub publisher the real fold/merge hold paths do not run: `held_unpushed` is filled only under `if not dry:` (`flow.py:4936`, `:4962`). So a filter at `flow.py:4876` alone (`complete` minus the named bundles) turns the one required test green. It would leave case (iii) unplumbed, and dependents built on a line that lacks B. Case (iii) needs its own plumbing: the names live in `redirects`, set in the `finally` at `leaves.py:7541`, while the builder's own exception goes on through `except BaseException` (`:7591-7600`) and carries none of them. The planner should either make cases (ii), (iii), the root case and a dependent-held cell (non-dry, or asserting `_runnable` holds) required parts of the criterion, or narrow the Invariant and Scope to what the criterion checks.
+- NEEDS-HUMAN — **A second unattended run still publishes the forged bundle.** The brief puts it out of scope: "persisting the hold across runs (a later run or a manual `pdca publish` still sees COMPLETE …)". The issue is filed as `sev:critical`, "unevidenced sign-off", and the exposure is an *unattended* flow. After this fix the next `pdca flow` (a resume, the zero-id sweep, a cron rerun) reads B as COMPLETE and opens its draft PR. Nothing in that run knows B was named. So the fix moves the critical outcome one run later instead of closing it. The planned hold line says only "check it by hand, then `pdca publish <B>`", not "do not re-run `pdca flow` over it before you check it". A human should decide whether that is acceptable for P1 / sev:critical. If not, either a minimal persisted marker is in scope, or the hold line and the `docs/04-do.md:1045-1047` amendment must say outright that a later flow run will publish B.
+- NEEDS-HUMAN — **The control cell is not defined well enough to check.** The control cell is "a bundle that reached COMPLETE normally is still published as today". The brief does not say how an offline fixture reaches COMPLETE "normally": through Check gates plus a recorded sign-off, or through a set planted before the run. A planted set matches the forged case byte for byte. A control built that way would only show that a bundle the run did not name is published. That is still a valid control, but the planner should say so, so that Do does not use a harness shortcut that skips the path under test.
+
+Target and dependencies: `eduralph/pdca-harness @ main` resolves (`origin/main` is bb9d9ec, as the brief says). The brief declares no `Depends on` / `Stacks on`, and there is no `dependency-state.json`. `sources/` is empty. The only thread comment is the triage bot's, so the brief ignores no maintainer constraint.
+
+<!-- pdca:leaf-complete -->

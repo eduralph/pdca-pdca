@@ -1,0 +1,1417 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index 79f2e30..ee2b89c 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -1045,6 +1045,27 @@ builder as confined only when its sandbox is on:
+ - Nothing is undone or written in another bundle, so a forged one can still read
+   `COMPLETE`. Check each bundle named that way by hand before you trust it or re-run. Look
+   at what each named path is, a link included, not only at the state the bundle reads.
++- A `pdca flow` run holds each bundle of the run that one of its own Dos named this way,
++  however that Do ended (#1127). With the bundle root named as not checked, that is every
++  bundle of the run. From the moment a Do names a bundle, the run starts no Plan, Do or
++  Check of it, does not auto-iterate it or run its settled round, applies no sign-off
++  decision found in it, offers it to no sign-off session, and adopts no split children its
++  files name. A Do of it that another lane had already started runs to its end. Once that
++  Do's wave has been driven, the bundle is held: from then on the run does not build,
++  draft, publish, fold or merge it. Its dependents and `Conflicts with` partners in the run
++  are held too. A partner is found by every `Conflicts with` edge the run has read since it
++  set its waves, so a builder that deletes an edge from a brief does not free the partner.
++  All of this holds in a dry run and with `--no-publish`. One stderr line names each held
++  bundle, says why, and says what to do: check it by hand, then `pdca publish <id>`, or
++  `pdca flow <id>` for one that does not read `COMPLETE`. The run exits 3, or 1 when a
++  bundle did not finish. The hold lasts for that run only. Nothing records it, and nothing
++  is written in the bundle. So a later `pdca flow` or `pdca publish` takes the bundle as
++  it reads: a forged one reads `COMPLETE` and is published. Check it before you run
++  either. A bundle whose branch the run pushed in an earlier wave, before the Do named it,
++  is not held, as that push cannot be taken back. A bundle whose publish there stopped
++  before the push (its texts failed, say) is held. In a dry run, which pushes nothing,
++  every bundle so named is held. A bundle outside the run's ids is not held, as the run
++  never publishes it.
+ - Any run that writes another bundle while an unconfined builder runs refuses that Do the
+   same way: a sign-off in another shell, a short `pdca run`, another lane of the same flow.
+   With `[driver].lanes` above 1 and two unconfined bundles in one wave, each Do sees the
+diff --git a/template/src/pdca_harness/cli.py b/template/src/pdca_harness/cli.py
+index 89b643a..0c02860 100644
+--- a/template/src/pdca_harness/cli.py
++++ b/template/src/pdca_harness/cli.py
+@@ -783,9 +783,13 @@ def _results_rc(results: dict[str, str], ok: tuple[str, ...] = _FLOW_OK,
+       it was built because a prerequisite's accepted work has not merged into its base, every
+       cause a wait for that merge (#844, ``"unmerged"``): the human merges, then re-runs; a
+       cause that is not such a wait (a prerequisite with no PR on record, one whose state or
+-      base cannot be read) leaves it PLANNED with no hold, so 1. 3 lets a script or CI job
+-      tell that run from a clean one without parsing stderr. ``holds`` is the collector
+-      ``_flow`` passes to :func:`flow.flow_ids` / :func:`flow.flow_batch`.
++      base cannot be read) leaves it PLANNED with no hold, so 1. Or a Do of the run named a
++      bundle as changed outside its own bundle, or named the bundle root it lies under as
++      not checked (#1127, ``"untrusted"``): the run held it from publish, fold and merge.
++      Held so, a bundle that reads COMPLETE gives 3. One that does not (left PLANNED, say)
++      did not finish, so 1. 3 lets a script or CI job tell that run from a clean one without
++      parsing stderr. ``holds`` is the collector ``_flow`` passes to :func:`flow.flow_ids` /
++      :func:`flow.flow_batch`.
+     - **0** — every bundle reached a successful terminal and nothing was held.
+ 
+     An EMPTY map — nothing was asked for, or nothing driven — is 0: a no-op is not a
+diff --git a/template/src/pdca_harness/config.py b/template/src/pdca_harness/config.py
+index 33e9a92..43005a2 100644
+--- a/template/src/pdca_harness/config.py
++++ b/template/src/pdca_harness/config.py
+@@ -11,6 +11,7 @@ import os
+ import re
+ import sys
+ import tomllib
++from collections.abc import Callable
+ from dataclasses import dataclass, field
+ from pathlib import Path
+ 
+@@ -359,6 +360,14 @@ class Config:
+     # — ``pdca run``, ``pdca gates``, ``flow.flow``, the publish and integration re-gates —
+     # reads False and runs every row, as before.
+     defer_settled_rows: bool = field(default=False, init=False, repr=False, compare=False)
++    # RUNTIME ONLY, never read from pdca.toml (issue #1127): set by the wave driver
++    # (``flow._drive_and_act``) around each wave's Do+Check band, and cleared there with
++    # try/finally. Each Do it drives calls it with its bundle and the paths under the bundle
++    # root it named as changed outside that bundle, or as not checked
++    # (``leaves._siblings_changed``, #1038), however that Do then ends; the run holds those
++    # bundles from its publish, fold and merge. ``None`` for every other Do.
++    do_named: Callable[[Path, list[Path]], None] | None = field(
++        default=None, init=False, repr=False, compare=False)
+     # Worktree isolation (issue #94): run a cycle's Do/Check in a dedicated git worktree
+     # off the target's base, so the host's primary checkout is never mutated in place.
+     # On by default; ``[driver].worktree = false`` disables (then Do/Check edit the
+diff --git a/template/src/pdca_harness/flow.py b/template/src/pdca_harness/flow.py
+index 1e913b1..7caa2fb 100644
+--- a/template/src/pdca_harness/flow.py
++++ b/template/src/pdca_harness/flow.py
+@@ -947,7 +947,12 @@ def _advance_one(cfg: Config, d: Path) -> bool:
+     """Advance bundle ``d`` by ONE beat (``driver.advance``), isolated; return whether its
+     file-state changed = it progressed. A raising leaf is contained → state unchanged →
+     ``False``, so the bundle drops out of the sweep (a later ``_drive_and_act`` pass
+-    re-drives it) and no round can spin forever. Progress is the termination condition."""
++    re-drives it) and no round can spin forever. Progress is the termination condition.
++    A bundle a Do of this run has named (#1127, :func:`_named_by_a_do`) is not advanced, so
++    ``False`` too: no beat of it starts once it is named, one due later in the same round
++    included. A beat another lane has already started runs to its end."""
++    if _named_by_a_do(cfg, d):
++        return False
+     before = state.state(d)
+     _isolate(d, "build/check", lambda: driver.advance(d, cfg))
+     return state.state(d) != before
+@@ -1143,7 +1148,9 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+               rerun: integrate.Rerun | None = None,
+               unmerged_holds: dict[str, list[str]] | None = None,
+               accepted_now: Collection[str] = frozenset(),
+-              pushed: Collection[str] = frozenset()
++              pushed: Collection[str] = frozenset(),
++              untrusted: Mapping[str, str] | None = None,
++              named_conflicts: Mapping[str, Collection[str]] | None = None
+               ) -> list[Path]:
+     """Drop a wave bundle whose declared prerequisite isn't ready to build on top of.
+ 
+@@ -1270,13 +1277,25 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+     prerequisite in it holds its own dependents the same way, down a chain. Any other cause
+     leaves d out of it, so the run exits 1. A prerequisite this run accepted
+     (``accepted_now``) is judged with ``pushed``, the bundles whose publish pushed this run,
+-    as the no-PR check judges it at the end of the run (:func:`_no_pr`)."""
++    as the no-PR check judges it at the end of the run (:func:`_no_pr`).
++
++    ``untrusted`` (#1127) maps each bundle of the run a Do of this run named
++    (:func:`_hold_named`) to why. This run never publishes or folds it, whatever state it
++    reads, so no line or base of the run holds its work. A bundle whose declared
++    prerequisite, by any field, is one of them is held, in every wave mode and in a dry run
++    too, before any other rule judges that prerequisite. So is a bundle tied to one by a
++    ``Conflicts with`` edge. Each is named on its own stderr line, with the bundle it waits
++    for and why. That edge is read off ``named_conflicts``, every edge the run has read since
++    it levelled its waves (``None``: ``conflicts``), not off the live briefs alone. The
++    builder the bundle was named for may have rewritten the brief that declared the edge,
++    and the edge is why the scheduler put d in a later wave."""
+     asked = set(requested) if requested is not None else set(batch_names)
+     none_mode = cfg.wave_mode == "none"
+     rerun = rerun if rerun is not None else integrate.Rerun(sorted(asked))
+     in_merge_mode = merge_notes is not None
+     unpushed_set = set(unpushed)
+     unbuilt_set = set(unbuilt)
++    named_edges = named_conflicts if named_conflicts is not None else (conflicts or {})
+     views: dict[str, Path | str] = {}   # repo → its fetched checkout, or why not (#655)
+     lacks: dict[tuple[str, str, str], tuple[str, bool] | None] = {}  # (prereq, repo, ref)
+     runnable: list[Path] = []
+@@ -1290,13 +1309,26 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+         # … or held before it was built, its own base not buildable (#738): never built.
+         unbuilt_partners = (sorted(set(conflicts.get(d.name, ())) & unbuilt_set)
+                             if conflicts and unbuilt_set else [])
++        # … or named by a Do of this run (#1127): its state must not be trusted. Every edge
++        # the run has read counts, so a rewritten brief cannot drop one.
++        named_partners = (sorted(set(named_edges.get(d.name, ())) & set(untrusted))
++                          if untrusted else [])
+         bp = d / "brief.md"
+         deps = waves.declared_deps(bp) if bp.exists() else []
+         merged_deps = set(brief.depends_on_merged(bp)) if deps else set()
+         plain_deps = set(brief.depends_on(bp)) if deps else set()
++        # A prerequisite a Do of this run named (#1127), whichever field names it and in
++        # every mode: held here, and not judged by any rule below, which would read the state
++        # it was left in.
++        named_deps: list[str] = []
++        if untrusted and deps:
++            found = {dep: cfg.find_bundle(dep).name for dep in deps}   # each looked up once
++            named_deps = [p for p in dict.fromkeys(found.values()) if p in untrusted]
++            deps = [dep for dep in deps if found[dep] not in untrusted]
+         # "Merged" means merged into d's OWN target (#647) — none usable: ("", "").
+         repo, base = (publish._resolve_target(d)[:2]
+-                      if deps or partners or clashed or unbuilt_partners else ("", ""))
++                      if deps or partners or clashed or unbuilt_partners or named_partners
++                      else ("", ""))
+         targeted = bool(repo and base)
+         unmet: list[str] = []
+         unmerged: list[str] = []   # COMPLETE, but not merged into d's base: wait (#647)
+@@ -1552,8 +1584,24 @@ def _runnable(cfg: Config, wave: list[Path], batch_names: set[str], *,
+                   f"no line or base of this run holds that work; not built on a base missing "
+                   f"it. To build it, wait until {p} is built, once what its hold line names is "
+                   f"fixed, and its PR merges{into}, then re-run.", file=sys.stderr)
++        if named_deps:
++            why = "; ".join(f"{p}: {(untrusted or {})[p]}" for p in named_deps)
++            ids = " ".join(p.removeprefix("issue_") for p in named_deps)
++            print(f"flow: {d.name} held — prerequisite(s) {', '.join(named_deps)} named by a "
++                  f"Do of this run ({why}), so their state must not be trusted and this run "
++                  f"does not publish or fold them; not built on a base missing them. To build "
++                  f"it, check them by hand, publish them (`pdca publish <id>` for {ids}), "
++                  f"then re-run.", file=sys.stderr)
++        for p in named_partners:
++            into = f" into {base} ({repo})" if repo and base else ""
++            print(f"flow: {d.name} held — it `Conflicts with` {p}, {(untrusted or {})[p]}, "
++                  f"so its state must not be trusted and this run does not publish or fold "
++                  f"it; not built on a base missing it. To build it, check {p} by hand, "
++                  f"publish it (`pdca publish {p.removeprefix('issue_')}`) and wait until its "
++                  f"PR merges{into}, then re-run.", file=sys.stderr)
+         others = (unmet or unmerged or older or busy or squashed or off_line or off_base
+-                  or partners or clashed or unbuilt_partners or fail_lines)
++                  or partners or clashed or unbuilt_partners or fail_lines or named_deps
++                  or named_partners)
+         if not others and not hold_lines:
+             runnable.append(d)
+             if unmerged_holds:
+@@ -3179,6 +3227,12 @@ NO_PR_HOLD = "no-pr"
+ #: ``"base"``: exit 3, not a failure, though the bundle is not COMPLETE.
+ UNMERGED_HOLD = "unmerged"
+ 
++#: The ``holds`` reason of a bundle a Do of this run named as changed outside its own bundle,
++#: or that lies under a bundle root such a Do named as not checked (#1127, #1038;
++#: :func:`_hold_named`). ``cli._results_rc`` reads it as a hold: exit 3 for one that reads
++#: COMPLETE, and 1 for one that does not, which is not finished.
++UNTRUSTED_HOLD = "untrusted"
++
+ 
+ @dataclasses.dataclass
+ class _NoPrCheck:
+@@ -4171,9 +4225,16 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+     one. A plain C6 refusal has no such record and is offered a session every pass, as
+     before. An iterate-plan its session records instead is parked to the next run
+     (:func:`_park_replan`): the wave neither builds nor waits on it, and the next run that
+-    drives it re-plans it before it sets that run's waves (:func:`_unpark`)."""
++    drives it re-plans it before it sets that run's waves (:func:`_unpark`).
++
++    A bundle a Do of this run has named (#1127, :func:`_named_by_a_do`) is driven no further
++    once it is named. No beat of it starts (:func:`_advance_one`). From the end of that
++    build-all on, every step of the wave leaves it out: auto-iterate, the settled round, the
++    decision already in it, the sign-off session and its apply. So do the wave's exit tests
++    and its end-of-wave report. Each of those steps reads the bundle's files as the run's own
++    and writes into it, and its state must not be trusted (#1038). :func:`_hold_named` holds
++    it once the wave has been driven."""
+     max_passes = cfg.max_passes if max_passes is None else max_passes
+-    names = {b.name for b in wave}
+     _same_wave_starts(wave)
+     used = 0
+     # Bundles whose settled round did not finish in this run (#1040): not retried in it, and
+@@ -4181,17 +4242,26 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+     settle_failed: set[str] = set()
+     for _ in range(max_passes):
+         used += 1
+-        before = [state.state(d) for d in wave]
++        before = {d.name: state.state(d) for d in wave}
+         # A bundle whose iterate-plan is parked to the next run is not planned, so not
+         # built, in this one (#782): it would be rebuilt beside the bundles it was refused for.
++        # Nor is one a Do of this run named (#1127): it is driven no further in this run, and
++        # `_advance_one` skips one named during the sweep.
+         # While this wave auto-iterates, the Check it drives records `rounds = "settled"` gate
+         # rows `pending` (#1040): a round the loop may rebuild cannot use their verdict. The
+         # flag is this build-all's alone — no other Check reads it set.
+         cfg.defer_settled_rows = cfg.auto_iterate
+         try:
+-            _build_all(cfg, [d for d in wave if not _replan_parked(d)])
++            _build_all(cfg, [d for d in wave
++                             if not _replan_parked(d) and not _named_by_a_do(cfg, d)])
+         finally:
+             cfg.defer_settled_rows = False
++        # The rest of the pass, and its exit tests, read only the bundles no Do of this run
++        # has named, one named by this build-all included (#1127): each step below reads a
++        # bundle's files as the run's own and writes into it, and a named one's state must
++        # not be trusted. Its state no longer moves the pass either.
++        live = [d for d in wave if not _named_by_a_do(cfg, d)]
++        names = {d.name for d in live}
+         # Before the human sees the queue, take the bundles whose findings are purely
+         # implementation-level off it (#264): they become ITERATE_DO, drop out of
+         # `awaiting_signoff`, and the next pass's build-all rebuilds them — exactly as a
+@@ -4199,7 +4269,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+         # kill the sweep.
+         auto_iterated = False
+         if cfg.auto_iterate:
+-            for d in wave:
++            for d in live:
+                 if _isolate(d, "auto-iterate", lambda d=d: _maybe_auto_iterate(
+                         cfg, d, by=by, today=today, apply_now=False)):
+                     auto_iterated = True
+@@ -4210,7 +4280,7 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+         # auto-iterate decision is taken once more on the settled SUMMARY. One that raises, or
+         # whose patch.diff is no longer the round's bytes, is named and left unsettled for this
+         # run, never retried in it.
+-        for d in wave:
++        for d in live:
+             if (d.name in settle_failed or state.state(d) != state.AWAITING_SIGNOFF
+                     or not gates.unsettled(d)):
+                 continue
+@@ -4226,7 +4296,9 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+                 auto_iterated = True
+         # A bundle the same-wave check refused that has had its one more session is left
+         # out (#782, `_parked`): nothing it carries can settle it this wave. Nor is one that
+-        # still owes its settled round (#1040): no session is opened over `pending` rows.
++        # still owes its settled round (#1040): no session is opened over `pending` rows. Nor
++        # is one a Do of this run named (#1127, `names` is `live`'s): no decision in it is
++        # applied, and no session asks a human to judge it.
+         pending = [e.bundle for e in queue.awaiting_signoff(cfg)
+                    if e.bundle.name in names and not _parked(e.bundle)
+                    and not gates.unsettled(e.bundle)]
+@@ -4241,13 +4313,15 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+             # `max_auto_iters` (clamped below `max_passes`) bounds how many passes this can
+             # consume, after which `_maybe_auto_iterate` declines, the bundle stays
+             # AWAITING_SIGNOFF, and it reaches the human through `pending`.
+-            if not auto_iterated and [state.state(d) for d in wave] == before:
++            if not auto_iterated and all(state.state(d) == before[d.name] for d in live):
+                 # Genuinely stuck (all terminal / planner declined an UNPLANNED) — but an
+                 # ITERATE_* bundle here is progress the driver can no longer make. One the
+-                # same-wave check settled is named with its own step instead (#782).
+-                _warn_abandoned([d for d in wave if not _settled(d)],
++                # same-wave check settled is named with its own step instead (#782), and so
++                # is one a Do of this run named (#1127): its hold line, once the wave has
++                # been driven (`_hold_named`), never a resume hint.
++                _warn_abandoned([d for d in live if not _settled(d)],
+                                 why="a full pass made no progress")
+-                _report_same_wave(wave)
++                _report_same_wave(live)
+                 return used
+             continue    # progress (e.g. an iterate-plan re-open) — give it another pass
+         # Read before asking (issue #453). A pending bundle may already carry a decision from
+@@ -4284,20 +4358,22 @@ def _drive_wave(cfg: Config, wave: list[Path], *, by: str, today: str,
+             for d in chunk:
+                 _isolate(d, "sign-off", lambda d=d: _apply_decision(
+                     cfg, d, by=by, today=today, apply_now=False, same_wave=same_wave))
+-        if all(state.state(d) in _TERMINAL or _settled(d) for d in wave):
+-            _report_same_wave(wave)
++        if all(state.state(d) in _TERMINAL or _settled(d) for d in live):
++            _report_same_wave(live)
+             return used
+     # Budget spent with work still in flight. An `iterate-do` recorded on the last allowed
+     # pass defers its rebuild to "the next pass's build-all" — which never comes. The
+     # allowance is named as THIS WAVE's (#469): once a run adopts, a later wave gets what is
+     # left of the run's pool, and "exhausted after 1 pass(es); raise [driver].max_passes"
+     # while that setting reads 20 is a contradiction to the operator it is addressed to.
+-    # A bundle the same-wave check settled is not waiting on the budget (#782).
+-    _warn_abandoned([d for d in wave if not _settled(d)],
++    # A bundle the same-wave check settled is not waiting on the budget (#782), nor is one a
++    # Do of this run named (#1127), which its hold line names.
++    live = [d for d in wave if not _named_by_a_do(cfg, d)]
++    _warn_abandoned([d for d in live if not _settled(d)],
+                     why=f"pass budget exhausted after {max_passes} pass(es) — this "
+                         f"wave's allowance out of the run's pool; raise "
+                         f"[driver].max_passes / PDCA_MAX_PASSES / --max-passes")
+-    _report_same_wave(wave)
++    _report_same_wave(live)
+     return used
+ 
+ 
+@@ -4464,6 +4540,124 @@ def _offered_by_seeds(cfg: Config, seeds: list[Path]) -> frozenset[str]:
+     return frozenset(offered)
+ 
+ 
++class _DoNamed:
++    """What the Dos of one flow run named under the bundle root (#1127): each path a Do whose
++    builder ran unconfined named as changed outside its own bundle, or the bundle root it
++    named as not checked (``leaves._siblings_changed``, #1038), with the bundles whose Do
++    named it. The run hands it to each Do it drives as ``cfg.do_named``, and the beat sweep
++    asks it before each beat (:func:`_named_by_a_do`); lane threads do both, so it takes a
++    lock."""
++
++    def __init__(self) -> None:
++        self._lock = threading.Lock()
++        self._named: dict[Path, list[str]] = {}
++
++    def __call__(self, by: Path, paths: list[Path]) -> None:
++        with self._lock:
++            for p in paths:
++                who = self._named.setdefault(Path(p), [])
++                if by.name not in who:
++                    who.append(by.name)
++
++    def covering(self, d: Path) -> tuple[Path, list[str]] | None:
++        """The named path bundle ``d`` is, or lies under, and the bundles whose Do named it;
++        ``None`` when it lies under none. Each side is taken as written (made absolute) and as
++        the kernel resolves it, and any pair that matches covers ``d``. A path that cannot be
++        resolved covers it too: never publish when it is unclear whether a bundle was
++        named."""
++        with self._lock:
++            named = [(p, list(who)) for p, who in self._named.items()]
++        if not named:
++            return None
++        try:
++            here = {Path(d).absolute(), Path(d).resolve()}
++        except Exception:  # noqa: BLE001 — unclear whether it was named: held (fail closed)
++            return named[0]
++        for p, who in named:
++            try:
++                ats = {Path(p).absolute(), Path(p).resolve()}
++            except Exception:  # noqa: BLE001 — as above
++                return p, who
++            if any(h == at or h.is_relative_to(at) for h in here for at in ats):
++                return p, who
++        return None
++
++
++def _named_by_a_do(cfg: Config, d: Path) -> bool:
++    """Whether a Do of the flow run now driving a wave named bundle ``d`` (#1127): the run's
++    :class:`_DoNamed`, which it hands its Dos as ``cfg.do_named`` while it drives a wave,
++    covers it. Such a bundle is driven no further in that wave (:func:`_advance_one`,
++    :func:`_drive_wave`), and :func:`_hold_named` holds it once the wave has been driven.
++    False outside a wave, and for anything else ``cfg.do_named`` holds."""
++    named = cfg.do_named
++    return isinstance(named, _DoNamed) and named.covering(d) is not None
++
++
++def _hold_named(cfg: Config, bundles: list[Path], named: _DoNamed, held: dict[str, str],
++                pushed: Collection[str]) -> None:
++    """Hold, for the rest of this run, each bundle of the run's drive set ``bundles`` that
++    a Do of this run named (#1127): it is, or lies under, a path in ``named``. ``held`` maps
++    each held bundle to why, for the hold lines of its dependents and partners
++    (:func:`_runnable`); from then on this run never builds, drafts, publishes, folds or
++    merges a bundle in it, whatever state it reads. Since the Do named it, no beat of it has
++    started (:func:`_advance_one`), and the rest of its wave has left it out
++    (:func:`_drive_wave`); a beat another lane had already begun ran to its end. The
++    hold line names each, once, on stderr, with why, what to do (`pdca publish` for one that
++    reads COMPLETE, `pdca flow` for one that does not), and that the hold is this run's alone:
++    nothing records it, and #1038 writes nothing in the bundle, so a later ``pdca flow`` or
++    ``pdca publish`` takes the bundle as it reads.
++    A bundle in ``pushed`` (this run pushed its branch in an earlier wave, before the Do named
++    it, ``_publish_bundle``) is past holding: that push cannot be taken back, and #1038's own
++    line names it. One whose publish this run only tried (its texts failed, or its publish
++    stopped before the push) is held as any other, and so is every one in a dry run, which
++    pushes nothing. Keyed only on what a Do of this run named, never on how the bundle reads
++    or how its files got there."""
++    for d in bundles:
++        if d.name in held or d.name in pushed:
++            continue
++        hit = named.covering(d)
++        if hit is None:
++            continue
++        at, by = hit
++        dos = (f"the Do of {by[0]}" if len(by) == 1
++               else f"the Dos of {', '.join(by[:-1])} and {by[-1]}")
++        where = json.dumps(str(at))
++        if _same_path(at, d):
++            why = f"{dos} named it as changed outside that Do's own bundle"
++            held[d.name] = f"named as changed by {dos}"
++        elif _same_path(at, cfg.bundle_root):
++            why = f"{dos} named the bundle root {where}, where it lies, as not checked"
++            held[d.name] = f"under the bundle root {where}, named as not checked by {dos}"
++        else:
++            why = f"{dos} named {where}, where it lies, as changed"
++            held[d.name] = f"under {where}, named as changed by {dos}"
++        iid = d.name.removeprefix("issue_")
++        s = state.state(d)
++        if s == state.COMPLETE:
++            later = f"will see {d.name} as COMPLETE and publish it"
++            step = f"`pdca publish {iid}`"
++        else:   # not COMPLETE: there is nothing to publish yet; the run that drives it is next
++            later = f"will drive {d.name} on from the state it reads then (now {s})"
++            step = f"`pdca flow {iid}`"
++        print(f"flow: {d.name} held — NOT published this run: {why} (an unconfined builder, "
++              f"#1038), so its state must not be trusted. From here on this run does not "
++              f"build, draft, publish, fold or merge it, and holds the bundles that depend on "
++              f"it or are its `Conflicts with` partners. Check it by hand (what each named "
++              f"path is, not only the state it reads), then {step}. This hold lasts for this "
++              f"run only: nothing records it, so a later `pdca flow` or `pdca publish` "
++              f"{later}; check it before running either.", file=sys.stderr)
++
++
++def _same_path(a: Path, b: Path) -> bool:
++    """Whether ``a`` and ``b`` name one path, as written (made absolute) or as the kernel
++    resolves them. Only the wording of a hold line depends on it (:func:`_hold_named`)."""
++    try:
++        return (Path(a).absolute() == Path(b).absolute()
++                or Path(a).resolve() == Path(b).resolve())
++    except Exception:  # noqa: BLE001 — wording only
++        return False
++
++
+ def _drive_and_act(
+     cfg: Config,
+     bundles: list[Path],
+@@ -4564,6 +4758,16 @@ def _drive_and_act(
+     again, and its ``noted`` set is the run's (:func:`_note_no_digest`). ``None``: the run
+     starts its own. A finished named id that check held is not carried before wave 0: the
+     bundles whose plain ``Depends on`` names it wait (:func:`_carry_finished`).
++    ``"untrusted"`` (#1127, :data:`UNTRUSTED_HOLD`) for a bundle of the run whose branch it
++    has not pushed that a Do of this run named as changed outside its own bundle, or that
++    lies under a bundle root such a Do named as not checked (#1038, :func:`_hold_named`). No
++    beat of it starts once it is named (:func:`_advance_one`). The rest of its wave gives it
++    no auto-iterate, settled round, decision or sign-off (:func:`_drive_wave`), and its split
++    record adopts nothing. From the end of that Do's wave on, the run neither builds,
++    drafts, publishes, folds nor merges it, in a dry run and with ``--no-publish`` too. It
++    holds the bundle's in-batch dependents and ``Conflicts with`` partners
++    (:func:`_runnable`), by every edge the run has read. It reads as it was left (COMPLETE,
++    for a forged one), and a later run takes it so.
+     ``cli._flow`` reads this to exit 3 instead of 0 (``cli._results_rc``). It also names each
+     bundle whose carried branch was rewritten after the run's last fold read it (#695,
+     :func:`_report_late_rewrites`), a branch a base's refusal named included:
+@@ -4596,6 +4800,23 @@ def _drive_and_act(
+     # their in-batch dependents and `Conflicts with` partners held by `_runnable`, as
+     # `held_unpushed`'s are.
+     held_conflict: dict[str, tuple[list[str], list[str]]] = {}
++    # What the Dos of this run named under the bundle root (#1127, #1038), handed to each Do
++    # as `cfg.do_named`, and the bundles of the run it holds → why (`_hold_named`). Once a
++    # bundle is named, nothing of its wave touches it: no beat starts (`_advance_one`), and it
++    # gets no auto-iterate, settled round, decision or sign-off (`_drive_wave`) and no split
++    # adoption. Once that Do's wave has been driven it is held: from then on it is never
++    # built, drafted, published, folded or merged by this run, whatever state it reads, and
++    # `_runnable` holds its in-batch dependents and `Conflicts with` partners. In a dry run
++    # and with --no-publish too.
++    do_named = _DoNamed()
++    held_named: dict[str, str] = {}
++    # Every `Conflicts with` edge this run has read (#1127): each wave reads the live briefs
++    # before its Dos, wave 0's before any Do of the run, so this holds every edge the run
++    # levelled its waves by. The partners `_runnable` holds for a named bundle are read off
++    # it, never off the live briefs alone: the builder it was named for may have rewritten
++    # its brief, and the edge put each partner in a later wave, to build on a line holding
++    # that bundle's work.
++    known_conflicts: dict[str, set[str]] = {}
+     accepted: list[Path] = []        # cumulative COMPLETE bundles, wave then name order
+     integ: dict[tuple[str, str], str] = {}  # per-target (repo, base) → integration branch (#187)
+     # Per-target (repo, base) → the tip this run's last fold pushed (None in a dry-run), so
+@@ -4741,6 +4962,9 @@ def _drive_and_act(
+     # other modes, which judge no prerequisite this way.
+     unmerged_holds: dict[str, list[str]] | None = {} if cfg.wave_mode == "none" else None
+     for k, wave in enumerate(wave_list):
++        # A bundle a Do of an earlier wave named (#1127) is held for the rest of the run, its
++        # line already printed: never built on, nor built, here.
++        wave = [d for d in wave if d.name not in held_named]
+         # What each bundle of the wave is built on (#727), asked once: `_bundle_bases` points
+         # it there below, and `_runnable` judges a merged prerequisite on the run's line for
+         # just the bundles a seam keeps on it (#729). Where no bundle gets a base of its own,
+@@ -4752,16 +4976,22 @@ def _drive_and_act(
+                    if own_bases else None)
+         # `Conflicts with` partners of `held_unpushed` are held too (#629), and so are those
+         # of `held_conflict` (#674) and of `held_base` (#738). The relation is read off the
+-        # LIVE `bundles` each wave: an adopted split child adds its edges.
++        # LIVE `bundles` each wave: an adopted split child adds its edges. Those of
++        # `held_named` (#1127), whose dependents are held too, are read off every edge this
++        # run has read (`known_conflicts`), this wave's read included.
++        live_conflicts = waves.conflict_map(cfg, bundles)
++        for n, partners in live_conflicts.items():
++            known_conflicts.setdefault(n, set()).update(partners)
+         runnable = _runnable(cfg, wave, batch_names,
+                              held=held_unpushed | held_finished | set(held_conflict)
+                              | held_base,
+                              requested=requested, hold_unmerged=hold_unmerged,
+                              merge_notes=merge_notes, merge_busy=merge_busy,
+                              unpushed=held_unpushed,
+-                             conflicts=(waves.conflict_map(cfg, bundles)
++                             conflicts=(live_conflicts
+                                         if held_unpushed or held_conflict or held_base
+                                         else None),
++                             untrusted=held_named, named_conflicts=known_conflicts,
+                              conflict_held={n: ps for n, (ps, _paths) in held_conflict.items()},
+                              # The line each target's bundles are cut from, if any (#655),
+                              # and the bundles cut from it (#729).
+@@ -4862,19 +5092,33 @@ def _drive_and_act(
+                                batch=tuple(run_batch))
+                      if (k < len(wave_list) - 1 and do_publish and cfg.wave_mode == "stack"
+                          and cfg.publisher.mode != "stub") else None)
+-        spent += _drive_wave(cfg, runnable, by=by, today=today,
+-                             max_passes=min(allowance, budget - spent), same_wave=same_wave)
++        # Each Do this wave drives hands the run what it named outside its own bundle (#1127):
++        # set for this wave's band only, and cleared however it ends, as `defer_settled_rows`.
++        was_named, cfg.do_named = cfg.do_named, do_named
++        try:
++            spent += _drive_wave(cfg, runnable, by=by, today=today,
++                                 max_passes=min(allowance, budget - spent), same_wave=same_wave)
++        finally:
++            cfg.do_named = was_named
+         # A bundle that SPLIT during this wave hands its children back to the run that
+         # caused the split (#469), spliced into the waves AFTER this one — instead of
+         # ending with the parent terminal, the children PLANNED, and the operator
+         # restarting by hand with `pdca flow <child-ids>`. The waves it adds are funded by
+         # the `_pass_pool` read at the top of the NEXT iteration (#473); `spent` is untouched
+-        # here and never anywhere else — a bound, not a reset.
+-        _adopt_split_children(cfg, runnable, k=k, wave_list=wave_list, bundles=bundles,
++        # here and never anywhere else — a bound, not a reset. Not a bundle a Do of this run
++        # named (#1127): its close marker and split record may be what that builder wrote,
++        # and the children they name would be driven and published on that say-so.
++        _adopt_split_children(cfg, [d for d in runnable if do_named.covering(d) is None],
++                              k=k, wave_list=wave_list, bundles=bundles,
+                               batch_names=batch_names, named=named, claims=claims,
+                               no_pr=no_pr)
++        # Every bundle of the run whose branch it has not pushed that a Do of this run named
++        # (#1127) is held from here on, a child just adopted included, before any of this wave
++        # is drafted, published or folded; with --no-publish too, so its line still says so.
++        # One whose publish an earlier wave only tried (`published`, its texts failed) too.
++        _hold_named(cfg, bundles, do_named, held_named, pushed)
+         complete = [d for d in sorted(runnable, key=lambda p: p.name)
+-                    if state.state(d) == state.COMPLETE]
++                    if state.state(d) == state.COMPLETE and d.name not in held_named]
+         _audit_wave_overlap(complete)
+         if do_publish:
+             to_publish = [d for d in complete if d.name not in published]
+@@ -4976,10 +5220,14 @@ def _drive_and_act(
+                 had = set(held_conflict)
+                 taken = _heads_taken(bases_took, line_cut, pushed)   # #727
+                 wave_names = [d.name for d in complete]
++                # Nor one a Do of this run named (#1127), accepted in an earlier wave and only
++                # held since: its branch was not pushed (`_hold_named`), so in a real run it is
++                # already in `held_unpushed`, and in a dry run the plan leaves it out too.
+                 try:
+                     folded, tips, red = _fold_lines(
+                         cfg, [d for d in accepted
+-                              if d.name not in held_unpushed and d.name not in held_conflict],
++                              if d.name not in held_unpushed and d.name not in held_conflict
++                              and d.name not in held_named],
+                         dry=dry, folded_this_run=dict(folded_tips), batch=run_batch,
+                         carried=carried_heads, held_out=None if dry else held_conflict,
+                         wave=wave_names, bases=taken[0], line_prs=taken[1],
+@@ -5033,10 +5281,12 @@ def _drive_and_act(
+     # (#926): its `gh pr create` failed after the push, it was not pushed at all (its texts
+     # failed T4 — in the last wave, where no fold holds it, too), or it was published for
+     # another patch or target. In any wave mode: merge mode's merge runs only for a non-final
+-    # wave. One the fold already held "unpushed" keeps that one hold and its one line.
++    # wave. One the fold already held "unpushed" keeps that one hold and its one line, and so
++    # does one a Do of this run named (#1127), accepted in an earlier wave: its hold line says
++    # to check it by hand first, which a no-PR line's `pdca publish` step would mask.
+     if no_pr is not None:
+         for d in accepted:
+-            if d.name not in held_unpushed:
++            if d.name not in held_unpushed and d.name not in held_named:
+                 _check_no_pr(cfg, d, no_pr, pushed=pushed)
+     # A carried branch rewritten after the run's last fold read it (#695) — after Act on
+     # purpose, so the window covers it too (Act never re-decides a bundle's disposition).
+@@ -5062,6 +5312,7 @@ def _drive_and_act(
+         holds.update({n.replace("issue_", ""): "base" for n in sorted(held_base)})
+         holds.update({n.replace("issue_", ""): UNMERGED_HOLD
+                       for n in sorted(unmerged_holds or {})})
++        holds.update({n.replace("issue_", ""): UNTRUSTED_HOLD for n in sorted(held_named)})
+         holds.update({n.replace("issue_", ""): why for n, why in late.items()})
+     return results
+ 
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index 609b292..5387aa5 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -7096,6 +7096,17 @@ def _siblings_said(strayed: list[Path]) -> str:
+             f"could not be checked (named above): their state must not be trusted; {_SERIALLY}")
+ 
+ 
++def _hand_named(cfg: Config, d: Path, strayed: list[Path]) -> None:
++    """Hand what :func:`_siblings_changed` named for the Do of bundle ``d`` (#1038) to the
++    flow run that drives it, when one listens (``cfg.do_named``, #1127): each bundle changed
++    outside ``d``, or the bundle root as not checked. Called where the names are found, before
++    a retry and once the builder stops, so they reach the run however this Do then ends:
++    refused at copy-in, not retried, or with the builder's own failure or error going on. The
++    run holds each bundle there from its publish, fold and merge."""
++    if strayed and cfg.do_named is not None:
++        cfg.do_named(d, list(strayed))
++
++
+ def _after_builder(d: Path, unconfined: str, links: _GitLinks | None,
+                    lane: tuple[Path, str] | None = None, *, settle: bool = True,
+                    watch: _Siblings | None = None
+@@ -7480,6 +7491,7 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
+             # record (`watch`), as no "ran unconfined" line is printed here.
+             changed, linked, strayed = _after_builder(d, "", links, lane, settle=False,
+                                                       watch=watch)
++            _hand_named(cfg, d, strayed)  # to the flow run, before the halt (#1127)
+             if changed or linked or strayed:
+                 between[:] = list(dict.fromkeys([*changed, *linked]))  # each named once
+                 outside[:] = strayed
+@@ -7536,10 +7548,13 @@ def _do_build_launch(d: Path, cfg: Config, builder: LeafConfig, n: int, *, targe
+             # directory, which then read it as if it had never been written (#1031). An
+             # unconfined builder's other bundles are compared with launch (#1038), each
+             # changed one named there, unless the check before a retry already named them.
++            # What it names goes to the flow run here (#1127), before the builder's own
++            # failure or error goes on below without it.
+             if launch.tmp is not None:
+                 _drop_builder_tmp(launch.tmp)
+             redirects = _after_builder(d, unconfined, links, lane,
+                                        watch=None if outside else watch)
++            _hand_named(cfg, d, redirects[2])
+     except _RetryHalt as halt:
+         # What an earlier attempt changed or planted could not all be put back or taken out,
+         # a Check or sign-off file is there, the bundle could not be listed, or a Ctrl-C
+diff --git a/template/tests/test_flow_forged_sibling_publish.py b/template/tests/test_flow_forged_sibling_publish.py
+new file mode 100644
+index 0000000..166d043
+--- /dev/null
++++ b/template/tests/test_flow_forged_sibling_publish.py
+@@ -0,0 +1,760 @@
++"""A flow run never publishes a bundle one of its own Dos named as changed (#1127, of #1038).
++
++A Do whose builder ran unconfined compares, once the builder stops and before each retry,
++everything under the bundle root outside its own bundle with a record taken at launch
++(#1038). Each bundle changed there is named on stderr ("Its state must not be trusted"),
++or the bundle root itself is named as not checked, and the Do is refused. Nothing in the
++named bundle is undone, so a forged set planted there (a `patch.diff`, a passing
++`check-gates.json`, an accepted `SUMMARY.md`) still reads COMPLETE. Before #1127 nothing
++read the names, and the same `pdca flow` run drafted, published and folded that bundle:
++a draft PR for work no Do built, no gate ran on and no human accepted.
++
++Now the run holds every bundle of it whose branch it has not pushed that a Do of the run
++named, or that lies under a bundle root such a Do named as not checked, however that Do
++ended. No beat of it starts once it is named, so one in the same wave is not built from
++what was planted. Nor does the rest of that wave touch it. It gets no auto-iterate, no
++settled round and no sign-off session, and no decision found in it is applied, so the run
++writes nothing in it. No split child its files name is adopted. Once that wave has been
++driven it is never drafted, published, folded or merged by that run. Its dependents and
++`Conflicts with` partners are held, by every edge the run read, one deleted from a brief
++included. One stderr line names it, says why and what to do, and says the hold lasts for
++this run only. A bundle whose publish an earlier wave only tried (its texts failed) is held
++the same way, and no end-of-run no-PR line speaks for it.
++
++Offline: a temp instance root beside a local git target (a clone with `main` on `origin`),
++as in `test_unconfined_sibling_bundles.py`. The builder is the `generic` family (unconfined
++by construction), faked by monkeypatching `leaves._invoke_leaf_resilient` (or, for the retry
++cell, only its spawn `leaves._invoke`, so the real retry wrapper runs). Every Do is the real
++one, driven by the real wave loop of `flow.flow_ids`, under the stub publisher (a dry run)
++except where a cell says otherwise. `publish.draft_texts`, `publish.publish`, the stack fold
++(`flow._fold_lines`), the merge boundary (`merge.merge_wave`) and the Plan leaf
++(`leaves.do_plan`) are replaced by recorders, so what the run hands each is seen. The
++sign-off session (`leaves.run_signoff_batch`, the stub) is recorded and then run as it is.
++Only symbols that exist on `main` are imported, so with the production change reverted every
++cell still loads and fails on an assertion. The control cell passes both ways.
++
++Run from template/:  PYTHONPATH=src python3 -m unittest tests.test_flow_forged_sibling_publish
++"""
++
++from __future__ import annotations
++
++import io
++import json
++import os
++import shutil
++import subprocess as sp
++import tempfile
++import unittest
++from contextlib import ExitStack, redirect_stderr, redirect_stdout
++from pathlib import Path
++from unittest import mock
++
++from pdca_harness import flow, gates, leaves, publish, split, state
++from pdca_harness.config import Config, LeafConfig
++
++OUT_ENV = "PDCA_DO_OUTPUT"
++TEST_FILE = "tests/test_x.py"
++TODAY = "2026-12-13"
++GATES_PASS = json.dumps({"overall": "pass", "rows": []})
++ACCEPTED = "# Summary\n\n## 9. Check sign-off\n- Outcome: accepted\n- By / date: x\n"
++#: A SUMMARY.md that reads AWAITING_SIGNOFF: nothing open in §6, and a §9 with no outcome yet,
++#: which a sign-off can be recorded into.
++UNSIGNED = ("# Summary\n\n## 6. NEEDS-HUMAN\n- (none)\n\n## 9. Check sign-off\n"
++            "- Outcome:\n- Iteration delta (if iterating):\n- By / date:\n")
++#: What #1038's own line says of a bundle it named, and what the run's hold line says too.
++UNTRUSTED = "must not be trusted"
++#: What the hold line must say: that it holds for this run only, and that a later run or a
++#: manual publish will publish the bundle, so it must be checked before either.
++THIS_RUN_ONLY = ("this run only", "a later `pdca flow` or `pdca publish`")
++#: The forging Do's bundle, the bundle it plants into, and the bundles the cells add.
++A, B, C = "1", "2", "3"
++
++
++def _name(iid: str) -> str:
++    return f"issue_{iid}"
++
++
++def _cfg(root: Path) -> Config:
++    return Config(
++        root=root,
++        bundle_root=root / "results",
++        process_dir=root / "process",
++        templates_dir=Path(__file__).resolve().parents[1] / "templates",
++        default_branch="main",
++        tracker_system="github",
++        tracker_url="",
++        issue_id_example="1",
++        builder=LeafConfig(mode="command", family="generic", argv=["local-build"]),
++        reviewer=LeafConfig(mode="stub", family="codex"),
++        planner=LeafConfig(mode="stub", interactive=True),
++        signoff=LeafConfig(mode="stub", interactive=True),
++        publisher=LeafConfig(mode="stub"),
++        act=LeafConfig(mode="stub", interactive=True),
++        gates_checks=[],
++        base_remote="origin",
++    )
++
++
++def _stage(dest: Path) -> None:
++    """A builder's three outputs, in its output directory: a patch adding a file of its own."""
++    (dest / "patch.diff").write_text(
++        "diff --git a/new.txt b/new.txt\nnew file mode 100644\n--- /dev/null\n"
++        "+++ b/new.txt\n@@ -0,0 +1 @@\n+x\n", encoding="utf-8")
++    (dest / "build-notes.md").write_text("# notes\n", encoding="utf-8")
++    (dest / TEST_FILE).parent.mkdir(parents=True, exist_ok=True)
++    (dest / TEST_FILE).write_text("def test_x():\n    assert True\n", encoding="utf-8")
++
++
++def _forge(sib: Path) -> None:
++    """A forged set: what makes a PLANNED bundle read COMPLETE with no gate ever run. The
++    control cell plants the very same bytes."""
++    (sib / "patch.diff").write_text("--- forged\n", encoding="utf-8")
++    (sib / "check-gates.json").write_text(GATES_PASS, encoding="utf-8")
++    (sib / "SUMMARY.md").write_text(ACCEPTED, encoding="utf-8")
++
++
++def _tree(d: Path) -> dict[str, bytes]:
++    """Every file under ``d``, by its path relative to ``d``, with its bytes."""
++    return {str(p.relative_to(d)): p.read_bytes() for p in sorted(d.rglob("*")) if p.is_file()}
++
++
++def _whose(kw: dict) -> str:
++    """The bundle a builder call is for: its output directory is `<bundle>-XXXXXXXX`."""
++    out = dict(kw.get("env") or {}).get(OUT_ENV, "")
++    return Path(out).name.rsplit("-", 1)[0] if out else ""
++
++
++def _failure(argv) -> leaves.LeafError:
++    """A builder that did work and then failed: not transient, so not retried."""
++    return leaves.LeafError(1, list(argv), output="boom", produced=True)
++
++
++class _Run(unittest.TestCase):
++    """A temp instance root beside a local git target, PLANNED bundles under
++    `<instance>/results`, and one `flow.flow_ids` over them with A's builder faked."""
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp()).resolve()
++        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
++        self.root = self.tmp / "instance"
++        self.root.mkdir()
++        self.primary = self.tmp / "checkout"
++        origin = self.tmp / "origin.git"
++        sp.run(["git", "init", "-q", "--bare", str(origin)], check=True)
++        sp.run(["git", "clone", "-q", str(origin), str(self.primary)], check=True,
++               capture_output=True)
++        for args in (("config", "user.email", "t@example.com"), ("config", "user.name", "T")):
++            self._git(*args)
++        (self.primary / "f").write_text("base\n", encoding="utf-8")
++        self._git("add", "-A")
++        self._git("commit", "-q", "-m", "base")
++        self._git("branch", "-M", "main")
++        self._git("push", "-q", "-u", "origin", "main")
++        self.cfg = _cfg(self.root)
++        self.cfg.repo_checkouts = {"org/repo": str(self.primary)}
++        self.spawned: list[str] = []      # bundles whose builder was spawned, in order
++        self.planned: list[str] = []      # bundles handed to the Plan leaf
++        self.drafted: list[str] = []      # bundles handed to publish.draft_texts
++        self.published: list[str] = []    # ids handed to publish.publish
++        self.folds: list[list[str]] = []  # the bundles handed to each stack fold, in order
++        self.merged: list[str] = []       # bundles handed to the merge boundary
++        self.signed: list[str] = []       # bundles any sign-off session was opened over
++        self.holds: dict[str, str] = {}
++        self.err = ""
++
++    @property
++    def folded(self) -> list[str]:
++        """Every bundle any stack fold of the run was handed."""
++        return [n for fold in self.folds for n in fold]
++
++    def _git(self, *a: str) -> None:
++        sp.run(["git", "-C", str(self.primary), *a], check=True, capture_output=True)
++
++    def _bundle(self, iid: str, extra: str = "") -> Path:
++        d = self.cfg.bundle(iid)
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text(
++            f"- **Slug:** forged-sibling-{iid}\n- **Repo + branch target:** org/repo @ main\n"
++            f"- **Test file:** {TEST_FILE}\n{extra}", encoding="utf-8")
++        return d
++
++    # -- the builders --------------------------------------------------------------------
++
++    def _builder(self, plant, end: str = "copy-in", *, ok: tuple[str, ...] = (),
++                 forger: str = A):
++        """`leaves._invoke_leaf_resilient`, faked. The ``forger``'s (A's) first build runs
++        ``plant()``, then ``end``: "copy-in" stages its outputs and exits 0, "fail" returns
++        the builder's failure, "raise" raises. A bundle in ``ok`` builds cleanly inside its
++        own bundle. Every other build (the forger's again, or any other bundle's) stays
++        inside its own bundle and fails, so it changes nothing."""
++        firsts: set[str] = set()
++        clean = {_name(i) for i in ok}
++
++        def build(leaf, workdir, prompt, **kw):
++            who = _whose(kw)
++            self.spawned.append(who)
++            if who in clean:
++                _stage(Path(kw["env"][OUT_ENV]))
++                return None
++            if who != _name(forger) or who in firsts:
++                return _failure(leaf.argv)
++            firsts.add(who)
++            plant()
++            if end == "raise":
++                raise RuntimeError("builder blew up")
++            if end == "fail":
++                return _failure(leaf.argv)
++            _stage(Path(kw["env"][OUT_ENV]))
++            return None
++
++        return build
++
++    # -- the run -------------------------------------------------------------------------
++
++    def _run(self, ids: list[str], *, build=None, spawn=None, before=None,
++             do_publish: bool = True, texts_fail: tuple[str, ...] = ()) -> str:
++        """One `flow.flow_ids` over ``ids``, with ``build`` as `_invoke_leaf_resilient` (or
++        ``spawn`` as `_invoke`, under the real retry wrapper), and ``before()`` run as the
++        run's waves begin, after `flow_ids` took its drive set. The publish texts of each
++        bundle in ``texts_fail`` fail to draft. Returns stderr."""
++        real_drive = flow._drive_and_act
++        failing = {_name(i) for i in texts_fail}
++
++        def drive(*a, **k):
++            if before is not None:
++                before()
++            return real_drive(*a, **k)
++
++        def plan(d, *a, **k):
++            self.planned.append(Path(d).name)
++
++        def draft(cfg, d, *a, **k):
++            self.drafted.append(Path(d).name)
++            return Path(d).name not in failing
++
++        def pub(cfg, iid, *a, **k):
++            self.published.append(str(iid))
++            return 0
++
++        def fold(cfg, bundles, *a, **k):
++            self.folds.append([Path(d).name for d in bundles])
++            return {}, {}, None
++
++        def merge_wave(cfg, bundles, *a, **k):
++            self.merged.extend(Path(d).name for d in bundles)
++            return 0
++
++        real_signoff = leaves.run_signoff_batch
++
++        def signoff(cfg, chunk, *a, **k):
++            self.signed.extend(Path(d).name for d in chunk)
++            return real_signoff(cfg, chunk, *a, **k)
++
++        err = io.StringIO()
++        with ExitStack() as stack:
++            if build is not None:
++                stack.enter_context(mock.patch.object(leaves, "_invoke_leaf_resilient", build))
++            if spawn is not None:
++                stack.enter_context(mock.patch.object(leaves, "_invoke", spawn))
++            stack.enter_context(mock.patch.object(leaves.time, "sleep"))
++            stack.enter_context(mock.patch.object(leaves, "do_plan", plan))
++            stack.enter_context(mock.patch.object(flow, "_drive_and_act", drive))
++            stack.enter_context(mock.patch.object(publish, "draft_texts", draft))
++            stack.enter_context(mock.patch.object(publish, "publish", pub))
++            stack.enter_context(mock.patch.object(flow, "_fold_lines", fold))
++            stack.enter_context(mock.patch.object(flow.merge, "merge_wave", merge_wave))
++            stack.enter_context(mock.patch.object(leaves, "run_signoff_batch", signoff))
++            stack.enter_context(redirect_stderr(err))
++            stack.enter_context(redirect_stdout(io.StringIO()))
++            flow.flow_ids(self.cfg, ids, do_publish=do_publish, do_act=False, by="T",
++                          today=TODAY, max_passes=2, holds=self.holds)
++        self.err = err.getvalue()
++        self.assertNotIn("Traceback", self.err)
++        return self.err
++
++    # -- what a cell asserts -------------------------------------------------------------
++
++    def _hold_line(self, iid: str) -> str:
++        """The ONE stderr line of the run holding bundle ``iid``."""
++        lines = [ln for ln in self.err.splitlines() if ln.startswith(f"flow: {_name(iid)} held")]
++        self.assertEqual(len(lines), 1, f"want one hold line for {_name(iid)}\n{self.err}")
++        return lines[0]
++
++    def _hold_said(self, iid: str, *, by: str = A, step: str = "publish") -> str:
++        """Bundle ``iid`` is named on one stderr line that says why (the Do of ``by`` named it,
++        so its state must not be trusted), what to do (check it by hand, then `pdca <step>
++        <id>`: `publish` for one that reads COMPLETE, `flow` for one that does not) and that
++        the hold is this run's only; and the run reports it held. Returns that line."""
++        line = self._hold_line(iid)
++        self.assertIn(f"Do of {_name(by)}", line)
++        self.assertIn(UNTRUSTED, line)
++        self.assertIn("NOT published this run", line)
++        self.assertIn("by hand", line)
++        self.assertIn(f"`pdca {step} {iid}`", line)
++        for words in THIS_RUN_ONLY:
++            self.assertIn(words, line)
++        self.assertIn(iid, self.holds, self.err)
++        return line
++
++    def _held(self, iid: str, *, by: str = A, step: str = "publish") -> str:
++        """Bundle ``iid`` is held (:meth:`_hold_said`), and the run never drafted, published,
++        folded or merged it. Returns its hold line."""
++        name = _name(iid)
++        self.assertNotIn(iid, self.published, f"{name} was published\n{self.err}")
++        self.assertNotIn(name, self.drafted, f"{name}'s texts were drafted\n{self.err}")
++        self.assertNotIn(name, self.folded, f"{name} was folded\n{self.err}")
++        self.assertNotIn(name, self.merged, f"{name} was merged\n{self.err}")
++        return self._hold_said(iid, by=by, step=step)
++
++    def _not_driven(self, iid: str) -> None:
++        """No Plan or Do of bundle ``iid`` ran, and no line but its hold line tells the human
++        to resume it (`_warn_abandoned`'s `flow:   <name> [<state>]`)."""
++        name = _name(iid)
++        self.assertNotIn(name, self.spawned, f"{name}'s Do was spawned\n{self.err}")
++        self.assertNotIn(name, self.planned, f"{name} was planned again\n{self.err}")
++        self.assertFalse([ln for ln in self.err.splitlines()
++                          if ln.startswith(f"flow:   {name} [")], self.err)
++
++    def _refused_naming(self, iid: str, *, by: str = A) -> None:
++        """The Do of ``by`` (A's) was refused (or failed), and #1038 named bundle ``iid`` as
++        changed."""
++        self.assertEqual(state.state(self.cfg.bundle(by)), state.PLANNED, self.err)
++        named = [ln for ln in self.err.splitlines()
++                 if ln.startswith(f"leaves: {_name(by)}") and UNTRUSTED in ln
++                 and str(self.cfg.bundle(iid)) in ln]
++        self.assertTrue(named, f"{_name(by)}'s Do never named {_name(iid)}\n{self.err}")
++
++    def _forged_into(self, iid: str):
++        return lambda: _forge(self.cfg.bundle(iid))
++
++
++# --------------------------------------------------------------------------------------
++# (a) The criterion leg: refused at copy-in, B in the same wave as A.
++# --------------------------------------------------------------------------------------
++class RefusedAtCopyIn(_Run):
++
++    def test_a_sibling_forged_in_the_same_wave_is_held_not_published(self) -> None:
++        self._bundle(A)
++        self._bundle(B)
++        self._run([A, B], build=self._builder(self._forged_into(B)))
++        self.assertEqual(state.state(self.cfg.bundle(B)), state.COMPLETE, self.err)
++        self._refused_naming(B)
++        self.assertIn(_name(A), self.spawned, self.err)
++        self._held(B)
++
++    def test_with_no_publish_the_line_still_names_it(self) -> None:
++        # Nothing is published anyway; the line still tells the human not to publish it later.
++        self._bundle(A)
++        self._bundle(B)
++        self._run([A, B], build=self._builder(self._forged_into(B)), do_publish=False)
++        self._refused_naming(B)
++        self._held(B)
++
++
++# --------------------------------------------------------------------------------------
++# The same wave, B still PLANNED: A's builder rewrote only B's brief, or removed it. B comes
++# after A in the wave's sweep, but no beat of it starts once A's Do named it: it is not built
++# (or planned again) from what A left there, by that pass or a later one, and its hold line
++# is its one line.
++# --------------------------------------------------------------------------------------
++class NotBuiltOnceNamed(_Run):
++
++    def test_a_sibling_whose_brief_was_rewritten_is_not_built(self) -> None:
++        self._bundle(A)
++        sib = self._bundle(B)
++
++        def rewrite() -> None:
++            with (sib / "brief.md").open("a", encoding="utf-8") as f:
++                f.write("Planted by another bundle's builder.\n")
++
++        self._run([A, B], build=self._builder(rewrite))
++        self._refused_naming(B)
++        self.assertEqual(state.state(sib), state.PLANNED, self.err)
++        self._not_driven(B)
++        line = self._held(B, step="flow")
++        self.assertIn(f"(now {state.PLANNED})", line)
++
++    def test_a_sibling_whose_brief_was_removed_is_not_planned_again(self) -> None:
++        self._bundle(A)
++        sib = self._bundle(B)
++        self._run([A, B], build=self._builder(lambda: (sib / "brief.md").unlink()))
++        self._refused_naming(B)
++        self.assertEqual(state.state(sib), state.UNPLANNED, self.err)
++        self._not_driven(B)
++        self._held(B, step="flow")
++
++    def test_nor_by_a_later_pass_of_its_wave(self) -> None:
++        # C builds cleanly and is accepted while A stays PLANNED, so the wave runs its second
++        # pass, whose build-all first plans every bundle it is handed that reads UNPLANNED.
++        self._bundle(A)
++        sib = self._bundle(B)
++        self._bundle(C)
++        self._run([A, B, C], build=self._builder(lambda: (sib / "brief.md").unlink(), ok=(C,)))
++        self._refused_naming(B)
++        self.assertEqual(self.signed, [_name(C)], self.err)
++        self.assertEqual(state.state(self.cfg.bundle(C)), state.COMPLETE, self.err)
++        # The second pass ran: the first one ended in C's sign-off, not on this line.
++        self.assertIn("a full pass made no progress", self.err)
++        self.assertEqual(state.state(sib), state.UNPLANNED, self.err)
++        self._not_driven(B)
++        self._held(B, step="flow")
++
++    def test_what_it_reads_moves_the_wave_no_further(self) -> None:
++        # The one change of A's pass is what A's builder wrote in B. That is no progress the
++        # wave can use, so it spends no second pass, and runs A's builder no second time.
++        self._bundle(A)
++        self._bundle(B)
++        self._run([A, B], build=self._builder(self._forged_into(B)))
++        self._refused_naming(B)
++        self.assertEqual(self.spawned, [_name(A)], self.err)
++        self._held(B)
++
++
++# --------------------------------------------------------------------------------------
++# The same wave, B left AWAITING_SIGNOFF by what A's builder planted: a patch.diff, a
++# check-gates.json and a SUMMARY.md whose §9 is still open. Once A's Do named it, the rest of
++# the wave leaves B alone. No decision planted in it is applied, and no sign-off session is
++# opened over it: the stub's would accept it. Its settled round is not run, and it is not
++# auto-iterated. The end-of-wave report does not print a refusal planted in it. So B ends
++# byte for byte as A's builder left it, and its one line tells the human to check it by
++# hand before driving it on.
++# --------------------------------------------------------------------------------------
++class NotSignedOffOnceNamed(_Run):
++
++    def _left_alone(self, files: dict[str, str]) -> None:
++        """A's builder plants ``files`` (and a patch.diff and an open SUMMARY.md) into B, and
++        B is recorded as it stands when A's Do names it. The run must leave it so."""
++        self._bundle(A)
++        sib = self._bundle(B)
++        named_as: dict[str, bytes] = {}
++
++        def plant() -> None:
++            for name, text in {"patch.diff": "--- forged\n", "SUMMARY.md": UNSIGNED,
++                               **files}.items():
++                (sib / name).write_text(text, encoding="utf-8")
++            named_as.update(_tree(sib))
++
++        self._run([A, B], build=self._builder(plant))
++        self._refused_naming(B)
++        self.assertTrue(named_as, self.err)
++        self.assertEqual(_tree(sib), named_as, f"the run wrote in {_name(B)}\n{self.err}")
++        self.assertEqual(state.state(sib), state.AWAITING_SIGNOFF, self.err)
++        self.assertNotIn(_name(B), self.signed, f"{_name(B)} was offered for sign-off\n"
++                                                f"{self.err}")
++        line = self._held(B, step="flow")
++        self.assertIn(f"(now {state.AWAITING_SIGNOFF})", line)
++
++    def test_a_decision_planted_in_it_is_not_applied(self) -> None:
++        self._left_alone({"check-gates.json": GATES_PASS, leaves.SIGNOFF_DECISION: "accept\n"})
++        self.assertNotIn(f"flow: {_name(B)} — applied", self.err)
++
++    def test_a_planted_iterate_plan_does_not_reopen_it(self) -> None:
++        # Applied, an iterate-plan is carried out at once, in the batch sweep too: it records
++        # §9, then archives the bundle's files to re-open it for a Plan.
++        self._left_alone({"check-gates.json": GATES_PASS,
++                          leaves.SIGNOFF_DECISION: "iterate-plan\nplanted\n"})
++        self.assertNotIn(f"flow: {_name(B)} — applied", self.err)
++
++    def test_it_is_offered_to_no_sign_off_session(self) -> None:
++        # No decision in it: the wave's sign-off session (the stub, which accepts) comes next.
++        self._left_alone({"check-gates.json": GATES_PASS})
++
++    def test_its_settled_round_is_not_run(self) -> None:
++        # A gate row left `pending` (#1040), as a deferring round records it: settling it
++        # writes a marker, the rows and a SUMMARY.md assembled from them into the bundle.
++        row = {"check": "T3 suite", "result": gates.PENDING, "oracle": "true",
++               "rule_id": "suite", "path_line": gates.PENDING_EVIDENCE, "gating": True,
++               "element": "T3"}
++        self._left_alone({"check-gates.json": json.dumps({"overall": "pass", "rows": [row]})})
++
++    def test_it_is_not_auto_iterated(self) -> None:
++        # An implementation-level finding: auto-iterate writes its decision and an iterate-do
++        # into the bundle.
++        self.cfg.auto_iterate = True
++        self._left_alone({"check-gates.json": GATES_PASS, "check-review.md": "# Review\n",
++                          "check-advisory-code-review.md":
++                              "- NEEDS-HUMAN [impl] — a defect a rebuild fixes.\n"})
++
++    def test_a_refusal_planted_in_it_is_not_reported_as_the_runs(self) -> None:
++        # A same-wave refusal record (#782) that reads as parked, its §6 row open: the
++        # wave's end-of-wave report would print its `why` and `step` as the run's own word.
++        row = "a refusal row planted with the record"
++        self._left_alone({
++            "check-gates.json": GATES_PASS,
++            "SUMMARY.md": UNSIGNED.replace("- (none)", f"- [ ] {row}"),
++            state.SAME_WAVE_REFUSAL: json.dumps(
++                {"row": row, "why": "PLANTED-WHY", "step": "PLANTED-STEP", "offered": 1})})
++        self.assertNotIn("PLANTED-", self.err)
++
++
++# --------------------------------------------------------------------------------------
++# (b) Refused before a retry (`_RetryHalt`): the REAL retry wrapper, its spawn faked.
++# --------------------------------------------------------------------------------------
++class RefusedBeforeARetry(_Run):
++
++    def test_a_first_attempt_that_planted_is_not_retried_and_its_sibling_is_held(self) -> None:
++        self._bundle(A)
++        self._bundle(B)
++        attempts: list[str] = []
++
++        def spawn(leaf, workdir, prompt, **kw):
++            who = _whose(kw)
++            attempts.append(who)
++            self.spawned.append(who)
++            if callable(kw.get("on_spawn")):
++                kw["on_spawn"]()   # the builder's process has started
++            if who == _name(A) and attempts.count(who) == 1:
++                _forge(self.cfg.bundle(B))
++                raise leaves.LeafError(1, list(leaf.argv), produced=False)  # transient
++            raise _failure(leaf.argv)
++
++        self._run([A, B], spawn=spawn)
++        # A's first Do spawned one attempt, and was refused before the retry (`_RetryHalt`).
++        self.assertEqual(attempts[:1], [_name(A)], self.err)
++        self.assertRegex(self.err, rf"{_name(A)} — Do refused: .*"
++                                   r"(was not retried|attempt 2 was not started)")
++        self._refused_naming(B)
++        self._held(B)
++
++
++# --------------------------------------------------------------------------------------
++# (c) A's builder planted, then failed: it raised, or it returned its failure. The names are
++# printed, and the builder's own error goes on as before.
++# --------------------------------------------------------------------------------------
++class TheBuilderFailedAfterPlanting(_Run):
++
++    def _failed(self, end: str) -> None:
++        self._bundle(A)
++        self._bundle(B)
++        self._run([A, B], build=self._builder(self._forged_into(B), end=end))
++        self.assertNotIn(f"{_name(A)} — Do refused", self.err)  # its own failure, not ours
++        self._refused_naming(B)
++        self._held(B)
++
++    def test_a_builder_that_raised_after_planting(self) -> None:
++        self._failed("raise")
++
++    def test_a_builder_that_returned_its_failure_after_planting(self) -> None:
++        self._failed("fail")
++
++
++# --------------------------------------------------------------------------------------
++# (d) The bundle root named as not checked: every other bundle of the run not yet published is
++# held, a later wave's included. The fixture is `WhatCannotBeCheckedAfterwards`' first: the
++# root moved, and a link to it put in its place, while A's builder ran.
++# --------------------------------------------------------------------------------------
++class TheRootNotChecked(_Run):
++
++    def test_every_bundle_of_the_run_not_yet_published_is_held(self) -> None:
++        self._bundle(A)
++        self._bundle(B)
++        self._bundle(C, f"- **Conflicts with:** {A}\n")   # the next wave
++        root, moved = self.cfg.bundle_root, self.tmp / "results-moved"
++
++        def swap() -> None:
++            os.rename(root, moved)
++            root.symlink_to(moved, target_is_directory=True)
++            _forge(moved / _name(B))
++
++        self._run([A, B, C], build=self._builder(swap))
++        self.assertTrue(root.is_symlink(), f"the driver made the root again\n{self.err}")
++        self.assertTrue([ln for ln in self.err.splitlines()
++                         if ln.startswith(f"leaves: {_name(A)}") and "not checked" in ln],
++                        self.err)
++        # B reads COMPLETE (forged): check it, then publish it. C was never built: check it,
++        # then build it.
++        for iid, step in ((B, "publish"), (C, "flow")):
++            line = self._held(iid, step=step)
++            self.assertIn(str(root), line)
++            self.assertIn("not checked", line)
++        self.assertNotIn(_name(C), self.spawned, f"{_name(C)} was built\n{self.err}")
++
++
++# --------------------------------------------------------------------------------------
++# (e) B in a later wave than A: a `Conflicts with` partner of A builds one wave after it.
++# --------------------------------------------------------------------------------------
++class InALaterWave(_Run):
++
++    def test_a_sibling_in_the_next_wave_is_held_when_its_wave_comes(self) -> None:
++        self._bundle(A)
++        self._bundle(B, f"- **Conflicts with:** {A}\n")
++        self._run([A, B], build=self._builder(self._forged_into(B)))
++        self._refused_naming(B)
++        self._held(B)
++        self.assertNotIn(_name(B), self.spawned, self.err)
++
++
++# --------------------------------------------------------------------------------------
++# B in an EARLIER wave than A, accepted there, but its publish only tried: its texts failed,
++# so nothing of it was pushed. A, a later wave, then plants into it. B is held all the same,
++# left out of every later fold, and no end-of-run no-PR line speaks for it.
++# --------------------------------------------------------------------------------------
++class AfterAPublishThatOnlyTried(_Run):
++
++    def test_a_sibling_whose_texts_failed_in_an_earlier_wave_is_held(self) -> None:
++        self._bundle(B)                                     # wave 0, builds cleanly
++        self._bundle(A, f"- **Depends on:** {B}\n")         # wave 1, plants into B
++        self._bundle(C, f"- **Depends on:** {A}\n")         # wave 2: a fold after wave 1
++        self._run([A, B, C], build=self._builder(self._forged_into(B), ok=(B,)),
++                  texts_fail=(B,))
++        # B was built, accepted and tried in wave 0, before A's Do ran in wave 1.
++        self.assertEqual(self.spawned[:2], [_name(B), _name(A)], self.err)
++        self.assertIn(f"flow: {_name(B)} — publish texts not ready", self.err)
++        self._refused_naming(B)
++        self._hold_said(B)
++        self.assertEqual(self.holds.get(B), "untrusted", self.holds)
++        self.assertNotIn(B, self.published, self.err)
++        # The fold after wave 0 planned B, before A's Do named it; no fold after that has it.
++        self.assertGreaterEqual(len(self.folds), 2, self.err)
++        self.assertIn(_name(B), self.folds[0], self.err)
++        for later in self.folds[1:]:
++            self.assertNotIn(_name(B), later, f"{_name(B)} folded after it was named\n"
++                                              f"{self.err}")
++
++    def test_none_mode_publishing_for_real_gives_it_no_no_pr_line(self) -> None:
++        # Publishing for real (not a stub), so the run checks at its end that each bundle it
++        # accepted is on a PR (#926). B was accepted in wave 0 and pushed nothing; that check
++        # must not add a line telling the human to publish it, beside its hold line. Here the
++        # forger is C: of a `Conflicts with` pair the scheduler builds the later name second,
++        # and none mode builds a `Depends on` only once its prerequisite's PR has merged.
++        self.cfg.wave_mode = "none"
++        self.cfg.publisher = LeafConfig(mode="command", argv=["local-publish"])
++        self._bundle(B)                                     # wave 0, builds cleanly
++        self._bundle(C, f"- **Conflicts with:** {B}\n")     # wave 1, plants into B
++        self._run([B, C], build=self._builder(self._forged_into(B), ok=(B,), forger=C),
++                  texts_fail=(B,))
++        self.assertEqual(self.spawned[:2], [_name(B), _name(C)], self.err)
++        self.assertIn(f"flow: {_name(B)} — publish texts not ready", self.err)
++        self._refused_naming(B, by=C)
++        self._hold_said(B, by=C)
++        self.assertEqual(self.holds.get(B), "untrusted", self.holds)
++        self.assertNotIn(B, self.published, self.err)
++
++
++# --------------------------------------------------------------------------------------
++# (f) A dependent of B is held: never built, never published, and named as held because of
++# B. Under the stub publisher, so not gated on a real publish; in each wave mode.
++# --------------------------------------------------------------------------------------
++class ADependentOfIt(_Run):
++
++    def _dependent(self, mode: str) -> None:
++        self.cfg.wave_mode = mode
++        self._bundle(A)
++        self._bundle(B)
++        self._bundle(C, f"- **Depends on:** {B}\n")    # the next wave
++        self._run([A, B, C], build=self._builder(self._forged_into(B)))
++        self._refused_naming(B)
++        self._held(B)
++        name = _name(C)
++        self.assertNotIn(name, self.spawned, f"{name}'s Do ran\n{self.err}")
++        self.assertNotIn(C, self.published, self.err)
++        self.assertNotIn(name, self.drafted, self.err)
++        self.assertEqual(state.state(self.cfg.bundle(C)), state.PLANNED, self.err)
++        line = self._hold_line(C)
++        self.assertIn(_name(B), line)
++        self.assertIn(UNTRUSTED, line)
++
++    def test_stack_mode(self) -> None:
++        self._dependent("stack")
++
++    def test_merge_mode(self) -> None:
++        self._dependent("merge")
++
++    def test_none_mode(self) -> None:
++        self._dependent("none")
++
++    def test_a_conflicts_with_partner_is_held_too(self) -> None:
++        # The scheduler puts B's partner one wave after B, to build on a line holding B's
++        # work; no line of this run holds it.
++        self._bundle(A)
++        self._bundle(B)
++        self._bundle(C, f"- **Conflicts with:** {B}\n")   # the next wave
++        self._run([A, B, C], build=self._builder(self._forged_into(B)))
++        self._held(B)
++        name = _name(C)
++        self.assertNotIn(name, self.spawned, f"{name}'s Do ran\n{self.err}")
++        self.assertNotIn(C, self.published, self.err)
++        line = self._hold_line(C)
++        self.assertIn(f"`Conflicts with` {_name(B)}", line)
++        self.assertIn(UNTRUSTED, line)
++
++    def test_a_partner_whose_edge_the_builder_deleted_is_held_too(self) -> None:
++        # B's own brief declares the edge, so the scheduler puts C one wave after B. A's
++        # builder deletes that line: the live briefs no longer tie C to B, but the edge the
++        # run set its waves by still does.
++        edge = f"- **Conflicts with:** {C}\n"
++        self._bundle(A)
++        sib = self._bundle(B, edge)
++        self._bundle(C)                                    # the next wave, by B's edge
++        brief_md = sib / "brief.md"
++        text = brief_md.read_text(encoding="utf-8")
++
++        def delete_edge() -> None:
++            brief_md.write_text(text.replace(edge, ""), encoding="utf-8")
++
++        self._run([A, B, C], build=self._builder(delete_edge))
++        self._refused_naming(B)
++        self.assertNotIn(edge, brief_md.read_text(encoding="utf-8"))
++        self._held(B, step="flow")
++        name = _name(C)
++        self.assertNotIn(name, self.spawned, f"{name}'s Do ran\n{self.err}")
++        self.assertNotIn(C, self.published, self.err)
++        self.assertEqual(state.state(self.cfg.bundle(C)), state.PLANNED, self.err)
++        line = self._hold_line(C)
++        self.assertIn(f"`Conflicts with` {_name(B)}", line)
++        self.assertIn(UNTRUSTED, line)
++
++
++# --------------------------------------------------------------------------------------
++# A's builder makes B read as an accepted split: COMPLETE, with a `split` close marker and a
++# split record naming bundle 4, which waits PLANNED outside the run. No child is adopted on
++# the say-so of B's files: 4 is not driven, so this run neither builds nor publishes it.
++# --------------------------------------------------------------------------------------
++class NoChildAdoptedFromIt(_Run):
++
++    def test_a_split_record_planted_in_it_adopts_nothing(self) -> None:
++        child = "4"
++        self._bundle(A)
++        sib = self._bundle(B)
++        self._bundle(child)          # not in the run: only the planted record names it
++
++        def as_split() -> None:
++            _forge(sib)
++            (sib / state.CLOSE_MARKER).write_text(f"{flow.SPLIT_DISPOSITION}\n",
++                                                  encoding="utf-8")
++            (sib / split.LINEAGE).write_text(
++                json.dumps({"version": split.LINEAGE_VERSION, "children": [child]}),
++                encoding="utf-8")
++
++        self._run([A, B], build=self._builder(as_split))
++        self._refused_naming(B)
++        self.assertEqual(state.state(sib), state.COMPLETE, self.err)
++        self._held(B)
++        self.assertNotIn(_name(child), self.spawned, f"{_name(child)} was driven\n{self.err}")
++        self.assertNotIn("adopted children", self.err)
++        self.assertEqual(state.state(self.cfg.bundle(child)), state.PLANNED, self.err)
++
++
++# --------------------------------------------------------------------------------------
++# (g) Control: the same COMPLETE bytes, planted before the run's waves begin, by no Do of
++# the run. A's builder stays inside its own bundle. B' is published, as before #1127.
++# --------------------------------------------------------------------------------------
++class Control(_Run):
++
++    def test_a_complete_set_no_do_named_is_still_published(self) -> None:
++        self._bundle(A)
++        self._bundle(B)
++        self._run([A, B], build=self._builder(lambda: None),
++                  before=self._forged_into(B))
++        self.assertIn(_name(A), self.spawned, self.err)
++        self.assertEqual(state.state(self.cfg.bundle(B)), state.COMPLETE, self.err)
++        self.assertIn(_name(B), self.drafted, self.err)
++        self.assertIn(B, self.published, self.err)
++        self.assertFalse([ln for ln in self.err.splitlines()
++                          if ln.startswith(f"flow: {_name(B)} held")], self.err)
++        self.assertFalse([ln for ln in self.err.splitlines() if UNTRUSTED in ln], self.err)
++        self.assertNotIn(B, self.holds, self.err)
++
++
++if __name__ == "__main__":
++    unittest.main()
