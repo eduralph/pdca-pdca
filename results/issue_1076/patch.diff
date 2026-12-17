@@ -1,0 +1,549 @@
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index aaa92bd..0e3cf73 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -91,7 +91,7 @@ def _footprint_counts(cfg: Config) -> tuple[int, int, int]:
+     still covered (#297 review — the counts were permanently 0 there), and only overflow
+     trees whose creating process is provably gone count as orphans (a live pid may be
+     another process's in-flight gate read)."""
+-    from . import integrate, sweep, worktree  # lazy: doctor stays import-light
++    from . import integ_tree, sweep, worktree  # lazy: doctor stays import-light
+     lanes = integs = ovfs = 0
+     for primary in sweep.target_checkouts(cfg):
+         sibs = [p for p in primary.parent.glob(primary.name + worktree.WT_SUFFIX + "*")
+@@ -99,7 +99,7 @@ def _footprint_counts(cfg: Config) -> tuple[int, int, int]:
+         ovfs += len(worktree.orphan_overflow_dirs(primary))
+         lanes += sum(1 for p in sibs if worktree._OVF_SUFFIX not in p.name)
+         integs += sum(1 for p in primary.parent.glob(
+-            primary.name + integrate.INTEG_INFIX + "*") if p.is_dir())
++            primary.name + integ_tree.INTEG_INFIX + "*") if p.is_dir())
+     return lanes, integs, ovfs
+ 
+ 
+diff --git a/template/src/pdca_harness/integrate.py b/template/src/pdca_harness/integrate.py
+index f053f77..20bf6ca 100644
+--- a/template/src/pdca_harness/integrate.py
++++ b/template/src/pdca_harness/integrate.py
+@@ -90,6 +90,11 @@ from pathlib import Path
+ 
+ from . import brief, merged, publish, waves
+ from .config import Config
++# The integration tree's infix and lock are a module of their own (#1076), so the footprint
++# sweep and the doctor take them without loading this module and its `publish`. Both are
++# bound here too: `fold` and the re-gate look `integ_lock` up in this module, so a patch of
++# `integrate.integ_lock` still reaches them.
++from .integ_tree import INTEG_INFIX, integ_lock
+ 
+ 
+ class IntegrationError(RuntimeError):
+@@ -321,11 +326,6 @@ def foreign_commit(repo: Path, tip: str, base_ref: str, heads: Iterable[str]) ->
+     return next(iter(os.fsdecode(r.stdout).split()), None)
+ 
+ 
+-# The harness-owned sibling-dir infix for integration worktrees; single-sourced so the
+-# footprint sweeper (issue #297) globs exactly what this module creates.
+-INTEG_INFIX = ".pdca-integ-"
+-
+-
+ def _integ_worktree(primary: Path, base: str) -> Path:
+     """The dedicated worktree a target's integration branch is assembled in — a sibling of
+     the primary checkout, keyed by ``base`` (injective, like the branch) so two bases on the
+@@ -334,43 +334,6 @@ def _integ_worktree(primary: Path, base: str) -> Path:
+     return primary.parent / (primary.name + INTEG_INFIX + _flatten_base(base))
+ 
+ 
+-@contextlib.contextmanager
+-def integ_lock(wt: Path, *, wait: bool = True):
+-    """Advisory exclusive lock on an integration worktree's LIFECYCLE (#297 review
+-    round 6); yields whether it was acquired. :func:`fold`'s build (prepare →
+-    apply/commit → push) and the between-waves re-gate hold it for their whole
+-    critical section, and the footprint sweeper tries it non-blocking — without it, a
+-    flow finishing on one base could force-remove the worktree where ANOTHER process
+-    is mid-fold or mid-re-gate, failing that run or invalidating its re-gate result
+-    (`_sweep_quietly` only joins its own lane threads). The ``.lock`` sidecar lives
+-    NEXT TO the worktree (same convention as the lane lock), so it survives worktree
+-    removal and two processes racing over a recreated tree still serialize. Blocking
+-    for users (concurrent folds of the same target serialize instead of clobbering
+-    each other's ``checkout -B``); never raises itself — an unopenable/untakeable
+-    lock yields False and the CALLER decides (#297 review round 7): fold and the
+-    re-gate fail CLOSED with :class:`IntegrationError`, the sweeper leaves the tree
+-    alone."""
+-    from . import worktree  # lazy: keep integrate importable without the lock helpers
+-    try:
+-        fh = wt.with_name(wt.name + ".lock").open("w")
+-    except OSError:
+-        yield False
+-        return
+-    try:
+-        try:
+-            worktree._lock_file(fh, wait=wait)
+-        except OSError:
+-            yield False
+-            return
+-        try:
+-            yield True
+-        finally:
+-            with contextlib.suppress(OSError):
+-                worktree._unlock_file(fh)
+-    finally:
+-        fh.close()
+-
+-
+ def _targeted(patched: list[Path]) -> list[tuple[Path, str, str, str]]:
+     """``(bundle, repo_spec, base, slug)`` for each patched bundle that resolves a usable
+     upstream target; bundles with no target (non-contributing cycles) are dropped."""
+diff --git a/template/src/pdca_harness/publish.py b/template/src/pdca_harness/publish.py
+index c78df91..ea75bdd 100644
+--- a/template/src/pdca_harness/publish.py
++++ b/template/src/pdca_harness/publish.py
+@@ -36,6 +36,11 @@ from . import brief, gates, hold, leaves, merged, progress, state, waves, worktr
+ # below) that would shadow the module name at the #317 call-in.
+ from . import record as record_mod
+ from .config import Config
++# A bundle's target and its checkout are resolved in a module of their own (#1076), so the
++# footprint sweep and the doctor resolve them without loading this module and `leaves`.
++# Each name is bound here too: every `publish.<name>` a caller reads, or a test patches,
++# still resolves.
++from .targets import _checkout_path, _resolve_target, _slugify
+ 
+ COMMIT_MSG = "commit-msg.txt"
+ PR_BODY = "pr-description.md"
+@@ -725,26 +730,6 @@ def _one_open_pr(repo_spec: str, branch: str, owner: str, base: str) -> str:
+ 
+ 
+ # ----------------------------------------------------------------------------
+-def _resolve_target(d: Path) -> tuple[str, str, str]:
+-    """``(repo_spec, base_branch, slug)`` from the brief, e.g.
+-    ``("example-org/example-repo", "main", "fix-the-thing")``.
+-
+-    The target field is commonly written with markdown backticks and/or trailing prose
+-    after the branch; ``brief.repo_target`` isolates the ref on each side of ``@`` so that
+-    style doesn't corrupt the resolved checkout/base (see #25). That parse lives in
+-    ``brief`` — with the other per-field accessors — rather than here (issue #387): the
+-    same value has to reach a bundle-scoped gate command as ``$PDCA_BRIEF_BASE``, and a
+-    second implementation of it is exactly what #235 and #262 were."""
+-    bp = d / "brief.md"
+-    repo_spec, base = brief.repo_target(bp)
+-    slug = brief.field(bp, "slug") or d.name.removeprefix("issue_")
+-    return repo_spec, base, _slugify(slug)
+-
+-
+-def _slugify(s: str) -> str:
+-    return re.sub(r"[^a-z0-9]+", "-", s.strip().lower()).strip("-")
+-
+-
+ def _branch_name(cfg: Config, d: Path, slug: str) -> str:
+     """The PR branch, from ``cfg.fix_branch_pattern`` / ``feature_branch_pattern``.
+     The feature pattern is used when the brief's Kind / disposition marks a feature;
+@@ -756,17 +741,6 @@ def _branch_name(cfg: Config, d: Path, slug: str) -> str:
+     return pattern.format(id=issue_id, slug=slug)
+ 
+ 
+-def _checkout_path(cfg: Config, repo_spec: str) -> Path:
+-    """Local checkout for an upstream ``repo_spec``. A configured ``[publisher.checkouts]``
+-    entry wins (relative paths resolve against the project root); otherwise the sibling
+-    convention ``<root>/../<last-segment>`` (e.g. 'org/foo' → ../foo)."""
+-    mapped = cfg.repo_checkouts.get(repo_spec)
+-    if mapped:
+-        p = Path(mapped)
+-        return (p if p.is_absolute() else cfg.root / p).resolve()
+-    return (cfg.root.parent / repo_spec.split("/")[-1]).resolve()
+-
+-
+ def _publish_record(d: Path) -> dict | None:
+     """The bundle's ``publish.json`` (the recorded PR/branch), or None if absent/unreadable —
+     or if a running ``pdca flow`` holds the bundle (#1127): that run reads no record of it,
+diff --git a/template/src/pdca_harness/sweep.py b/template/src/pdca_harness/sweep.py
+index e1eb17e..c26a49e 100644
+--- a/template/src/pdca_harness/sweep.py
++++ b/template/src/pdca_harness/sweep.py
+@@ -42,7 +42,9 @@ import subprocess
+ import sys
+ from pathlib import Path
+ 
+-from . import hold, integrate, leaves, worktree
++# Only the light layer (#1076): neither `leaves` nor `publish` loads with this module or
++# with `target_checkouts`, so the doctor can count the footprint without them.
++from . import hold, integ_tree, publisher_confine, targets, worktree
+ from .config import Config
+ 
+ MODES = ("clean", "remove", "off")
+@@ -64,7 +66,6 @@ def target_checkouts(cfg: Config, bundles: list[Path] | None = None) -> list[Pat
+     (#297 review). ``bundles=None`` ⇒ every persisted ``issue_*`` bundle, so the manual
+     ``pdca sweep`` and the doctor discover targets without an active flow. Only real
+     git checkouts qualify."""
+-    from . import publish  # lazy: publish imports leaves→worktree; avoid an import cycle
+     if bundles is None:
+         # Archived completed/ bundles (#171) count too (#297 review round 2): an
+         # installation that archived everything still has the worktrees on disk, and
+@@ -74,14 +75,14 @@ def target_checkouts(cfg: Config, bundles: list[Path] | None = None) -> list[Pat
+                          for d in root.glob("issue_*") if d.is_dir())
+     candidates: dict[Path, None] = {}
+     for spec in cfg.repo_checkouts:
+-        candidates.setdefault(publish._checkout_path(cfg, spec), None)
++        candidates.setdefault(targets._checkout_path(cfg, spec), None)
+     for d in bundles:
+         try:
+-            repo_spec, _base, _slug = publish._resolve_target(d)
++            repo_spec, _base, _slug = targets._resolve_target(d)
+         except Exception:  # noqa: BLE001 — resolution is best-effort here
+             continue
+         if repo_spec:
+-            candidates.setdefault(publish._checkout_path(cfg, repo_spec), None)
++            candidates.setdefault(targets._checkout_path(cfg, repo_spec), None)
+     return [p for p in candidates if (p / ".git").exists()]
+ 
+ 
+@@ -97,19 +98,20 @@ def _lane_dirs(primary: Path) -> list[Path]:
+ 
+ def _integ_dirs(primary: Path) -> list[Path]:
+     """The integration worktrees for ``primary`` (``<name>.pdca-integ-<base>``)."""
+-    return sorted(p for p in primary.parent.glob(primary.name + integrate.INTEG_INFIX + "*")
++    return sorted(p for p in primary.parent.glob(primary.name + integ_tree.INTEG_INFIX + "*")
+                   if p.is_dir())
+ 
+ 
+ def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
+-    """The publisher leaf's copies of ``primary`` (``leaves._publisher_copy``), as
+-    (proven orphans, how many a live process still holds, those not provably ours).
++    """The publisher leaf's copies of ``primary``
++    (``publisher_confine._publisher_copy``), as (proven orphans, how many a live process
++    still holds, those not provably ours).
+ 
+     A copy is a standalone clone, not a worktree, so registration cannot vouch for it.
+     The marker file the harness writes into the copy's directory BEFORE it clones, and
+-    removes after everything else (``leaves._remove_publisher_copy``), does: a driver
+-    killed halfway through the clone, or a removal that stopped partway, leaves a marked
+-    directory. An orphan needs that marker AND a creator pid
++    removes after everything else (``publisher_confine._remove_publisher_copy``), does:
++    a driver killed halfway through the clone, or a removal that stopped partway, leaves
++    a marked directory. An orphan needs that marker AND a creator pid
+     (``<name>.pdca-publish-<pid>-*``) that positively no longer exists: a live pid may be
+     another process's publisher session, still citing from it. An EMPTY directory with
+     such a pid counts as marked: the driver died between creating it and writing the
+@@ -117,7 +119,7 @@ def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
+     an empty directory loses nothing. A symlink, a name with no pid (or a number no pid
+     can be), or a non-empty directory with no marker proves nothing, so it is never
+     removed. Files are not trees and are skipped."""
+-    prefix = primary.name + leaves.PUBLISH_COPY_INFIX
++    prefix = primary.name + publisher_confine.PUBLISH_COPY_INFIX
+     named = re.compile(re.escape(prefix) + r"([1-9][0-9]{0,9})-.+")
+     orphans: list[Path] = []
+     unowned: list[Path] = []
+@@ -130,7 +132,7 @@ def _publisher_copies(primary: Path) -> tuple[list[Path], int, list[Path]]:
+         if m is None or p.is_symlink() or int(m.group(1)) > 0x7FFFFFFF:
+             unowned.append(p)
+             continue
+-        marker = p / leaves.PUBLISH_COPY_MARKER
++        marker = p / publisher_confine.PUBLISH_COPY_MARKER
+         try:
+             ours = ((marker.is_file() and not marker.is_symlink())
+                     or not any(p.iterdir()))
+@@ -331,7 +333,7 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
+                 for copy in copies:
+                     # The marker goes last, so whatever a removal that stops partway
+                     # leaves, the next sweep can still prove ours.
+-                    left = leaves._remove_publisher_copy(copy)
++                    left = publisher_confine._remove_publisher_copy(copy)
+                     if left:
+                         lines.append(f"sweep: could not remove all of {copy.name} "
+                                      f"({left}); the next sweep tries again")
+@@ -352,7 +354,7 @@ def sweep(cfg: Config, bundles: list[Path] | None = None, *,
+                                  "holds its integration lock)" if _lock_busy(integ)
+                                  else f"sweep: would remove integration tree {integ.name}")
+                     continue
+-                with integrate.integ_lock(integ, wait=False) as held:
++                with integ_tree.integ_lock(integ, wait=False) as held:
+                     if not held:
+                         lines.append(f"sweep: left {integ.name} (busy — another flow "
+                                      "holds its integration lock)")
+diff --git a/template/src/pdca_harness/integ_tree.py b/template/src/pdca_harness/integ_tree.py
+new file mode 100644
+index 0000000..854da05
+--- /dev/null
++++ b/template/src/pdca_harness/integ_tree.py
+@@ -0,0 +1,57 @@
++"""The integration worktree's name infix and its lifecycle lock (issue #1076, #505 §1).
++
++``integrate`` assembles the integration line in a worktree beside the target checkout
++(``integrate._integ_worktree``) and holds the lock while it does. The footprint sweep finds
++those trees by the infix and takes the same lock before it removes one, and the doctor
++counts them. The two live in a module of their own so that the sweep and the doctor take
++them without loading ``integrate``, which imports ``publish`` (and so ``leaves``) when it
++loads. ``integrate`` imports both back, and ``fold`` and the re-gate look ``integ_lock`` up
++there, so a patch of ``integrate.integ_lock`` still reaches them. This module loads nothing
++of the harness; ``worktree`` is imported only when the lock is taken.
++"""
++
++from __future__ import annotations
++
++import contextlib
++from pathlib import Path
++
++# The harness-owned sibling-dir infix for integration worktrees; single-sourced so the
++# footprint sweeper (issue #297) globs exactly what ``integrate._integ_worktree`` creates.
++INTEG_INFIX = ".pdca-integ-"
++
++
++@contextlib.contextmanager
++def integ_lock(wt: Path, *, wait: bool = True):
++    """Advisory exclusive lock on an integration worktree's LIFECYCLE (#297 review
++    round 6); yields whether it was acquired. :func:`integrate.fold`'s build (prepare →
++    apply/commit → push) and the between-waves re-gate hold it for their whole
++    critical section, and the footprint sweeper tries it non-blocking — without it, a
++    flow finishing on one base could force-remove the worktree where ANOTHER process
++    is mid-fold or mid-re-gate, failing that run or invalidating its re-gate result
++    (`_sweep_quietly` only joins its own lane threads). The ``.lock`` sidecar lives
++    NEXT TO the worktree (same convention as the lane lock), so it survives worktree
++    removal and two processes racing over a recreated tree still serialize. Blocking
++    for users (concurrent folds of the same target serialize instead of clobbering
++    each other's ``checkout -B``); never raises itself — an unopenable/untakeable
++    lock yields False and the CALLER decides (#297 review round 7): fold and the
++    re-gate fail CLOSED with :class:`integrate.IntegrationError`, the sweeper leaves
++    the tree alone."""
++    from . import worktree  # lazy: keep integ_tree importable without the lock helpers
++    try:
++        fh = wt.with_name(wt.name + ".lock").open("w")
++    except OSError:
++        yield False
++        return
++    try:
++        try:
++            worktree._lock_file(fh, wait=wait)
++        except OSError:
++            yield False
++            return
++        try:
++            yield True
++        finally:
++            with contextlib.suppress(OSError):
++                worktree._unlock_file(fh)
++    finally:
++        fh.close()
+diff --git a/template/src/pdca_harness/targets.py b/template/src/pdca_harness/targets.py
+new file mode 100644
+index 0000000..f122367
+--- /dev/null
++++ b/template/src/pdca_harness/targets.py
+@@ -0,0 +1,49 @@
++"""Where a bundle's contribution goes: the repository and base branch its brief names, and
++that repository's checkout on this disk (issue #1076, #505 §1).
++
++``publish`` resolves both for every step it takes, and so do the footprint sweep and the
++doctor, which need nothing else from it. They live in a module of their own so that those
++two can resolve a target without loading ``publish``, which imports ``leaves`` when it
++loads. ``publish`` imports every name back, so each ``publish.<name>`` that a caller reads,
++or a test patches, still resolves. This module loads nothing of the harness but ``brief``
++and ``config``.
++"""
++
++from __future__ import annotations
++
++import re
++from pathlib import Path
++
++from . import brief
++from .config import Config
++
++
++def _resolve_target(d: Path) -> tuple[str, str, str]:
++    """``(repo_spec, base_branch, slug)`` from the brief, e.g.
++    ``("example-org/example-repo", "main", "fix-the-thing")``.
++
++    The target field is commonly written with markdown backticks and/or trailing prose
++    after the branch; ``brief.repo_target`` isolates the ref on each side of ``@`` so that
++    style doesn't corrupt the resolved checkout/base (see #25). That parse lives in
++    ``brief`` — with the other per-field accessors — rather than here (issue #387): the
++    same value has to reach a bundle-scoped gate command as ``$PDCA_BRIEF_BASE``, and a
++    second implementation of it is exactly what #235 and #262 were."""
++    bp = d / "brief.md"
++    repo_spec, base = brief.repo_target(bp)
++    slug = brief.field(bp, "slug") or d.name.removeprefix("issue_")
++    return repo_spec, base, _slugify(slug)
++
++
++def _slugify(s: str) -> str:
++    return re.sub(r"[^a-z0-9]+", "-", s.strip().lower()).strip("-")
++
++
++def _checkout_path(cfg: Config, repo_spec: str) -> Path:
++    """Local checkout for an upstream ``repo_spec``. A configured ``[publisher.checkouts]``
++    entry wins (relative paths resolve against the project root); otherwise the sibling
++    convention ``<root>/../<last-segment>`` (e.g. 'org/foo' → ../foo)."""
++    mapped = cfg.repo_checkouts.get(repo_spec)
++    if mapped:
++        p = Path(mapped)
++        return (p if p.is_absolute() else cfg.root / p).resolve()
++    return (cfg.root.parent / repo_spec.split("/")[-1]).resolve()
+diff --git a/template/tests/test_sweep_import_light.py b/template/tests/test_sweep_import_light.py
+new file mode 100644
+index 0000000..f8bce0c
+--- /dev/null
++++ b/template/tests/test_sweep_import_light.py
+@@ -0,0 +1,166 @@
++"""``sweep`` and doctor's footprint probes stay off the leaf machinery (issue #1076).
++
++``doctor`` imports ``sweep`` lazily "so doctor stays import-light", but importing ``sweep``
++loaded ``leaves`` (11.8k lines) and ``publish``, on three paths:
++
++* directly: ``sweep`` imported ``leaves`` for the publisher copy's name infix, marker and
++  removal, which live in ``publisher_confine`` since #1195;
++* through ``integrate``, for the integration tree's infix and lock: ``integrate`` imports
++  ``publish`` when it loads, and ``publish`` imports ``leaves``;
++* when called: ``sweep.target_checkouts`` imported ``publish`` for its two target helpers,
++  on every call, so both doctor probes loaded it even with no target to resolve.
++
++Each check runs in a fresh interpreter (``sys.executable``) and reads back its
++``sys.modules``, so a module this suite has already loaded cannot hide one, and the child
++is shown to import the package from this checkout, not another copy on the path. The
++fixture is a project whose bundle root holds ONE ``issue_*`` bundle naming a
++``Repo + branch target``; its checkout (found by the sibling convention, with no
++``[publisher.checkouts]``) has a lane and an integration tree beside it. Each probe's
++result shows that it resolved that target, so ``_resolve_target`` and ``_checkout_path``
++ran, and the footprint count shows the integration tree was found by its infix.
++
++Nothing from ``pdca_harness`` is imported in this process, so without the fix each check
++fails an assertion rather than the file failing to import.
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++#: What none of the probes may load: the leaf machinery, and publish, which imports it.
++HEAVY = ("pdca_harness.leaves", "pdca_harness.publish")
++
++#: The modules the light layer was moved into: #1195's, and this issue's two.
++LIGHT = ("pdca_harness.publisher_confine", "pdca_harness.targets", "pdca_harness.integ_tree")
++
++#: Wraps a probe's body in the child: ``ROOT`` is the fixture project (``argv[1]``), and the
++#: last line printed is the package's file, the probe's ``result`` and every loaded
++#: ``pdca_harness`` module.
++_PROLOGUE = ("import json, sys\n"
++             "from pathlib import Path\n"
++             "ROOT = Path(sys.argv[1])\n"
++             "result = None\n")
++_EPILOGUE = ("\nimport pdca_harness\n"
++             "print(json.dumps([pdca_harness.__file__, result,\n"
++             "                  sorted(m for m in sys.modules\n"
++             "                         if m.split('.')[0] == 'pdca_harness')]))\n")
++
++
++class SweepImportLight(unittest.TestCase):
++
++    def setUp(self) -> None:
++        spec = importlib.util.find_spec("pdca_harness")   # found, not imported
++        self.assertIsNotNone(spec)
++        self.assertTrue(spec.submodule_search_locations)
++        self.package = Path(next(iter(spec.submodule_search_locations))).resolve()
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        self.tmp = Path(tmp.name).resolve()
++        self.root = self.tmp / "proj"
++        d = self.root / "results" / "issue_1076"
++        d.mkdir(parents=True)
++        (self.root / "pdca.toml").write_text('[project]\ndefault_branch = "main"\n',
++                                             encoding="utf-8")
++        (d / "brief.md").write_text("- **Slug:** sweep-import-light\n"
++                                    "- **Repo + branch target:** org/checkout @ main\n",
++                                    encoding="utf-8")
++        # <root>/../checkout, the sibling convention, with one lane and one integration
++        # tree beside it.
++        self.checkout = self.tmp / "checkout"
++        (self.checkout / ".git").mkdir(parents=True)
++        (self.tmp / "checkout.pdca-wt").mkdir()
++        (self.tmp / "checkout.pdca-integ-main").mkdir()
++
++    def _child(self, body: str, *args: str) -> tuple[object, list[str]]:
++        """Run ``body`` in a fresh interpreter; return its ``result`` and the
++        ``pdca_harness`` modules loaded when it ended."""
++        # Config.load honours PDCA_* overrides (PDCA_BUNDLE_ROOT moves the bundle root), and
++        # a gate runs this with the driver's set: the child reads the fixture alone.
++        env = {k: v for k, v in os.environ.items() if not k.startswith("PDCA_")}
++        env["PYTHONPATH"] = str(self.package.parent)
++        ran = subprocess.run([sys.executable, "-c", _PROLOGUE + body + _EPILOGUE,
++                              str(self.root), *args],
++                             cwd=self.package.parent, env=env, capture_output=True,
++                             text=True, timeout=120)
++        self.assertEqual(ran.returncode, 0, ran.stderr)
++        package, result, loaded = json.loads(ran.stdout.strip().splitlines()[-1])
++        self.assertEqual(Path(package).resolve().parent, self.package,
++                         "the fresh interpreter imported another copy of the package")
++        return result, loaded
++
++    def _assert_light(self, what: str, loaded: list[str]) -> None:
++        for name in HEAVY:
++            self.assertNotIn(name, loaded, f"{what} loaded {name}: {loaded}")
++
++    def test_importing_sweep_loads_neither_leaves_nor_publish(self) -> None:
++        _result, loaded = self._child("import pdca_harness.sweep\n")
++        self.assertIn("pdca_harness.sweep", loaded)
++        self._assert_light("importing sweep", loaded)
++
++    def test_target_checkouts_resolves_without_publish(self) -> None:
++        result, loaded = self._child(
++            "from pdca_harness import sweep\n"
++            "from pdca_harness.config import Config\n"
++            "result = [str(p) for p in sweep.target_checkouts(Config.load(ROOT))]\n")
++        self.assertEqual(result, [str(self.checkout)],
++                         "the bundle's target was not resolved to its checkout")
++        self._assert_light("sweep.target_checkouts", loaded)
++
++    def test_footprint_counts_load_neither_leaves_nor_publish(self) -> None:
++        result, loaded = self._child(
++            "from pdca_harness import doctor\n"
++            "from pdca_harness.config import Config\n"
++            "result = list(doctor._footprint_counts(Config.load(ROOT)))\n")
++        self.assertEqual(result, [1, 1, 0], "(lanes, integration trees, orphaned overflow)")
++        self._assert_light("doctor._footprint_counts", loaded)
++
++    def test_space_roots_load_neither_leaves_nor_publish(self) -> None:
++        # `dev` is the probe's own default (`p.stat().st_dev`), recorded: the roots it
++        # returns are what a plain call returns, and the paths it was asked about show
++        # the target was resolved (one filesystem here, so the roots alone cannot).
++        result, loaded = self._child(
++            "from pdca_harness import doctor\n"
++            "from pdca_harness.config import Config\n"
++            "asked = []\n"
++            "def dev(p):\n"
++            "    asked.append(str(p))\n"
++            "    return p.stat().st_dev\n"
++            "roots = doctor._space_roots(Config.load(ROOT), dev=dev)\n"
++            "result = [asked, [str(p) for p in roots]]\n")
++        asked, roots = result
++        self.assertEqual(asked, [str(self.root), str(self.checkout.parent)])
++        self.assertEqual(roots, [str(self.root)])
++        self._assert_light("doctor._space_roots", loaded)
++
++    def test_the_light_modules_load_neither_leaves_nor_publish(self) -> None:
++        for module in LIGHT:
++            with self.subTest(module=module):
++                _result, loaded = self._child("import importlib\n"
++                                              "importlib.import_module(sys.argv[2])\n",
++                                              module)
++                self.assertIn(module, loaded)
++                self._assert_light(f"importing {module}", loaded)
++
++    def test_the_old_homes_bind_the_moved_objects(self) -> None:
++        """``integrate`` and ``publish`` re-bind what moved, never a copy of it, so a patch
++        of ``integrate.integ_lock`` still reaches ``fold`` and every ``publish.<name>``
++        caller gets the moved code."""
++        result, _loaded = self._child(
++            "from pdca_harness import integ_tree, integrate, publish, targets\n"
++            "result = {f'integrate.{n}': getattr(integrate, n) is getattr(integ_tree, n)\n"
++            "          for n in ('INTEG_INFIX', 'integ_lock')}\n"
++            "result.update({f'publish.{n}': getattr(publish, n) is getattr(targets, n)\n"
++            "               for n in ('_checkout_path', '_resolve_target', '_slugify')})\n")
++        self.assertEqual(result, dict.fromkeys(result, True))
++        self.assertEqual(len(result), 5)
++
++
++if __name__ == "__main__":
++    unittest.main()
