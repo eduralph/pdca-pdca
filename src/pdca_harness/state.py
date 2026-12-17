@@ -251,6 +251,7 @@ EVIDENCE_OWNERS: dict[str, str] = {
     "build.memory.jsonl": OWNER_DRIVER,
     "auto-iterate.json": OWNER_DRIVER,
     "loop-telemetry.json": OWNER_DRIVER,
+    "usage.jsonl": OWNER_DRIVER,  # token usage per attempt (usage.USAGE_LOG)
     "deferred-findings.json": OWNER_DRIVER,
     "sizing.json": OWNER_DRIVER,
     "stack-base": OWNER_DRIVER,
