@@ -2873,3 +2873,179 @@ Open Act items (owner: the human; revisit at the next review):
 - #1066 (once #1122 merges): no bundle's T3 row cites the publisher `PATH` assertion.
 - #1117: no reviewer T3 row cites `test_leaf_sandbox_install`.
 - #636 / #1095: `publish.json` carries follow-up issue numbers and Act files none by hand.
+
+# Act review — 2026-12-13 — cycles considered: issue_1040, issue_1138, issue_1139, issue_1148, issue_1149
+
+Twenty-fifth Act review. Five bundles, all `merged-wider`. PRs on eduralph/pdca-harness:
+1040 → #1147 (merged), 1138 → #1153 (merged), 1139 → #1154 (merged), 1148 → #1178 (draft),
+1149 → #1179 (draft). The index lists 188 bundles; the other 183 were handled at earlier
+reviews. **No process delta.** Three issues filed upstream and one comment.
+
+## What the cycles' records exposed
+
+- **#1066 worked.** #1122 is merged, and none of the 5 bundles cites the publisher `PATH`
+  assertion. That open item from 2026-12-10 is closed.
+- **No codex reviewer failure this wave.** None of the bundles has a `*.error.log`. The open
+  item "re-open the reviewer family question (`pdca.toml:352`)" did not trigger.
+- **The plan advisory can't check a brief's C4 red-leg argument when the argument depends on
+  this instance's `engine/scripts/run-verify.sh` (1138, 1139).** Both briefs base Falsifiability
+  on the instance gate's PROD/TESTS classification and its red-leg `--exclude`. The plan
+  reviewer sees only `$PDCA_TARGET`, where that file is the 94-line template skeleton
+  (`template/engine/scripts/run-verify.sh:91-94`, `exit 1`). Both reviews raised it as
+  NEEDS-HUMAN, and the human judged the red leg by hand at sign-off. What the leaf can read is
+  set by the harness, so this was filed upstream as #1180 (below).
+- **1148's size backstop fired on a 2 KB patch.** The sizer scored it "ok" (0). It took 4
+  rounds because of a C3 scope dispute: Do added a render test the brief had excluded. Size
+  was not the cause, so the "split" advice was wrong. #719, #1151 and #1152 already cover
+  this; 1148 was added as evidence on #719.
+- **Sign-off follow-ups are still not filed at publish (sixth review in a row).** No
+  `publish.json` has a follow-up field, and #1095 is still OPEN. This time the human had
+  already filed the 1040 and 1138 follow-ups (#1175, #1157–#1173). Act filed the two 1149
+  follow-ups.
+- **Rounds to pass:** 1138: 0, 1139: 1, 1149: 2, 1040: 3, 1148: 4. Median 2
+  (2026-12-10: 3). 1040 was sized "oversized" (score 6) and was 142 KB, a correct estimate.
+- **Expected repeats, no action:** T5 / C1 prior-art rows (#575), fitness-to-purpose rows
+  (only the human decides these), plan-advisory benefit lines (3–9 findings, every brief
+  revised), and 1148's docs-only C4 "unverifiable" row (by design). `test_leaf_sandbox_install`
+  (#1117) still appears in 1040, 1138 and 1149, but the reviewer now marks it as a baseline
+  host fault with T3 PASS, so it no longer produces a false failure. Still noise until #1117
+  lands.
+
+## Process deltas
+
+None, agreed with the human. A local planner-skill delta for item 3 was considered and not
+taken: the gap is in the harness's leaf inputs, so it was routed upstream.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness, all on Milestone 0.61.0:
+
+- 1138 / 1139: the plan advisory can't check a C4 red-leg argument that depends on the
+  instance's `run-verify.sh` → https://github.com/eduralph/pdca-harness/issues/1180
+- 1149: doctor's secret-guard hints still insert the raw git-directory path
+  (`doctor.py:870`) → https://github.com/eduralph/pdca-harness/issues/1181
+- 1149: doctor doesn't check a reference `core.hooksPath` that has an embedded newline,
+  which guard v11 refuses → https://github.com/eduralph/pdca-harness/issues/1182
+- 1148 added as evidence on #719:
+  https://github.com/eduralph/pdca-harness/issues/719#issuecomment-7674983924
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **918: confirm a clean full T3 run on the publish host.** #1122 has now merged, so this can
+  be done.
+- **Codex reviewer:** if a reviewer fails with no verdict before #1126 lands, re-open the
+  family question (`pdca.toml:352`).
+- Carried from earlier reviews, unchanged: the empty `pr_url` in 893 / 894; instance #123 /
+  #124; the design item #1118.
+- Carried, open upstream, no new filing: #575, #636, #719, #761, #1093–#1095, #1105, #1117,
+  #1126–#1130, #1132.
+
+## How effectiveness will be judged
+
+- #1180: no plan-advisory NEEDS-HUMAN row says the instance's `run-verify.sh` is missing from
+  the target.
+- #1117: no reviewer T3 row cites `test_leaf_sandbox_install`.
+- #636 / #1095: `publish.json` carries follow-up issue numbers, and neither Act nor the human
+  files any by hand.
+- #719: the size backstop does not fire on a small patch whose rounds come from scope
+  disputes.
+
+# Act review — 2026-12-15 — cycles considered: issue_1043, issue_1059, issue_1076, issue_1118, issue_1127, issue_1181, issue_1182, issue_1195, issue_1196, issue_1197, issue_1200, issue_1201
+
+Twenty-sixth Act review (held 2026-12-17 against the index frozen 2026-12-15). Twelve
+bundles, all `merged-wider`. Two are split closes with no patch: 1059 and 1118. PRs on
+eduralph/pdca-harness: 1043 → #1192 (merged), 1127 → #1187 (merged), 1181 → #1188
+(merged), 1182 → #1189 (merged), 1076 → #1204 (draft), 1195 → #1203 (open), 1196 → #1205
+(open), 1197 → #1208 (draft), 1200 → #1206 (open), 1201 → #1209 (draft). The index lists
+200 bundles; the other 188 were handled at earlier reviews. **No process delta.** Seven
+issues filed upstream and one comment.
+
+## What the cycles' records exposed
+
+- **The size backstop flags patches that only move code (1196, 1197).** Both are verbatim
+  moves out of `leaves.py`: 1196 moves 1,336 lines (180 KB) and 1197 is 230 KB. Both
+  passed in 0 rounds, yet each raised "behaving oversized → iterate-plan" in §6, and the
+  human accepted it anyway. 1043 shows the backstop working as intended: estimated
+  oversized (score 6), 147 KB, 4 rounds. The human said this is already known upstream
+  under #719, so no new filing.
+- **The same boundary test was hand-written three times (1195, 1196, 1197).** Each child
+  of the #1059 / #505 `leaves.py` split wrote its own "never imports `leaves`" check.
+  1197's adversary showed that the copy misses 6 of 7 lazy-import forms. It also showed
+  that `do_safety` and `publisher_confine` still reach `leaves` at run time through
+  `publish`. Both points were filed upstream (below).
+- **Sign-off follow-ups are still not filed at publish (seventh review in a row).** No
+  `publish.json` has a follow-up field, and #1095 is still OPEN. Only 1127's P2
+  (`_never_lands`) was filed by hand (#1191). Act filed the rest: two from 1195 and 1197,
+  two P2 items from 1182, and a P3 roll-up covering 1043, 1127, 1182 and 1196. Evidence
+  was added to #1095.
+- **Rounds to pass:** 1076: 0, 1182: 0, 1196: 0, 1197: 0, 1181: 1, 1127: 2, 1195: 2,
+  1200: 2, 1043: 4, 1201: 5. Median 1.5 (2026-12-13: 2). 1201's 5 rounds were spent on a
+  design proposal, which #1202 (bound the design depth / P0–P1 cutoff) already covers.
+- **Expected repeats, no action:**
+  - T5 / C1 prior-art rows (#575).
+  - Fitness-to-purpose rows (only the human decides these).
+  - Plan-advisory benefit lines (3–11 findings, every brief revised).
+  - Docs-only C4 "unverifiable" rows (1200, 1201; by design).
+  - Split-close confirmations (1059, 1118; by design).
+  - 1076's C5 "no import of `pdca_harness`" row. The test checks imports in a fresh
+    interpreter, so this static row is noise.
+  - No codex reviewer failures and no `*.error.log` this wave.
+  - The publisher `PATH` assertion (#1066) did not recur.
+
+## Process deltas
+
+None, agreed with the human. Every finding comes from harness machinery (the size signal,
+the boundary tests, the publish leaf's follow-up filing), and all of that is upstream's.
+None of it is this instance's config.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness:
+
+- 1195 / 1196 / 1197: one shared import-graph check (`_reaches`) for the #1059 extracted
+  modules, replacing the hand-written audits that miss lazy imports (P3) →
+  https://github.com/eduralph/pdca-harness/issues/1210
+- 1195 / 1197: `publisher_confine` and `do_safety` reach `leaves` at run time through
+  `publish`. Fix: move `_resolve_target` / `_checkout_path` to a low-level module (P2) →
+  https://github.com/eduralph/pdca-harness/issues/1211
+- 1182: doctor reads the reference `core.hooksPath` lossily (`_git_raw(...).strip()`,
+  `text=True`), which may give a false OK on a trailing space or CR. Repro first (P2) →
+  https://github.com/eduralph/pdca-harness/issues/1212
+- 1182: doctor copies the guard's core.hooksPath rules by hand. Add a guard check-only
+  mode or a parity test, and cover "set but cannot be read" (P2) →
+  https://github.com/eduralph/pdca-harness/issues/1213
+- 1043 / 1127 / 1182 / 1196: roll-up of 7 P3 sign-off follow-ups →
+  https://github.com/eduralph/pdca-harness/issues/1214
+- Evidence for #1095 (seventh review with follow-ups unfiled at publish):
+  https://github.com/eduralph/pdca-harness/issues/1095#issuecomment-7802370852
+- 1200: proposal 0009's graduation criterion (`:403`) can't be met on the operator happy
+  path (P1). Also: trim the length, fix the `:499` citation, and update the #1200 issue
+  body to the scope after the re-plan →
+  https://github.com/eduralph/pdca-harness/issues/1215
+- 1201: proposal 0010's `pdca` resolution check holds only when the migration runs, so a
+  stale `.venv/<cli_name>` launcher can be hit later (P2). Also: add the second-refusal
+  graduation fixture (P3) → https://github.com/eduralph/pdca-harness/issues/1216
+- Not filed: 1196's "the size signal should discount moved lines". The human confirmed it
+  is already known upstream (#719).
+
+Open Act items (owner: the human; revisit at the next review):
+
+- Carried from earlier reviews, unchanged:
+  - 918: confirm a clean full T3 run on the publish host.
+  - Codex reviewer family question (`pdca.toml:352`), if a reviewer fails before #1126
+    lands.
+  - The empty `pr_url` in 893 / 894.
+  - Instance #123 / #124.
+  - The design item #1118, now proceeding as proposals 0009 / 0010.
+- Carried, open upstream, no new filing: #575, #636, #719, #761, #1093–#1095, #1105,
+  #1117, #1126–#1130, #1132, #1180, #1191.
+
+## How effectiveness will be judged
+
+- #719: the size backstop does not fire on a verbatim-move patch that passes in 0 rounds.
+- #1210 / #1211: later #1059 extraction children reuse the shared boundary check, and no
+  adversary finds a lazy or run-time path to `leaves`.
+- #1095: `publish.json` carries follow-up issue numbers, and neither Act nor the human
+  files any by hand.
+- #1180: no plan-advisory NEEDS-HUMAN row says the instance's `run-verify.sh` is missing
+  from the target.
