@@ -1,0 +1,467 @@
+diff --git a/docs/design/proposals/README.md b/docs/design/proposals/README.md
+index 51d4e16..d7d08d4 100644
+--- a/docs/design/proposals/README.md
++++ b/docs/design/proposals/README.md
+@@ -25,6 +25,7 @@ is filed here as a proposal; its acceptance produces an ADR.
+ | [0005](draft/0005-disposable-job-vm.md) | Bug-track jobs run in disposable job VMs on a dedicated host | draft | [#969](https://github.com/eduralph/pdca-harness/issues/969) |
+ | [0006](draft/0006-least-privilege-agent-identity.md) | Least-privilege identity for the agents | draft | [#960](https://github.com/eduralph/pdca-harness/issues/960) |
+ | [0007](accepted/0007-moving-main-base-policy.md) | Base policy for a moving `main`: pin per bundle, catch up at publish and fold | accepted 2026-12-05 | [#1049](https://github.com/eduralph/pdca-harness/issues/1049); ADR-0023; steps [#946](https://github.com/eduralph/pdca-harness/issues/946), [#947](https://github.com/eduralph/pdca-harness/issues/947), [#948](https://github.com/eduralph/pdca-harness/issues/948), [#949](https://github.com/eduralph/pdca-harness/issues/949), [#765](https://github.com/eduralph/pdca-harness/issues/765), [#1048](https://github.com/eduralph/pdca-harness/issues/1048) |
++| [0008](draft/0008-installable-package.md) | pdca-harness as an installable package, with Copier rendering as an explicit eject | draft | [#1118](https://github.com/eduralph/pdca-harness/issues/1118) |
+ 
+ ## Decisions taken at acceptance
+ 
+diff --git a/docs/design/proposals/draft/0008-installable-package.md b/docs/design/proposals/draft/0008-installable-package.md
+new file mode 100644
+index 0000000..1fdf801
+--- /dev/null
++++ b/docs/design/proposals/draft/0008-installable-package.md
+@@ -0,0 +1,449 @@
++---
++created: 15.12.2026 01:35
++type: proposal
++status: draft
++author: Eduard Ralph
++tracking-issue: https://github.com/eduralph/pdca-harness/issues/1118
++tags:
++  - proposal
++  - distribution
++  - packaging
++---
++# Proposal: pdca-harness as an installable package, with Copier rendering as an explicit eject
++
++> Enhancement proposals (KEP/RFC-style) are how larger changes and milestone plans are
++> proposed. Move this file from `draft/` to `accepted/` when accepted; an accepted proposal
++> is never edited — a later proposal supersedes it, recorded in `../proposals/README.md`.
++> If a decision is foundational rather than a change, it may instead warrant an ADR.
++
++## Motivation
++
++Today pdca-harness is a Copier template. A project renders it once, and later releases
++arrive with `copier update`; the driver source is rendered into each instance under `src/`
++([ADR-0007](../../adr/0007-copier-template-distribution.md),
++`docs/design/adr/0007-copier-template-distribution.md:19-22`). So every harness fix reaches
++an instance only when that instance runs `copier update`. Until then a rendered instance
++runs whatever release it last rendered. An Act item about the harness cannot be judged in
++an instance until the release that carries its fix has been rendered in.
++
++The line Act already draws when it routes a delta is close to a package/config split: harness
++machinery (`src/pdca_harness/**`, the agents, the `pdca.toml` schema, `CLAUDE.md`) goes
++upstream, and an instance's own config values stay in the instance. The machinery is also
++large. The driver is 45,944 lines of Python across `template/src/pdca_harness/*.py`, and
++`template/src/pdca_harness/leaves.py` alone is 11,797 lines (#1059, being split in
++#1195–#1197). A `copier update` diff of that code is hard to review, and anything an
++instance edits inside a rendered file "is overwritten or conflicts on the next
++`copier update`" (`docs/design/adr/0007-copier-template-distribution.md:26-28`).
++
++The proposal: distribute pdca-harness as a PyPI package by default. An instance installs it,
++and `pdca init` / `pdca sync` write the few files that must live in the instance. Copier
++rendering stays available as an explicit eject for an instance that needs to change the
++machinery itself. Once accepted, this supersedes ADR-0007 in part (its "distribution is a
++Copier template" becomes "distribution is a package; the Copier template is the eject"). The
++superseding ADR is written at acceptance under
++[ADR-0019](../../adr/0019-supersession.md), with `supersedes: 0007` in its frontmatter
++(`docs/design/adr/0019-supersession.md:21-33`). This draft reverses nothing by itself.
++
++## Design
++
++The seven sections below settle the seven points #1118 lists, in its order. Where a point
++is not settled here it is named in [Open questions](#open-questions) with its options.
++
++Three constraints hold throughout:
++
++- **ADR-0008, stdlib only.** The driver keeps `dependencies = []` and
++  `requires-python = ">=3.11"` (`docs/design/adr/0008-stdlib-only-python.md:19-20`,
++  `template/pyproject.toml.jinja:10,14`). The package adds no runtime dependency, and
++  `pdca init` / `pdca sync` cannot run Jinja.
++- **ADR-0016, instances are not pinned.** "Instances are not pinned to an older template
++  version during the migration" (`docs/design/adr/0016-strangler-migration.md:27`). Section 5
++  says how an installed version squares with that.
++- **ADR-0018, proposal process.** This is a draft; acceptance moves it to `accepted/` and
++  produces an ADR (`docs/design/adr/0018-proposal-and-spec-process.md:36-38`,
++  `docs/design/proposals/README.md:15`).
++
++### 1. Extension points: what becomes config, a hook or an overlay
++
++These are the places an instance adapts the harness. Each gets a supported home that a
++package upgrade does not overwrite.
++
++| Adaptation | Today | In the package model |
++|---|---|---|
++| Vendor profiles | Data in `pdca_harness.families`, overridable per instance by a `pdca.toml` table `[families.<name>]` (`template/src/pdca_harness/families.py:16,162`) | Unchanged: already config. |
++| Role bodies | `template/agents/*.md.jinja`, rendered to `agents/<name>.md`; the driver reads `cfg.root / "agents" / f"{leaf.agent}.md"` (`template/src/pdca_harness/leaves.py:150-155`) | **Overlay.** The package ships the default bodies. The lookup becomes instance first (`agents/<name>.md` if present), package second. An instance that keeps no `agents/` directory gets the shipped bodies. |
++| Task prompts (#1058, open) | Not overridable without changing the driver; #1058 addresses that | **Overlay**, by the same rule as role bodies, once #1058 moves them into files. |
++| Gate scripts | `template/engine/scripts/` (`run-verify.sh`), filled in by the instance; `pdca.toml [gates]` names them (`template/pdca.toml.jinja:1192`) | **Instance-owned.** `pdca init` writes the skeleton once; `pdca sync` never touches `engine/`. |
++| Bundle templates | `template/templates/*.tpl`, found through `[paths] templates_dir` (`template/src/pdca_harness/config.py:903`) | **Overlay**: instance `templates_dir` first, package second. |
++| Toolchain bootstrap | `scripts/bootstrap-tools.d/*.sh`, an instance-owned drop-in dir (`template/scripts/bootstrap-tools.sh:12,257-261`) | Unchanged: instance-owned hook. |
++
++**What still forces an eject.** A change to driver control flow, to the state machine, to a
++gate's or guard's code (`builder_guard.py`), or to anything in `src/pdca_harness/` that is
++not one of the points above. Migration step 5 adds a `pdca_ext/` boundary for instance
++behaviour (`docs/design/adr/0007-copier-template-distribution.md:29-30`, ADR-0013, #714);
++when it lands, the policies it covers stop forcing an eject. Until then an instance that
++patches the driver ejects, as wyrd-pdca effectively does today
++(`docs/design/architecture/07-deployment-view.md:37-39`).
++
++### 2. Files that live in the instance; `pdca init`, `pdca sync` and the drift check
++
++#### Classification
++
++Every top-level entry of `git ls-tree HEAD template/` on this proposal's base (`3192c44`),
++plus every entry under `.claude/`, `scripts/` and `docs/`, falls into one of five classes:
++
++- **sync** — package-owned; `pdca init` writes it and `pdca sync` rewrites it to match the
++  installed version. The instance does not edit it; it overrides through an overlay instead.
++- **package** — shipped inside the wheel and used from there; not written into the instance.
++- **instance** — written once by `pdca init` from a skeleton, then the instance's own file.
++  `pdca sync` never touches it.
++- **merge** — both own part of it. `pdca sync` updates only the package's part (section 3).
++- **dropped** — no longer exists in a packaged instance.
++
++| Entry (under `template/`) | Class | Notes |
++|---|---|---|
++| `.claude/agents/*.md.jinja` (11 wrappers) | sync | Claude frontmatter plus the role body (`template/.claude/agents/builder.md.jinja:25`). With an instance overlay in `agents/`, `pdca sync` writes the wrapper around the overlay body. |
++| `.claude/commands/handoff.md.jinja` | sync | |
++| `.claude/hooks/builder_guard.py` | sync | Written only when the merge guard is on (`copier.yml:34`). The driver already seeds its own copy into the Do output directory (`template/.claude/agents/builder.md.jinja:16-21`). |
++| `.claude/hooks/handoff_guard.py` | sync | |
++| `.claude/settings.json` | merge | Package defaults (sandbox, permission allowlist) plus the instance's additions. |
++| `.github/workflows/check-gates.yml.jinja` | sync | Written only when the CI workflow is on (`copier.yml:33`). |
++| `.gitignore.jinja` | merge | `pdca sync` adds missing package lines; it never removes an instance line. |
++| `.pre-commit-config.yaml` | instance | |
++| `.secret-guard/` (`activate.sh`) | sync | |
++| `AGENTS.md.jinja` | merge | A delimited, package-owned block plus the instance's text. |
++| `CLAUDE.md.jinja` | merge | As `AGENTS.md`. |
++| `CONTRIBUTING.md.jinja` | instance | |
++| `DCO` | instance | The instance's contribution policy. |
++| `LICENSE` | instance | The instance's licence (see section 7). |
++| `Makefile` | dropped | Its targets become `pdca` subcommands (`pdca sandbox-install`, `pdca bootstrap`). `pdca init --with-makefile` may write a thin wrapper as an instance file. |
++| `NOTICE.jinja` | instance | |
++| `PCDA/` | sync | The reference model; roles and `CLAUDE.md` read it by path. |
++| `README.md.jinja` | instance | |
++| `agents/` | package | Default role bodies, with an instance overlay (section 1). |
++| `docs/INTEGRATION.md.jinja` | instance | The instance's concretizations. |
++| `docs/fork-discipline.md.jinja` | sync | |
++| `docs/principles.md.jinja` | sync | |
++| `engine/` (`README.md.jinja`, `scripts/run-verify.sh`) | instance | Gate scripts (section 1). |
++| `examples/toy` | package | The offline rehearsal fixture; `pdca rehearse` runs it from the wheel. |
++| `pdca.toml.jinja` | merge | Instance values plus a package-owned schema (section 3). |
++| `process/` (`act-log.md.jinja`) | instance | |
++| `pyproject.toml.jinja` | dropped | The instance no longer builds a package of its own. |
++| `scripts/bootstrap-tools.sh` | package | Run as `pdca bootstrap`. `scripts/bootstrap-tools.d/` stays instance-owned. |
++| `scripts/checks/test_exercises_production.py` | package | |
++| `scripts/install-leaf-sandbox.sh` | package | Run as `pdca sandbox-install` (section 4). |
++| `scripts/install.ps1` | dropped | Replaced by `pip install` plus `pdca init` on Windows. |
++| `scripts/size-calibrate` | package | Run as `pdca size-calibrate`. |
++| `src/` (`pdca_harness/`) | package | The wheel itself. |
++| `templates/` | package | Default bundle templates, with an instance overlay (section 1). |
++| `tests/` (the offline driver suite) | dropped | It runs upstream against every release (section 5) instead of in every instance's CI (`docs/design/architecture/07-deployment-view.md:45`). An instance keeps its own tests. |
++| `{{ _copier_conf.answers_file }}.jinja` | dropped | Replaced by the sync manifest below; the answers that still matter move into `pdca.toml`. |
++
++#### Parameterization without Jinja
++
++The instance files are Jinja templates today. The 11 `.claude/agents/*.md.jinja` wrappers use
++`{{ project_name }}` and `{% if ship_merge_guard %}`
++(`template/.claude/agents/builder.md.jinja:4,10`) and pull the body in with
++`{% include "template/agents/…" %}` (`:25`); `{{ cli_name }}` appears in 15 files under
++`template/`. A stdlib-only `pdca init` / `pdca sync` cannot render them.
++
++**Decision: runtime config lookup, plus a one-time re-templating pass.**
++
++- Values become config, not render-time text. `project_name`, `cli_name` and the tracker
++  answers are read from `pdca.toml [project]` when a leaf is launched. The driver already
++  assembles role prompts at launch (`template/src/pdca_harness/leaves.py:150-155`), so it
++  substitutes them there.
++- The package-owned sources are re-templated once, from Jinja to `string.Template`
++  (`$project_name`) for the few values a written file must carry, such as the `description:`
++  of a `.claude/agents/` wrapper.
++- Conditionals (`ship_merge_guard`, `ship_ci_workflow`) become Python decisions in
++  `pdca init` / `pdca sync` that read `pdca.toml`: whether to write a file, and which of two
++  shipped variants to write. `{% include %}` becomes a concatenation of the wrapper and the
++  body.
++
++This leaves two sources: the package's `string.Template` files and the Copier template's
++Jinja files, which the eject still needs. A root-suite test renders both from the same
++answers and fails on any difference. Whether to keep both, or generate one from the other at
++release time, is an open question.
++
++#### `pdca sync` and the drift check in `doctor`
++
++`pdca init` and `pdca sync` record what they wrote in a manifest at the instance root
++(`.pdca/manifest.json`): the installed package version and the SHA-256 of every **sync**
++file and of the package block of every **merge** file. `pdca sync --check` writes nothing
++and exits non-zero on any difference. Today `doctor` has no such check; it checks the
++external tools (`docs/design/adr/0008-stdlib-only-python.md:21-22`). The new `doctor` row
++`harness-sync` reports:
++
++- **stale**: the manifest version is not the installed version. Run `pdca sync`.
++- **edited**: a sync file's bytes differ from the manifest. The fix is to move the change
++  into an overlay; `pdca sync` refuses to overwrite it without `--force`.
++- **missing**: a sync file the configuration calls for is absent.
++
++### 3. `pdca.toml` schema migration
++
++**Decision: a versioned schema with a migration command.** Strict backwards compatibility
++alone is ruled out: `template/pdca.toml.jinja` is 1,280 lines of keys and comments, and keys are renamed and moved
++between releases, so "never rename" would freeze the config's shape.
++
++- `pdca.toml [project]` gains `schema = N`. The installed package declares the schema range
++  it reads. `doctor` and every driver command refuse a file outside that range and name the
++  command that fixes it.
++- `pdca migrate` moves a file from schema N to N+1, one step at a time. It prints the change
++  as a unified diff (`difflib`) and writes only with `--write`. `tomllib` reads TOML but
++  cannot write it, so a migration step is a text edit of named keys, which keeps the
++  instance's comments and layout.
++- A release that changes the schema keeps reading the previous schema for one minor
++  version, with a warning, so an instance can upgrade the package and migrate later.
++
++**What replaces Copier's three-way merge.** Most of what Copier merged today no longer
++needs a merge: **sync** files are not edited in the instance (they use overlays), and
++**instance** files are never touched by an upgrade. For the **merge** class, the package
++owns a delimited part (a marked block in `AGENTS.md` / `CLAUDE.md`, the missing lines of
++`.gitignore`, the default keys of `.claude/settings.json`) and `pdca sync` rewrites only that
++part. `pdca.toml` is changed only by `pdca migrate`, never by `pdca sync`.
++
++### 4. Confinement of the installed package
++
++Today the driver is source inside the instance, so it shares the instance's write
++protection. An installed package lives in a Python environment, and a leaf that could write
++there could change the driver that judges it.
++
++**Decision.** The installed package directory must never fall inside a leaf's write roots,
++and `doctor` checks it:
++
++- the new `doctor` row `package-confinement` resolves `pdca_harness.__file__` (symbolic links
++  followed) and fails if it is inside the instance root, a bundle root, a worktree, a Do
++  output directory or a temporary directory that a leaf may write;
++- it fails if the package directory or any file in it is writable by the user the leaves run
++  as, unless that is the operator's own user on a single-user host, which it reports as a
++  warning;
++- the recommended install is a virtual environment outside the instance (or `pipx`), which
++  `pdca init` prints.
++
++This mirrors the root-owned copy that `scripts/install-leaf-sandbox.sh` already makes for
++`bwrap`: a copy that is root-owned, not group or other writable, not a symbolic link, and
++checked by the driver before use (`template/scripts/install-leaf-sandbox.sh:9-14`). It is in
++the spirit of #1079 (open). A Do leaf launched while `package-confinement` fails is refused (fail closed), as Do already
++refuses to launch the builder on a host where its sandbox cannot start
++(`template/pdca.toml.jinja:581-582`).
++
++### 5. Support shape and test matrix
++
++**Package by default, eject explicitly.** `pdca init` is the default way to start an
++instance. `pdca eject` writes the Copier answers file for the installed version and prints
++the `copier copy --vcs-ref vX.Y.Z` command; from there the instance is a rendered instance as
++today. **An ejected instance keeps an update path: `copier update`**, exactly as documented
++today (`docs/10-upgrading-an-instance.md:95-101`). The Copier template stays maintained for
++as long as the eject exists. An ejected instance can return to the package with the
++migration in section 6.
++
++**Test matrix.** Today's suites stay
++(`docs/design/architecture/07-deployment-view.md:41-52`): the offline driver suite, the root
++template suite (render plus `copier update` from the prior release, #342/#495,
++`tests/test_update_compat.py`, run by `.github/workflows/render-check.yml`) and the workflow
++rules. Beside them, a new package suite runs in CI on every pull request:
++
++- **build**: build the sdist and wheel; check the wheel lists every package-class file from
++  section 2;
++- **fresh install**: install the wheel into a new virtual environment, `pdca init` a
++  temporary repository, run `pdca doctor` and the offline rehearsal;
++- **upgrade compatibility**: install the previous release from the same line, `pdca init`,
++  upgrade to the built wheel, run `pdca migrate --write` and `pdca sync`, and require
++  `pdca sync --check` and `doctor` clean, the package counterpart of
++  `tests/test_update_compat.py`;
++- **equivalence**: the render-versus-`pdca init` comparison from section 2.
++
++### 6. Migration of rendered instances
++
++A rendered instance moves with `pdca init --from-rendered`, run in the instance:
++
++1. It reads the Copier answers file and writes the answers that still matter into
++   `pdca.toml [project]`.
++2. For every **sync** and **package** file, it compares the instance's bytes with what the
++   rendered release (the answers file's `_commit`) produced. A file that matches is replaced
++   or removed. A file that differs is reported as a local change, and the run stops until
++   each one is moved into an overlay or the instance chooses to stay ejected.
++3. It removes `src/`, `pyproject.toml` and the other **dropped** entries, writes the
++   manifest, and prints the install command for the release it targets.
++
++Every check runs before the first write, so a run that stops leaves the instance as it
++found it.
++
++pdca-pdca migrates first: it develops the harness, so it is where a regression in the
++package path is found earliest. wyrd-pdca stays rendered by choice; it carries local patches
++to `src/` (`docs/design/architecture/07-deployment-view.md:37-39`), which is exactly the eject
++case. The other known instances (`docs/design/architecture/07-deployment-view.md:29-30`)
++choose for themselves. No instance is forced to move.
++
++### 7. PyPI distribution
++
++**Names.** The distribution is `pdca-harness`; the import name stays `pdca_harness`.
++`pdca-harness`, `pdca_harness` and `pdca` all returned 404 from the PyPI JSON API on
++2026-12-15, so none is registered yet. Registering the name is part of the first release
++slice, not of this proposal. Instances build `{{ project_slug }}-pdca-harness` today
++(`template/pyproject.toml.jinja:6`); a packaged instance builds nothing and installs
++`pdca-harness`.
++
++**Console script and `cli_name`.** `{{ cli_name }} = "pdca_harness.cli:main"`
++(`template/pyproject.toml.jinja:17`) makes the command name a Copier answer, defaulting to
++`pdca` and namespaced per instance when one host runs several (`copier.yml:94-97`). One wheel
++has one entry point, so the wheel ships `pdca`. The driver finds its instance from the
++working directory, and `pdca init` can write a one-line shim, `<cli_name>`, into the
++instance's virtual environment that runs `pdca` for that instance, so existing commands and
++scripts keep working.
++
++**`project_license`.** `license = "{{ project_license }}"` (`template/pyproject.toml.jinja:9`)
++licenses the instance's package. The wheel is the harness's own code and carries the
++harness's licence, Apache-2.0
++(`docs/design/adr/0002-apache-2-and-dco.md:21`). `project_license` stays an instance answer: it
++goes into the instance's `NOTICE` and `LICENSE`, which are **instance** files.
++
++**Version source.** `version = "0.1.0"` is static today (`template/pyproject.toml.jinja:7`),
++as is `__version__ = "0.1.0"` (`template/src/pdca_harness/__init__.py:9`). **Decision: the
++version is written into the release commit.** The release step sets both to the tag's
++version, and the release workflow refuses to publish when they do not match the tag. A
++version derived from the tag at build time would need a build-time plugin
++(`setuptools-scm` or similar). ADR-0008 governs the driver's runtime dependencies, and the
++docs tooling already keeps its own pinned packages outside the driver
++(`docs/design/adr/0008-stdlib-only-python.md:29-30`), so a build-time plugin is not ruled
++out. But it adds a supply-chain input to every release for what one checked line in the
++release commit already gives.
++
++**Version mapping.** `vX.Y.Z` publishes `X.Y.Z`. A candidate `vX.Y.0-rcN` publishes
++`X.Y.0rcN`, a PEP 440 pre-release, so a plain `pip install` or `pip install -U` never picks
++a candidate. That matches how `copier update` skips candidates unless asked
++(`docs/10-upgrading-an-instance.md:98-101`). Maintenance tags from `release/X.Y`
++(`docs/design/architecture/02-constraints.md:32-35`) publish the same way.
++
++**Release workflow.** No release workflow exists in `.github/workflows/` today. A new one,
++triggered by a `v*` tag:
++
++- builds the sdist and wheel from the tagged commit and runs the package suite (section 5)
++  on them;
++- publishes with PyPI trusted publishing (OIDC): `id-token: write` on the publish job only,
++  no stored API token, a protected `pypi` environment;
++- pins every action by commit SHA and sets `persist-credentials: false`, as the existing
++  workflows do (`.github/workflows/docs-check.yml:20-21,27-29`) and as `tests/test_workflows.py`
++  enforces (`docs/design/architecture/07-deployment-view.md:47`).
++
++**Wheel contents.** `pdca_harness` and, as package data, every **sync** and **package**
++entry from section 2: role bodies, `.claude/agents/` wrappers, hooks, commands, bundle
++templates, `PCDA/`, the docs written by sync, `examples/toy`, and the host tooling
++(`bootstrap-tools.sh`, `install-leaf-sandbox.sh`, `size-calibrate`, the production-path
++check).
++
++**Host tooling.** #1118 states that `make sandbox-install` exists "only in
++`template/Makefile:77`, not in a rendered instance". That is not so: `template/` is what
++Copier renders (`copier.yml:13`, `_subdirectory: template`), so every rendered instance's
++`Makefile` has the target. The case for shipping host tooling in the package rests on other
++grounds: a `pdca sandbox-install` command needs no Make, which `scripts/install.ps1` exists
++to work around on hosts where Make is not standard (`template/scripts/install.ps1:1-4`). It
++also ships the installer at the exact version of the driver that checks the installed copy.
++
++## Alternatives considered
++
++- **(a) Status quo: Copier render plus `copier update`.** It costs no work and keeps one
++  source. But each fix waits for a render in each instance, the update diff includes 45,944
++  lines of driver source, and local edits to rendered files conflict
++  (`docs/design/adr/0007-copier-template-distribution.md:26-28`). The motivation above is
++  the case against it.
++- **(b) A package by default, with an explicit eject (chosen).** A fix reaches an instance
++  with one `pip install -U` and `pdca sync`. The driver is not in the instance's history, and
++  the few instance files are classified. The cost is the classification, the re-templating
++  of the package-owned files, a release workflow and a second test suite, plus keeping the
++  Copier template in step for the eject.
++- **(c) A hybrid: package the driver, render only the instance files.** It removes `src/`
++  from the update diff, but the agents, hooks, commands and the `PCDA/` model would still
++  arrive with `copier update`, and those are most of what an Act delta changes. Fixes would
++  still wait on a render. It also keeps Copier as a required tool for every instance.
++
++(b) wins because it is the only option in which a fix to any harness-owned file, not only
++the driver, reaches an instance without a render, and it keeps (a) available as the eject
++for instances that need it.
++
++## Graduation criteria
++
++- The superseding ADR is accepted, with `supersedes: 0007`, and the proposals index and the
++  ADR index record it (ADR-0019).
++- `pdca-harness` is on PyPI, published from a tag by the release workflow with trusted
++  publishing, and a candidate tag publishes a pre-release that `pip install` skips.
++- `pip install pdca-harness` then `pdca init` in an empty repository gives an instance whose
++  `pdca doctor` is clean, including the `harness-sync` and `package-confinement` rows, and
++  whose offline rehearsal passes.
++- The package suite (section 5) runs in CI on every pull request, beside the root template
++  suite, and fails on a changed sync file, a missing package file or a broken upgrade from
++  the previous release.
++- pdca-pdca runs on the package through at least one full release (a candidate and the
++  final) without ejecting.
++- `pdca eject` produces an instance that `copier update` updates, tested in the root suite.
++
++## Security impact
++
++This adds three new trusted inputs and changes where the driver's code comes from.
++
++**The PyPI package.** Today an instance's driver is source in its own repository, reviewed
++as a `copier update` diff before it lands. In the package model, the code that runs every
++gate and guard is whatever `pip` installs for `pdca-harness`. A wrong or malicious package
++under that name, through a typosquat, a dependency-confusion index or a compromised release,
++runs with the operator's rights and controls the deterministic driver itself, including the
++accept-guard and the STOP discipline. Mitigations: the name is registered before the first
++release announcement; the package keeps `dependencies = []`, so no transitive package enters
++at install time; the install instructions pin a version with `--require-hashes` for an
++instance that wants it; and `pdca doctor` reports the installed version and its install
++location.
++
++**The release workflow and OIDC trusted publishing.** Whoever can make the release workflow
++run on a tag can publish to every packaged instance. Trusted publishing removes the stored
++API token, which shrinks the secret to the workflow's identity: the PyPI project trusts one
++repository, one workflow file and one environment. The publish job alone gets
++`id-token: write`; the environment requires the maintainer's approval; actions are pinned by
++SHA with no persisted credentials. The release workflow file is protected so that a change to it waits for the maintainer's
++review, and tag protection limits who can create a `v*` tag; the release slice sets both
++up, and draft proposal 0006 covers the same protection for the other workflows.
++
++**Package files outside the instance.** Role bodies, hooks and templates are read from the
++installed package, not from the instance's reviewed tree. If a leaf could write the package
++directory it could rewrite the guard or the role that judges it. Section 4's
++`package-confinement` check fails closed on that. The overlay lookup adds a second path: an
++instance file now shadows a package default, so a role overlay in `agents/` is an input that
++the instance reviews as its own code, and `harness-sync` reports every overlay in use.
++
++What it does not change: the leaves, their sandboxes, prompt injection through issues and
++model output, and the instance's own gate scripts are as they are today. An ejected
++instance's trust is exactly today's. The architecture's security section
++([§8.10](../../architecture/08-crosscutting-concepts.md#810-security)) gets the three inputs
++above in the change that adds the release workflow.
++
++## Backward compatibility
++
++- **Rendered instances keep working.** Nothing forces a migration, and the Copier template
++  stays supported for as long as the eject exists, so `copier update` continues for every
++  instance that does not move (section 5).
++- **`pdca.toml`.** A packaged instance's `pdca.toml` gains `[project] schema`. A missing
++  `schema` is read as the schema of the first packaged release, so a rendered instance's
++  file migrates without edits.
++- **Command names.** An instance that used a namespaced `cli_name` keeps it through the shim
++  (section 7). Make targets become `pdca` subcommands; `pdca init --with-makefile` keeps a
++  wrapper for operators who want them.
++- **Instance pinning (ADR-0016).** An installed package has a version, but the policy does
++  not change: instances follow the latest release. `doctor` warns when a newer release
++  exists on the line, and the upgrade path is `pip install -U pdca-harness` then
++  `pdca migrate` and `pdca sync`. A version pin in an instance's install command is a lock of
++  what is installed, for reproducible environments, not a policy to stay behind.
++- **Bundles.** Bundle files are unchanged. The package model changes where the driver comes
++  from, not what it writes.
++
++## Open questions
++
++- **Two template sources or one.** Keep the package's `string.Template` files and the Copier
++  template's Jinja files side by side, held equal by the equivalence test (section 2), or
++  generate the Jinja template from the package files at release time, or retire the Copier
++  template once no instance uses the eject. The draft keeps both, with the test.
++- **The shim for `cli_name`.** A shim in the instance's virtual environment (section 7), or
++  a documented shell alias, or no shim and a one-time rename in each instance's scripts.
++- **The manifest's location.** `.pdca/manifest.json` (section 2), or a table in `pdca.toml`.
++  The latter keeps one file but mixes machine-written hashes with instance config.
++- **The `pdca` distribution name.** Also unregistered (section 7). Register it as an alias
++  that depends on `pdca-harness`, to stop a typosquat, or leave it.
++- **How long the eject is supported.** For as long as one known instance uses it, or for a
++  fixed number of minor releases after the package ships.

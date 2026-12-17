@@ -1,0 +1,1232 @@
+diff --git a/docs/09-configuration-reference.md b/docs/09-configuration-reference.md
+index 0c1920c..af5f66c 100644
+--- a/docs/09-configuration-reference.md
++++ b/docs/09-configuration-reference.md
+@@ -64,6 +64,7 @@ The run's shape. Covered in [07](07-crosscutting.md) unless noted.
+ | `dependency_guard` | `"hold"` | Hold a bundle before Do when a brief's `External dependencies` token names no doctor row, or its row's command fails. `"warn"` or `"off"` relax it. Not pre-populated; add the key to change it. |
+ | `dependency_halt` | `false` | Adjudicate a dependency the **builder** declares in `build-notes.md` at `BUILT`: confirmed ⇒ park at sign-off without a reviewer spend; refuted ⇒ full Check. Unquoted `true` to enable. |
+ | `leaf_memory_max` | unset | A systemd byte value (`"16G"`, `"50%"`) every leaf runs under; a leaf that overruns dies as itself and the run survives. Turns on per-leaf memory telemetry (`*.memory.jsonl`). A host without `systemd-run --user` degrades to a no-op with one note. |
++| `check_leaf_concurrency` | `1` | How many Check model leaves (the reviewer and every selected advisory leaf) run at once: `1` is one after another, reviewer first; `k` at most `k`; `0` or `"all"` every one. Anything else is refused with a note and read as `1`. An interactive reviewer, or two selected advisory leaves sharing an `id`, run that round one at a time. Ctrl-C or a leaf that raises cancels the rest, and the next run re-runs only the leaves that did not finish. Their memory bounds add up per lane and across `lanes`; `pdca doctor` warns when the sum exceeds RAM. No environment override. |
+ 
+ Two sub-tables, both commented out because the shipped values are the calibrated
+ ones, and both placed after every bare `[driver]` key:
+diff --git a/template/pdca.toml.jinja b/template/pdca.toml.jinja
+index 24431e8..94021da 100644
+--- a/template/pdca.toml.jinja
++++ b/template/pdca.toml.jinja
+@@ -323,6 +323,23 @@ size_guard = "off"
+ # `*.error.log`. So an OOM kill names WHAT filled the scope — e.g. `1187× python3 -m
+ # unittest …` — not just that it died.
+ # leaf_memory_max = "8G"
++# Check-leaf concurrency (#1043) — opt-in, 1 by default. How many of the Check beat's model
++# leaves — the reviewer plus every selected [[leaves.advisory]] leaf — run at once. They are
++# independent (each reads the same frozen inputs into its own sandbox and writes only its
++# own artifact), so a round costs its slowest leaf instead of the sum of them all.
++#   * 1 (the default) ⇒ one after another, reviewer first: today's order and output;
++#   * k ⇒ at most k at once; 0 or "all" ⇒ every selected leaf at once. Anything else (a
++#     negative, `true`, "2") is refused with a note and runs them one at a time;
++#   * an interactive reviewer, or two selected advisory leaves with the same `id`, run that
++#     round one at a time; at width > 1 each leaf's terminal lines start with `[<id>] `;
++#   * Ctrl-C or a leaf that raises cancels the rest; the next run re-runs only the leaves
++#     that did not finish.
++# The memory bounds ADD UP: each concurrent leaf may use its whole leaf_memory_max (or its
++# own memory_max). E.g. a reviewer and two advisory leaves at 16G, all at once, on 2 lanes:
++# 3 × 16G × 2 = 96G, which must fit the host's RAM. `{{ cli_name }} doctor` prints that sum
++# (the "Check leaf memory budget" row) and warns when it exceeds RAM or a concurrent leaf has
++# no bound it can enforce. No environment override.
++# check_leaf_concurrency = 1
+ 
+ 
+ # A-priori size-estimate weights + cutoffs (issues #320/#359). [driver.sizing] tunes the
+diff --git a/template/src/pdca_harness/config.py b/template/src/pdca_harness/config.py
+index 33e9a92..a9df031 100644
+--- a/template/src/pdca_harness/config.py
++++ b/template/src/pdca_harness/config.py
+@@ -61,6 +61,26 @@ def memory_max_value(raw, where: str) -> str:
+     return val
+ 
+ 
++def check_leaf_concurrency_value(raw, *, note: bool = True) -> int:
++    """``[driver].check_leaf_concurrency`` as a width (issue #1043): ``0`` = every selected
++    Check leaf at once, ``1`` = one after another (today's order), ``k`` = at most ``k``.
++
++    Accepted are exactly a TOML integer ``>= 0`` that is not a boolean, and the string
++    ``"all"`` (``0``). Anything else — a negative, a float, ``"2"``, ``true``/``false`` —
++    is refused with one stderr note (``note``) and read as ``1``: a typo must never fan out
++    leaves whose memory bounds the operator did not budget for. ``bool`` is checked first
++    because Python's ``bool`` is an ``int``, so ``false`` would otherwise read as ``0``,
++    the widest setting there is."""
++    if isinstance(raw, str) and raw == "all":
++        return 0
++    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
++        return raw
++    if note:
++        print(f"config: [driver].check_leaf_concurrency must be an integer >= 0 or \"all\" "
++              f"— got {raw!r}; running the Check leaves one at a time", file=sys.stderr)
++    return 1
++
++
+ # ----------------------------------------------------------------------------
+ #
+ # LeafConfig
+@@ -448,6 +468,13 @@ class Config:
+     # the same no-op (leaves.py's probe), never to a hard failure. Per-leaf override:
+     # ``[leaves.*].memory_max``. ``[driver].leaf_memory_max``.
+     leaf_memory_max: str = ""
++    # Check-leaf concurrency (issue #1043): how many of the Check beat's model leaves — the
++    # reviewer plus every selected ``[[leaves.advisory]]`` leaf — run at once. ``1`` (the
++    # default) is today's order, one after another, reviewer first; ``0`` (``"all"`` in
++    # pdca.toml) starts every selected leaf together. Concurrent leaves' memory bounds add
++    # up, which ``pdca doctor`` budgets against host RAM. No environment override.
++    # ``[driver].check_leaf_concurrency``; parsed by :func:`check_leaf_concurrency_value`.
++    check_leaf_concurrency: int = 1
+     # Free-space preflight threshold in GiB for `pdca doctor`'s workspace row (issue
+     # #297): WARN when the filesystem under the project root has less free space, so
+     # quota exhaustion is a preflight warning instead of a mid-gate `os error 122`.
+@@ -757,6 +784,11 @@ class Config:
+         if os.environ.get("PDCA_LANES"):
+             lanes = int(os.environ["PDCA_LANES"])
+         lanes = max(1, lanes)
++        # Check-leaf concurrency (issue #1043). Unlike `lanes`: no bare `int(...)` (a
++        # refused value reads as 1, sequential, never as a crash or a wider fan-out) and no
++        # environment override.
++        check_leaf_concurrency = check_leaf_concurrency_value(
++            driver_cfg.get("check_leaf_concurrency", 1))
+         # Sign-off pass budget. PDCA_MAX_PASSES overrides [driver].max_passes for one run.
+         # Floor of 1 = a single build-all + sign-off pass (issue #260).
+         max_passes = int(driver_cfg.get("max_passes", 20))
+@@ -932,6 +964,7 @@ class Config:
+             act_cadence=act_cadence,
+             sweep_worktrees=sweep_worktrees,
+             leaf_memory_max=leaf_memory_max,
++            check_leaf_concurrency=check_leaf_concurrency,
+             doctor_min_free_gb=doctor_min_free_gb,
+             close_dispositions=close_dispositions,
+             sizing=sizing,
+diff --git a/template/src/pdca_harness/doctor.py b/template/src/pdca_harness/doctor.py
+index ed2cb39..be3b616 100644
+--- a/template/src/pdca_harness/doctor.py
++++ b/template/src/pdca_harness/doctor.py
+@@ -50,7 +50,7 @@ import tempfile
+ from pathlib import Path
+ from typing import NamedTuple
+ 
+-from .config import Config, LeafConfig
++from .config import Config, LeafConfig, check_leaf_concurrency_value
+ 
+ OK, MISSING, UNAUTH, WARN = "OK", "MISSING", "UNAUTH", "WARN"
+ 
+@@ -482,6 +482,96 @@ def _command_leaves(cfg: Config) -> dict[str, LeafConfig]:
+     return out
+ 
+ 
++#: systemd's byte suffixes (base 1024), as ``config.memory_max_value`` accepts them.
++_BYTE_SUFFIX = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40, "P": 1 << 50,
++                "E": 1 << 60}
++
++
++def _host_ram() -> int | None:
++    """Physical RAM in bytes (``/proc/meminfo`` ``MemTotal``), or None where it cannot be read."""
++    try:
++        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
++            if line.startswith("MemTotal:"):
++                return int(line.split()[1]) * 1024
++    except (OSError, ValueError, IndexError):
++        pass
++    return None
++
++
++def _cap_bytes(bound: str, ram: int) -> int:
++    """A validated leaf memory bound (``"16G"``, ``"512M"``, ``"1000T"``, ``"50%"`` of
++    ``ram``) in bytes. ``bound`` is non-empty and passed ``config.memory_max_value``."""
++    if bound.endswith("%"):
++        return int(ram * float(bound[:-1]) / 100)
++    unit = _BYTE_SUFFIX.get(bound[-1].upper(), 1)
++    return int(float(bound[:-1] if unit > 1 else bound) * unit)
++
++
++def _check_leaf_budget(cfg: Config, ram: int | None) -> tuple[str, str] | None:
++    """``(status, detail)`` for the concurrent Check leaves' memory budget (#1043), or None
++    — no row — when they run one at a time, so an instance that never opted in reads (and
++    ``--strict``s) exactly as before.
++
++    It has no bundle, so it cannot apply ``when``: it counts the command-mode reviewer and
++    every configured command-mode advisory, an upper bound — or, when
++    ``[leaves.advisory_selection]`` is ``mode = "vendor-complement"`` (one advisory per
++    round), the largest-capped one. Per lane the ``width`` largest bounds can run at once; times
++    ``lanes``, that must fit in RAM. A leaf counts as bounded only if the host can enforce
++    its bound (``leaves._memory_cap_prefix``, the probe the spawn itself uses): without a
++    ``systemd-run --user --scope`` it runs unbounded, and then nothing bounds the total."""
++    requested = check_leaf_concurrency_value(getattr(cfg, "check_leaf_concurrency", 1),
++                                             note=False)
++    if requested == 1:
++        return None  # before any leaf is read: not opted in, nothing printed, not even a note
++    from . import leaves  # lazy: doctor stays import-light
++    counted =[("reviewer", cfg.reviewer)] if cfg.reviewer.mode == "command" else []
++    advisory = []
++    for spec in cfg.advisory_leaves:
++        leaf_id = spec.get("id") or "advisory"
++        leaf = leaves._advisory_leaf(spec, "advisory", leaf_id)
++        if leaf.mode == "command":
++            advisory.append((leaf_id, leaf))
++    width = len(counted) + len(advisory)
++    if cfg.advisory_selection.get("mode") == "vendor-complement":
++        width = len(counted) + min(1, len(advisory))
++    width = width if requested == 0 else min(requested, width)
++    if width <= 1:
++        return None
++    knob = f"[driver].check_leaf_concurrency = {getattr(cfg, 'check_leaf_concurrency', 1)!r}"
++    if ram is None:
++        return WARN, (f"{knob}, but host RAM is unknown (no /proc/meminfo) — cannot check "
++                      "the concurrent leaves' memory bounds against it")
++    caps: list[tuple[str, int | None, str]] = []  # (leaf, bytes or None, why unbounded)
++    for name, leaf in counted + advisory:
++        bound = leaves._leaf_memory_bound(leaf, cfg)
++        if not bound or bound.lower() == "infinity":
++            caps.append((name, None, "no memory_max"))
++        elif not leaves._memory_cap_prefix(leaf, cfg):
++            caps.append((name, None, f"memory_max {bound!r} unenforceable here (no usable "
++                                     "`systemd-run --user --scope`)"))
++        else:
++            caps.append((name, _cap_bytes(bound, ram), ""))
++    if cfg.advisory_selection.get("mode") == "vendor-complement" and advisory:
++        pool = caps[len(counted):]
++        # The one that may run: an unbounded one is the largest there is.
++        caps = caps[:len(counted)] + [max(pool, key=lambda c: float("inf") if c[1] is None
++                                          else c[1])]
++    unbounded = [f"{name} ({why})" for name, b, why in caps if b is None]
++    if unbounded:
++        return WARN, (f"{knob} runs {width} Check leaves at once, but "
++                      f"{'; '.join(unbounded)} — nothing bounds the concurrent total. Set "
++                      "[driver].leaf_memory_max or each leaf's memory_max")
++    gib = 1 << 30
++    per_lane = sum(sorted((b for _, b, _ in caps if b is not None), reverse=True)[:width])
++    total = per_lane * max(1, cfg.lanes)
++    detail = (f"{knob}: {width} at once, {per_lane / gib:.1f} GiB per lane × "
++              f"{cfg.lanes} lane(s) = {total / gib:.1f} GiB of {ram / gib:.1f} GiB RAM")
++    if total > ram:
++        return WARN, (f"{detail} — lower check_leaf_concurrency, [driver].lanes or a "
++                      "leaf's memory_max, or systemd-oomd may kill the run")
++    return OK, detail
++
++
+ def _expand_checks(specs: list[dict], lanes: int) -> list[dict]:
+     """Materialize the [[doctor.checks]] rows to run, in declared order.
+ 
+@@ -1085,6 +1175,11 @@ def run(cfg: Config, *, strict: bool = False) -> int:
+                       else f"{eff:.1f} GiB {what}{caveat}")
+             except OSError as exc:
+                 r.row(WARN, label, f"could not stat {where}: {exc}")
++    # Concurrent Check leaves' memory bounds add up (#1043): say so before a run, not as an
++    # oomd kill mid-Check. No row at all while they run one at a time.
++    budget = _check_leaf_budget(cfg, _host_ram())
++    if budget is not None:
++        r.row(budget[0], "Check leaf memory budget", budget[1])
+     lanes_n, integs, ovfs = _footprint_counts(cfg)
+     if ovfs:
+         r.row(WARN, "harness worktree footprint",
+diff --git a/template/src/pdca_harness/driver.py b/template/src/pdca_harness/driver.py
+index b66919e..d4fcde6 100644
+--- a/template/src/pdca_harness/driver.py
++++ b/template/src/pdca_harness/driver.py
+@@ -112,17 +112,19 @@ def advance(d: Path, cfg: Config) -> None:
+             # §6 HUMAN item, and the human decides whether to split.
+             _size_backstop(d, cfg)
+             _say(f"→ {d.name}: Check — advisory reviewer{_headless_note(cfg.reviewer)}…")
+-            leaves.run_review(d, cfg)  # leaf 2 — reviewer (advisory)
+-            if cfg.advisory_leaves:  # optional extra advisory reviewers (issue #64)
+-                _say(f"→ {d.name}: Check — advisory reviewers ({len(cfg.advisory_leaves)})…")
+-                leaves.run_advisory_leaves(d, cfg)
++            # Leaf 2 — the reviewer (advisory) — and the optional extra advisory reviewers
++            # (issue #64): one after another, or together under
++            # [driver].check_leaf_concurrency (issue #1043).
++            leaves.run_check_leaves(d, cfg, before_advisory=lambda: _say(
++                f"→ {d.name}: Check — advisory reviewers ({len(cfg.advisory_leaves)})…"))
+     elif s == state.CHECKED:
+         # Trap-door recovery (#369): `check-gates.json` IS the CHECKED marker
+         # (state.state), but the BUILT branch above runs gates → reviewer → advisory
+-        # leaves as ONE indivisible step. A death in the window between the gate write
+-        # and a model leaf (Ctrl-C, OOM, a killed session) landed the bundle HERE with
+-        # that leaf never run — and nothing ever ran it again: assemble filled the
+-        # missing-review placeholder and the only escape was hand-deleting
++        # leaves as ONE indivisible step (the leaves one after another, or concurrently
++        # under [driver].check_leaf_concurrency, #1043). A death in the window between
++        # the gate write and a model leaf (Ctrl-C, OOM, a killed session) landed the
++        # bundle HERE with that leaf never run — and nothing ever ran it again: assemble
++        # filled the missing-review placeholder and the only escape was hand-deleting
+         # check-gates.json, re-paying the entire gate run. Recover the unfinished leaf
+         # (no artifact and no SETTLED error log — `state.leaf_ran_and_failed`, the #138
+         # failed-leaf discriminator) before assembly, preserving the paid gate record; a
+@@ -163,7 +165,10 @@ def _resume_interrupted_check(d: Path, cfg: Config, close: str) -> None:
+ 
+     Two shapes reach the recovery, not one: the leaf that never started (the window between
+     the gate write and the leaf) and the leaf a death interrupted INSIDE its retry loop,
+-    whose unfinished record is the only account of the attempts it made.
++    whose unfinished record is the only account of the attempts it made. Under
++    ``[driver].check_leaf_concurrency`` (#1043) a third reaches it too: a leaf a raising
++    sibling cancelled, which unwound unsettled. The recovered leaves run through the same
++    runner as the BUILT beat, at the same width.
+     """
+     if close:
+         if not (d / "check-review.md").exists():
+@@ -182,9 +187,7 @@ def _resume_interrupted_check(d: Path, cfg: Config, close: str) -> None:
+         _say(f"→ {d.name}: Check — reviewer left no settled account of itself (it never "
+              "ran, or a death inside its retry loop left an unfinished attempt record); "
+              f"recovering it{_headless_note(cfg.reviewer)}…")
+-        leaves.run_review(d, cfg)
+-    if cfg.advisory_leaves:
+-        leaves.run_advisory_leaves(d, cfg, only_missing=True)
++    leaves.run_check_leaves(d, cfg, resume=True)
+ 
+ 
+ def run_issue(d: Path, cfg: Config) -> str:
+diff --git a/template/src/pdca_harness/leaves.py b/template/src/pdca_harness/leaves.py
+index ecaa90b..d03620a 100644
+--- a/template/src/pdca_harness/leaves.py
++++ b/template/src/pdca_harness/leaves.py
+@@ -35,8 +35,11 @@ subprocess in the working dir; ``interactive`` leaves inherit the terminal.
+ from __future__ import annotations
+ 
+ import collections.abc
++import concurrent.futures
+ import contextlib
++import contextvars
+ import errno
++import functools
+ import hashlib
+ import io
+ import json
+@@ -48,6 +51,7 @@ import subprocess
+ import sys
+ import tarfile
+ import tempfile
++import threading
+ import time
+ from collections import deque
+ from collections.abc import Callable
+@@ -64,11 +68,12 @@ from . import gates
+ from . import guard
+ from . import handoff
+ from . import hold
++from . import lane
+ from . import progress
+ from . import sources
+ from . import state
+ from . import worktree
+-from .config import Config, LeafConfig, memory_max_value
++from .config import Config, LeafConfig, check_leaf_concurrency_value, memory_max_value
+ 
+ # build-notes.md is DELIBERATELY ABSENT from this list (independence contract).
+ # File names only — the round's `gate-logs/` directory is seeded alongside these by
+@@ -1128,6 +1133,10 @@ def _invoke_leaf_resilient(
+     # attempt's stream alone, never a dead predecessor's.
+     reset = getattr(kw.get("on_event"), "reset", None)
+     for attempt in range(1, attempts + 1):
++        # A pooled Check leaf whose round was cancelled (#1043) spawns nothing more: it
++        # unwinds as an interruption, its record (none yet, or the UNSETTLED one flushed
++        # below) left for #369 to re-run it. A no-op outside the concurrent Check pool.
++        progress.raise_if_cancelled(str(kw.get("label") or workdir.name))
+         if callable(reset):
+             reset()
+         try:
+@@ -1170,7 +1179,14 @@ def _invoke_leaf_resilient(
+                   "on transient infra (before emitting any work, or on its own report of a "
+                   f"transient API error); retry {attempt}/{attempts - 1} in {delay:.0f}s",
+                   file=sys.stderr)
+-            time.sleep(delay)
++            # In the concurrent Check pool (#1043) the backoff waits on the round's cancel
++            # event, so a cancelled leaf unwinds now, not after the delay; the next
++            # attempt's check above raises. Outside it, the same `time.sleep` as before.
++            cancel = progress.current_cancel()
++            if cancel is None:
++                time.sleep(delay)
++            else:
++                cancel.wait(delay)
+     # The attempts are spent: the same records, now SETTLED — which is what makes the log
+     # read as "the leaf ran and FAILED" (state.leaf_ran_and_failed). Raises exactly as the
+     # single write it replaces did: a bundle that cannot hold its own error log is not a
+@@ -9834,17 +9850,171 @@ def run_advisory_leaves(d: Path, cfg: Config, *, only_missing: bool = False) ->
+     absent artifact is legitimate, never "missing"; filtering the pool by absence
+     before selecting would instead promote an excluded leaf. On an uninterrupted
+     bundle every selected leaf's artifact exists, so this mode is a no-op."""
++    for job in _advisory_jobs(d, cfg, only_missing=only_missing):
++        job.run()
++
++
++class _CheckJob(NamedTuple):
++    """One Check leaf as :func:`run_check_leaves` schedules it (#1043): its id (the
++    artifact's, and the ``[<id>] `` line prefix in the pool), the leaf it spawns, and the
++    call that runs it to its artifact or §6 placeholder."""
++    leaf_id: str
++    leaf: LeafConfig
++    run: Callable[[], None]
++
++
++def _advisory_done(d: Path, leaf_id: str) -> bool:
++    """The CHECKED-resume skip (#369): the leaf filed its artifact, or ran and SPENT its
++    attempts (a SETTLED error log, #138/#540)."""
++    return (advisory_artifact(d, leaf_id).exists()
++            or state.leaf_ran_and_failed(advisory_error_log(d, leaf_id)))
++
++
++def _run_advisory(d: Path, cfg: Config, spec: dict, leaf_id: str, leaf: LeafConfig,
++                  only_missing: bool) -> None:
++    # Looked at again as the leaf starts: run one after another, a same-id leaf that ran
++    # first may have finished it — and then, as before, this one is skipped.
++    if only_missing and _advisory_done(d, leaf_id):
++        return
++    if leaf.mode == "command":
++        _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
++    else:
++        _stub_advisory(d, spec, leaf_id)
++
++
++def _advisory_jobs(d: Path, cfg: Config, *, only_missing: bool = False) -> list[_CheckJob]:
++    """The advisory leaves this round runs, in configured order (#64), as jobs: the
++    ``when`` filter and the selection policy (#200 — its decorrelation note included)
++    applied HERE, once, on the calling thread, so the concurrent pool (#1043) runs exactly
++    what the sequential loop runs. ``only_missing``: see :func:`run_advisory_leaves`."""
+     applicable = [spec for spec in cfg.advisory_leaves if _advisory_applies(spec, d)]
++    jobs: list[_CheckJob] = []
+     for spec in _select_advisory(applicable, d, cfg):
+         leaf_id = spec.get("id") or "advisory"
+-        if only_missing and (advisory_artifact(d, leaf_id).exists()
+-                             or state.leaf_ran_and_failed(advisory_error_log(d, leaf_id))):
++        if only_missing and _advisory_done(d, leaf_id):
+             continue
+         leaf = _advisory_leaf(spec, "advisory", leaf_id)
+-        if leaf.mode == "command":
+-            _run_advisory_sandboxed(d, cfg, leaf, spec, leaf_id)
+-        else:
+-            _stub_advisory(d, spec, leaf_id)
++        jobs.append(_CheckJob(leaf_id, leaf, functools.partial(
++            _run_advisory, d, cfg, spec, leaf_id, leaf, only_missing)))
++    return jobs
++
++
++def _check_leaf_width(d: Path, cfg: Config, jobs: list[_CheckJob]) -> int:
++    """How many of ``jobs`` may run at once (#1043): ``[driver].check_leaf_concurrency``
++    (``0`` = all of them), never more than there are, and ``1`` — today's order — whenever
++    concurrency cannot keep each leaf's account its own:
++
++    * an INTERACTIVE leaf (``[leaves.reviewer] interactive = true``) inherits the terminal
++      and never reaches :func:`progress.run_with_heartbeat`, so neither the cancel path
++      nor the line prefix can reach it;
++    * two jobs with the same id share one artifact, error log and memory log
++      (:func:`advisory_artifact`), and each run starts by unlinking that log — run one
++      after another, the last one's account wins, as it always has.
++
++    A collapse is said once on stderr; a configured width of 1 says nothing."""
++    width = check_leaf_concurrency_value(getattr(cfg, "check_leaf_concurrency", 1), note=False)
++    width = len(jobs) if width == 0 else min(width, len(jobs))
++    if width <= 1:
++        return width
++    if interactive := [j.leaf_id for j in jobs if j.leaf.interactive]:
++        print(f"leaves: {d.name} — {', '.join(interactive)} runs interactively, so this "
++              "round's Check leaves run one at a time", file=sys.stderr)
++        return 1
++    ids = [j.leaf_id for j in jobs]
++    if dupes := sorted({i for i in ids if ids.count(i) > 1}):
++        print(f"leaves: {d.name} — more than one of this round's Check leaves has the id "
++              f"{', '.join(repr(i) for i in dupes)} (one artifact and error log between "
++              "them), so they run one at a time", file=sys.stderr)
++        return 1
++    return width
++
++
++def run_check_leaves(d: Path, cfg: Config, *, resume: bool = False,
++                     before_advisory: Callable[[], None] | None = None) -> None:
++    """Check's model leaves for a normal bundle (#1043): the reviewer (:func:`run_review`),
++    then every selected advisory leaf (:func:`run_advisory_leaves`) — one after another, or
++    on a bounded thread pool when ``[driver].check_leaf_concurrency`` allows.
++
++    ``resume`` is the CHECKED recovery (#369): the reviewer only if
++    :func:`review_never_ran`, the advisory leaves ``only_missing``. ``before_advisory`` is
++    called once, before the advisory leaves start, iff any are configured — the driver's
++    progress line.
++
++    One after another — width 1, the default, or a round :func:`_check_leaf_width`
++    collapses to 1 — is today's path itself: the same two calls, in the same order, so its
++    order, output and spawn rules are unchanged byte for byte, and a caller or test that
++    stands in for either call still does. A collapsed round has already selected its
++    advisory leaves to count them, and ``run_advisory_leaves`` selects them again: the same
++    pure function of the brief and pdca.toml, so the same leaves.
++
++    Otherwise everything shared is decided on the calling thread before any leaf starts:
++    the job list (selection, #200, and the resume skip), the rubric snapshot every reviewer
++    prompt reads (``rubric.load`` writes it on first use), and the run's memory-bound
++    decision (``_MEMORY_CAP_DECISION``: the run is bounded or not, once). Each leaf then
++    reads the same frozen inputs into its own sandbox and writes only its own artifact and
++    logs, so concurrency changes timing, never outcomes — see :func:`_run_pooled`."""
++    review_due = not resume or review_never_ran(d)
++    if check_leaf_concurrency_value(getattr(cfg, "check_leaf_concurrency", 1),
++                                    note=False) != 1:
++        jobs = ([_CheckJob("reviewer", cfg.reviewer, functools.partial(run_review, d, cfg))]
++                if review_due else [])
++        if cfg.advisory_leaves:  # selection never runs for an instance with no advisory leaf
++            jobs += _advisory_jobs(d, cfg, only_missing=resume)
++        width = _check_leaf_width(d, cfg, jobs)
++        if width > 1:
++            if cfg.advisory_leaves and before_advisory is not None:
++                before_advisory()
++            _run_pooled(d, cfg, jobs, width)
++            return
++    if review_due:
++        run_review(d, cfg)
++    if cfg.advisory_leaves:
++        if before_advisory is not None:
++            before_advisory()
++        run_advisory_leaves(d, cfg, only_missing=resume)
++
++
++def _run_pooled(d: Path, cfg: Config, jobs: list[_CheckJob], width: int) -> None:
++    """Run ``jobs`` at most ``width`` at a time (#1043), each to its artifact or §6
++    placeholder.
++
++    Each leaf runs in a copy of the caller's ``contextvars`` context (as ``flow`` runs a
++    lane) and on the caller's lane slot (``lane.current()``, by which ``worktree.path``
++    resolves the tree a leaf grounds on), inside a :func:`progress.cancel_scope`. When a
++    leaf raises, or the wait here is interrupted, the siblings are cancelled: jobs not yet
++    started never start, and a running leaf kills its process group and unwinds unsettled,
++    so the next ``advance`` re-runs exactly the leaves that did not finish. The first
++    exception propagates once every started leaf has unwound."""
++    rubric_mod.load(d, cfg)
++    for job in jobs:
++        if job.leaf.mode == "command":
++            _memory_cap_prefix(job.leaf, cfg)
++    print(f"leaves: {d.name} — running {len(jobs)} Check leaves, {width} at a time: "
++          + ", ".join(j.leaf_id for j in jobs), file=sys.stderr, flush=True)
++    cancel = threading.Event()
++    slot = lane.current()
++
++    def pooled(job: _CheckJob) -> None:
++        lane.set_current(slot)  # as `flow.run_slot` pins its worker, before anything runs
++        with progress.cancel_scope(cancel, prefix=f"[{job.leaf_id}] "):
++            job.run()
++
++    with concurrent.futures.ThreadPoolExecutor(
++            max_workers=width, thread_name_prefix=f"pdca-check-{d.name}") as pool:
++        futures: list[concurrent.futures.Future] = []
++        try:
++            for job in jobs:
++                # One context copy per job, taken here on the caller's thread: a context is
++                # entered by one thread at a time.
++                futures.append(pool.submit(contextvars.copy_context().run, pooled, job))
++            for done in concurrent.futures.as_completed(futures):
++                done.result()
++        except BaseException:
++            cancel.set()
++            for fut in futures:
++                fut.cancel()                  # not started: never starts
++            concurrent.futures.wait(futures)  # started: each unwinds within ~1 s
++            raise
+ 
+ 
+ def _run_advisory_sandboxed(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
+diff --git a/template/src/pdca_harness/progress.py b/template/src/pdca_harness/progress.py
+index cb82438..a231319 100644
+--- a/template/src/pdca_harness/progress.py
++++ b/template/src/pdca_harness/progress.py
+@@ -31,6 +31,61 @@ from pathlib import Path
+ # pass/fail verdict the child itself could have expressed.
+ TIMEOUT_RC = -1001
+ 
++
++class Cancelled(BaseException):
++    """A pooled Check leaf abandoned because its :func:`cancel_scope` event was set (#1043).
++
++    Raised in a worker thread of the concurrent Check beat once a sibling raised or the run
++    was interrupted: Ctrl-C reaches only the driver, while each pooled child runs in its own
++    session and would otherwise keep working. A ``BaseException``, as ``KeyboardInterrupt``
++    is, deliberately: every leaf runner catches ``Exception`` only, so this unwinds as an
++    interruption — no retry, no SETTLED error log — and the CHECKED recovery (#369) re-runs
++    the leaf on the next ``advance``."""
++
++
++#: The calling thread's pooled-leaf scope (:func:`cancel_scope`): its cancel ``event`` and
++#: the ``prefix`` its terminal lines carry. Unset — every thread outside the Check pool,
++#: the sequential path included — means no cancel point and no prefix: today's behaviour.
++_scope = threading.local()
++
++#: The longest a wait inside a cancel scope blocks before it looks at the event again — the
++#: bound on how late a cancelled leaf notices (#1043: at most 2 s). The heartbeat keeps its
++#: own ``interval``.
++_CANCEL_POLL = 1.0
++
++
++@contextlib.contextmanager
++def cancel_scope(event: threading.Event, *, prefix: str = ""):
++    """Run the calling thread's leaf as one of a concurrent pool (#1043).
++
++    While the scope is open, every :func:`run_with_heartbeat` in this thread starts its
++    child in its own session (so Ctrl-C reaches the driver alone, and the cancel path can
++    kill the whole group), kills that group and raises :class:`Cancelled` within
++    :data:`_CANCEL_POLL` of ``event`` being set, and starts every line it writes to the
++    terminal with ``prefix`` (e.g. ``"[reviewer] "``), so concurrent leaves' output stays
++    attributable. Leaving the scope restores whatever was in force before."""
++    prev = getattr(_scope, "state", None)
++    _scope.state = (event, prefix)
++    try:
++        yield
++    finally:
++        _scope.state = prev
++
++
++def current_cancel() -> threading.Event | None:
++    """The calling thread's cancel event, or ``None`` outside a :func:`cancel_scope`."""
++    state = getattr(_scope, "state", None)
++    return state[0] if state else None
++
++
++def raise_if_cancelled(what: str = "") -> None:
++    """Raise :class:`Cancelled` if the calling thread's cancel event is set — the check a
++    leaf makes before it spawns anything (#1043). A no-op outside a scope."""
++    event = current_cancel()
++    if event is not None and event.is_set():
++        raise Cancelled(what)
++
++
+ #: The highest signal number a POSIX host delivers (``SIGRTMAX``: 64 on Linux, lower on
+ #: the BSDs — the wider bound is the safe one, since a hit only ever buys "not transient").
+ _MAX_SIGNUM = 64
+@@ -222,7 +277,19 @@ def run_with_heartbeat(
+     command the child was to run could not be executed) goes on once the child has been
+     stopped and waited for, and its pipes closed. ``pass_fds`` is handed to the spawn as
+     ``subprocess.Popen`` takes it: what the child keeps open (the pipe such a caller reads).
++
++    Inside a :func:`cancel_scope` (a pooled Check leaf, #1043) three things change, and
++    outside one none does: the child is sessionized whatever its stdio (a stream-less
++    family's too), the wait looks at the scope's event at least every
++    :data:`_CANCEL_POLL` seconds (the heartbeat keeps ``interval``) and on a set event kills
++    the group and raises :class:`Cancelled`, and the tee'd stderr lines and heartbeat lines
++    start with the scope's ``prefix``. The scope is read once, here on the calling thread:
++    the stderr reader runs on a thread of its own, which has no scope.
+     """
++    scope = getattr(_scope, "state", None)
++    cancel, prefix = scope if scope else (None, "")
++    if cancel is not None and cancel.is_set():
++        raise Cancelled(label or str(cmd)[:80])  # before the spawn: nothing to kill
+     tee_err = (stream_json or tee_stderr) and not capture
+     capture_out = capture or stream_json
+     stdin = subprocess.PIPE if input_text is not None else None
+@@ -241,7 +308,11 @@ def run_with_heartbeat(
+     # child spawned after the shell itself exits. The interactive leaves (no
+     # capture, no stream, no bound) are NOT sessionized, so they keep the
+     # terminal's foreground process group exactly as today.
+-    sessionize = os.name == "posix" and (capture or stream_json or timeout is not None)
++    # A pooled Check leaf (#1043) is sessionized too, stream-less or not: SIGINT must reach
++    # only the driver, whose runner cancels it, or a `generic` child dies of the terminal's
++    # Ctrl-C with rc != 0 and is settled "ran and FAILED", so #369 never re-runs it.
++    sessionize = os.name == "posix" and (capture or stream_json or timeout is not None
++                                         or cancel is not None)
+     proc = subprocess.Popen(
+         cmd, cwd=cwd, shell=shell, env=env, text=True,
+         stdin=stdin, stdout=stdout, stderr=stderr,
+@@ -323,7 +394,7 @@ def run_with_heartbeat(
+         def _drain_err() -> None:
+             assert proc.stderr is not None
+             for line in proc.stderr:  # echo live (errors still show) AND keep the tail
+-                sys.stderr.write(line)
++                sys.stderr.write(prefix + line)  # `prefix`: the caller's scope (#1043)
+                 sys.stderr.flush()
+                 err_tail.append(line)
+         t = threading.Thread(target=_drain_err, daemon=True)
+@@ -351,8 +422,11 @@ def run_with_heartbeat(
+     start = time.monotonic()
+     deadline = None if timeout is None else start + timeout
+     timed_out = False
++    last_beat = start
+     try:
+         while True:
++            if cancel is not None and cancel.is_set():
++                raise Cancelled(label or str(cmd)[:80])  # the handler below kills the group
+             wait_for = interval
+             if deadline is not None:
+                 remaining = deadline - time.monotonic()
+@@ -365,10 +439,16 @@ def run_with_heartbeat(
+                     _terminate_group(proc)
+                     break
+                 wait_for = min(interval, remaining)
++            if cancel is not None:
++                # Wake often enough to notice a cancel; the heartbeat keeps its own pace.
++                wait_for = min(wait_for, _CANCEL_POLL)
+             try:
+                 proc.wait(timeout=wait_for)
+                 break
+             except subprocess.TimeoutExpired:
++                if cancel is not None and time.monotonic() - last_beat < interval:
++                    continue
++                last_beat = time.monotonic()
+                 mins, secs = divmod(int(time.monotonic() - start), 60)
+                 bits: list[str] = []
+                 if stream_json and latest_tool["label"]:
+@@ -388,7 +468,7 @@ def run_with_heartbeat(
+                     except Exception:  # an observer must never break the run
+                         pass
+                 extra = (" · " + " · ".join(bits)) if bits else ""
+-                print(f"   … still working ({mins}m{secs:02d}s elapsed){suffix}{extra}",
++                print(f"{prefix}   … still working ({mins}m{secs:02d}s elapsed){suffix}{extra}",
+                       file=sys.stderr, flush=True)
+     except BaseException:
+         # Ctrl-C / abort mid-wait: the same no-survivors contract as expiry. The
+@@ -397,6 +477,16 @@ def run_with_heartbeat(
+         # it, however the wait ends.
+         if sessionize:
+             _terminate_group(proc)
++        if cancel is not None:
++            # A pooled leaf (#1043) unwinds here routinely, not on a rare Ctrl-C: the group
++            # is dead, so the readers reach EOF. Join them briefly and close the pipes
++            # rather than leave both to the garbage collector.
++            for reader in readers:
++                reader.join(timeout=2)
++            for stream in (proc.stdin, proc.stdout, proc.stderr):
++                if stream is not None:
++                    with contextlib.suppress(OSError):
++                        stream.close()
+         raise
+     if sessionize and not timed_out:
+         # Normal exit — the overwhelmingly common path — sweeps too (#372), and it
+diff --git a/template/tests/test_check_leaf_concurrency.py b/template/tests/test_check_leaf_concurrency.py
+new file mode 100644
+index 0000000..ad64f41
+--- /dev/null
++++ b/template/tests/test_check_leaf_concurrency.py
+@@ -0,0 +1,538 @@
++"""Concurrent Check leaves (issue #1043; stdlib unittest — no deps).
++
++Run from the project root:  PYTHONPATH=src python -m unittest discover -s tests
++
++`[driver] check_leaf_concurrency` lets the Check beat's model leaves — the reviewer and every
++selected `[[leaves.advisory]]` leaf — start together, so a round costs the slowest leaf instead
++of the sum of them all. The default `1` keeps today's sequential order. Every leg drives the
++real beat, `driver.advance` from BUILT, with only the leaves' sandboxed runners
++(`leaves._run_review_sandboxed`, `leaves._run_advisory_sandboxed`) patched; the cancellation
++leg runs one leaf through the real retry loop and the real `progress.run_with_heartbeat`.
++
++The knob is set with `setattr` on a constructed Config, or read by `Config.load`: a test that
++imported or passed anything this change adds would fail to LOAD without it, and a module that
++does not load proves nothing.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import contextvars
++import io
++import os
++import shutil
++import signal
++import subprocess
++import tempfile
++import threading
++import time
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from pdca_harness import doctor, driver, lane, leaves, progress, state
++from pdca_harness.config import Config, LeafConfig
++
++TOY_BRIEF = Path(__file__).resolve().parents[1] / "examples" / "toy" / "brief.md"
++
++#: How long a leaf waits at the rendezvous for its siblings. Run one at a time, the first leaf
++#: waits this long, finds itself alone, and the leg fails naming it.
++RENDEZVOUS_SECS = 5.0
++
++#: The cancellation leg's real sibling: a stream-less (`generic`) leaf that would sleep 30 s.
++SLEEPER_ARGV = ["sh", "-c", "sleep 30"]
++
++
++def _stub_config(root: Path) -> Config:
++    return Config(
++        root=root,
++        bundle_root=root / "results",
++        process_dir=root / "process",
++        templates_dir=root / "templates",
++        default_branch="main",
++        tracker_system="github",
++        tracker_url="",
++        issue_id_example="#1",
++        builder=LeafConfig(mode="stub", family="claude"),
++        reviewer=LeafConfig(mode="stub", family="codex"),
++    )
++
++
++def _advisory(leaf_id: str | None, mode: str = "command", **extra) -> dict:
++    spec = {"role": "x", "mode": mode, **extra}
++    if leaf_id is not None:
++        spec["id"] = leaf_id
++    return spec
++
++
++class _Leaves:
++    """Stand-ins for the two sandboxed runners, recording what each leaf saw.
++
++    ``body(leaf_id)`` runs where the real runner would spawn the model; afterwards the leaf
++    files its artifact, as a real one does. Each call is recorded as it starts and ends, so a
++    leg can read the order, the threads, the lane slots and the most leaves ever in flight."""
++
++    def __init__(self, d: Path, body=None) -> None:
++        self.d = d
++        self.body = body or (lambda leaf_id: None)
++        self.lock = threading.Lock()
++        self.started: list[str] = []
++        self.threads: dict[str, threading.Thread] = {}
++        self.lanes: dict[str, int | None] = {}
++        self.context: dict[str, object] = {}
++        self.inflight = 0
++        self.max_inflight = 0
++        self.var: contextvars.ContextVar | None = None
++
++    def _run(self, leaf_id: str, artifact: Path) -> None:
++        with self.lock:
++            self.started.append(leaf_id)
++            self.threads[leaf_id] = threading.current_thread()
++            self.lanes[leaf_id] = lane.current()
++            if self.var is not None:
++                self.context[leaf_id] = self.var.get("<unset>")
++            self.inflight += 1
++            self.max_inflight = max(self.max_inflight, self.inflight)
++        try:
++            self.body(leaf_id)
++        finally:
++            with self.lock:
++                self.inflight -= 1
++        artifact.write_text(f"# {leaf_id}\n", encoding="utf-8")
++
++    def review(self, d: Path, cfg: Config) -> None:
++        self._run("reviewer", d / "check-review.md")
++
++    def advisory(self, d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
++        self._run(leaf_id, leaves.advisory_artifact(d, leaf_id))
++
++    @contextlib.contextmanager
++    def patched(self):
++        with mock.patch.object(leaves, "_run_review_sandboxed", self.review), \
++                mock.patch.object(leaves, "_run_advisory_sandboxed", self.advisory):
++            yield
++
++
++class _Rendezvous:
++    """An N-party meeting point with a short timeout. A leaf that times out — its siblings
++    never arrived while it waited — is recorded as never having overlapped."""
++
++    def __init__(self, parties: int) -> None:
++        self.barrier = threading.Barrier(parties, timeout=RENDEZVOUS_SECS)
++        self.alone: list[str] = []
++
++    def __call__(self, leaf_id: str) -> None:
++        try:
++            self.barrier.wait()
++        except threading.BrokenBarrierError:
++            self.alone.append(leaf_id)
++
++
++class CheckLeavesBase(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
++        self.cfg = _stub_config(self.tmp)
++        self.d = self._bundle("CONC")
++        self.addCleanup(lane.set_current, None)
++
++    def _bundle(self, name: str) -> Path:
++        """A BUILT bundle: the toy brief and a patch, no gate record yet."""
++        d = self.cfg.bundle(name)
++        d.mkdir(parents=True)
++        shutil.copyfile(TOY_BRIEF, d / "brief.md")
++        (d / "patch.diff").write_text("--- a/f\n+++ b/f\n", encoding="utf-8")
++        self.assertEqual(state.state(d), state.BUILT)
++        return d
++
++    def _command_leaves(self, *advisory_ids, reviewer: LeafConfig | None = None) -> None:
++        self.cfg.reviewer = reviewer or LeafConfig(mode="command", family="codex")
++        self.cfg.advisory_leaves = [_advisory(i) for i in advisory_ids]
++
++    def _advance(self, d: Path | None = None) -> str:
++        """`driver.advance` once, its stderr captured and returned."""
++        err = io.StringIO()
++        with contextlib.redirect_stderr(err):
++            driver.advance(d or self.d, self.cfg)
++        return err.getvalue()
++
++
++class Concurrency(CheckLeavesBase):
++    """(a) At width 0 every leaf reaches one shared rendezvous, so they overlapped; at width 1
++    they run one at a time, reviewer first, in today's order, on the driver's own thread."""
++
++    def test_width_zero_starts_every_leaf_together(self) -> None:
++        self._command_leaves("code-review", "security")
++        setattr(self.cfg, "check_leaf_concurrency", 0)
++        meet = _Rendezvous(3)
++        rec = _Leaves(self.d, meet)
++        with rec.patched():
++            self._advance()
++        for leaf_id in meet.alone:
++            self.fail(f"leaf {leaf_id!r} waited {RENDEZVOUS_SECS:g}s at the rendezvous alone: "
++                      "the Check leaves never overlapped (run one at a time)")
++        self.assertEqual(sorted(rec.started), ["code-review", "reviewer", "security"])
++        self.assertEqual(state.state(self.d), state.CHECKED)
++
++    def test_width_one_runs_them_in_todays_order(self) -> None:
++        self._command_leaves("code-review", "security")
++        setattr(self.cfg, "check_leaf_concurrency", 1)
++        rec = _Leaves(self.d, lambda _id: time.sleep(0.05))
++        with rec.patched():
++            self._advance()
++        self.assertEqual(rec.started, ["reviewer", "code-review", "security"])
++        self.assertEqual(rec.max_inflight, 1)
++        main = threading.main_thread()
++        self.assertTrue(all(t is main for t in rec.threads.values()),
++                        "width 1 must run on the driver's own thread, no pool")
++
++
++class Width(CheckLeavesBase):
++    """(b) Width k with n > k leaves: never more than k in flight, and k reached. Width 0
++    collapses to one at a time for an interactive reviewer and for colliding advisory ids."""
++
++    def test_at_most_k_in_flight(self) -> None:
++        self._command_leaves("a", "b", "c")   # n = 4
++        setattr(self.cfg, "check_leaf_concurrency", 2)
++        meet = _Rendezvous(2)  # reusable: each pair in flight meets, then the next pair
++        rec = _Leaves(self.d, meet)
++        with rec.patched():
++            self._advance()
++        for leaf_id in meet.alone:
++            self.fail(f"leaf {leaf_id!r} found no sibling in flight at width 2: the Check "
++                      "leaves ran one at a time")
++        self.assertEqual(rec.max_inflight, 2, "width 2 must bound the leaves in flight at 2")
++        self.assertEqual(sorted(rec.started), ["a", "b", "c", "reviewer"])
++
++    def _assert_sequential(self, rec: _Leaves, order: list[str]) -> None:
++        self.assertEqual(rec.started, order)
++        self.assertEqual(rec.max_inflight, 1)
++
++    def test_interactive_reviewer_runs_the_round_one_at_a_time(self) -> None:
++        self._command_leaves("a", "b", reviewer=LeafConfig(mode="command", family="codex",
++                                                           interactive=True))
++        setattr(self.cfg, "check_leaf_concurrency", 0)
++        rec = _Leaves(self.d, lambda _id: time.sleep(0.05))
++        with rec.patched():
++            self._advance()
++        self._assert_sequential(rec, ["reviewer", "a", "b"])
++
++    def test_two_advisory_leaves_with_one_id_run_one_at_a_time(self) -> None:
++        for ids, shared in ((["dup", "dup", "other"], "dup"),
++                            ([None, None, "other"], "advisory")):
++            with self.subTest(ids=ids):
++                d = self._bundle(f"DUP-{shared}")
++                self.cfg.reviewer = LeafConfig(mode="command", family="codex")
++                self.cfg.advisory_leaves = [_advisory(i) for i in ids]
++                setattr(self.cfg, "check_leaf_concurrency", 0)
++                rec = _Leaves(d, lambda _id: time.sleep(0.05))
++                with rec.patched():
++                    err = self._advance(d)
++                self._assert_sequential(rec, ["reviewer", shared, shared, "other"])
++                notes = [line for line in err.splitlines() if repr(shared) in line]
++                self.assertEqual(len(notes), 1, f"want one stderr note naming {shared!r}:\n{err}")
++
++
++class SameArtifacts(CheckLeavesBase):
++    """(c) A concurrent round leaves the same artifact paths as a sequential one — selection
++    (vendor-complement's decorrelation note included), placeholders and error logs."""
++
++    @staticmethod
++    def _artifacts(d: Path) -> list[str]:
++        return sorted(p.name for p in d.iterdir()
++                      if p.name == "check-review.md" or p.name.startswith("check-advisory-")
++                      or p.name.endswith(".error.log"))
++
++    def _round(self, name: str, width: int) -> list[str]:
++        d = self._bundle(name)
++        setattr(self.cfg, "check_leaf_concurrency", width)
++
++        def body(leaf_id: str) -> None:
++            if leaf_id == "flaky":  # a leaf that degraded: settled log + §6 placeholder
++                leaves.advisory_error_log(d, leaf_id).write_text(
++                    state.settled_record("----- attempt 1 — exit 1 -----\nboom\n"),
++                    encoding="utf-8")
++
++        with _Leaves(d, body).patched():
++            self._advance(d)
++        self.assertEqual(state.state(d), state.CHECKED)
++        return self._artifacts(d)
++
++    def test_concurrent_round_files_what_a_sequential_one_does(self) -> None:
++        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
++        self.cfg.advisory_leaves = [_advisory("code-review"), _advisory("flaky"),
++                                    _advisory("lens", mode="stub")]
++        sequential = self._round("SEQ", 1)
++        self.assertIn("check-advisory-flaky.error.log", sequential)
++        self.assertEqual(self._round("ALL", 0), sequential)
++
++    def test_stub_leaves(self) -> None:
++        self.cfg.advisory_leaves = [_advisory("a", mode="stub"), _advisory("b", mode="stub")]
++        self.assertEqual(self._round("ALL", 0), self._round("SEQ", 1))
++
++    def test_vendor_complement_selects_once_before_the_fan_out(self) -> None:
++        # No loop-telemetry.json: the builder family is unknown, so selection falls back to
++        # the first leaf and writes the decorrelation note — on the calling thread, once.
++        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
++        self.cfg.advisory_selection = {"mode": "vendor-complement"}
++        self.cfg.advisory_leaves = [_advisory("claude-lens", family="claude"),
++                                    _advisory("codex-lens", family="codex")]
++        sequential = self._round("SEQ", 1)
++        self.assertIn("check-advisory-decorrelation.md", sequential)
++        self.assertEqual(self._round("ALL", 0), sequential)
++
++
++class LaneIdentity(CheckLeavesBase):
++    """(d) A leaf on a worker thread resolves the caller's lane slot (worktree.path reads it)
++    and runs in a copy of the caller's contextvars context."""
++
++    def test_workers_carry_the_callers_slot_and_context(self) -> None:
++        self._command_leaves("a", "b")
++        setattr(self.cfg, "check_leaf_concurrency", 0)
++        var: contextvars.ContextVar[str] = contextvars.ContextVar("pdca-test-run")
++        for slot in (1, None):
++            with self.subTest(slot=slot):
++                d = self._bundle(f"LANE-{slot}")
++                rec = _Leaves(d, _Rendezvous(3))
++                rec.var = var
++                token = var.set(f"run-{slot}")
++                lane.set_current(slot)
++                try:
++                    with rec.patched():
++                        self._advance(d)
++                finally:
++                    lane.set_current(None)
++                    var.reset(token)
++                main = threading.main_thread()
++                self.assertTrue(all(t is not main for t in rec.threads.values()),
++                                "width 0 must run the leaves on worker threads")
++                self.assertEqual(rec.lanes, {"reviewer": slot, "a": slot, "b": slot})
++                self.assertEqual(rec.context, dict.fromkeys(("reviewer", "a", "b"),
++                                                            f"run-{slot}"))
++
++
++class Cancellation(CheckLeavesBase):
++    """(e) A raising leaf cancels its siblings: a running one kills its process group and
++    unwinds unsettled, the first exception propagates within seconds, and the next advance
++    re-runs exactly the leaves that did not finish."""
++
++    def test_raise_cancels_the_real_sleeper_and_resume_reruns_only_the_unfinished(self):
++        self._command_leaves("boom", "sleeper")  # boom first: run in order, it waits in vain
++        setattr(self.cfg, "check_leaf_concurrency", 0)
++        spawned: list[subprocess.Popen] = []
++        sleeper_spawned = threading.Event()
++        reviewer_done = threading.Event()
++        raised_at: list[float] = []
++        real_popen = subprocess.Popen
++
++        def popen(*args, **kw):
++            proc = real_popen(*args, **kw)
++            if list(args[0] if args else kw.get("args", [])) == SLEEPER_ARGV:
++                spawned.append(proc)
++                sleeper_spawned.set()
++            return proc
++
++        def kill_leftovers() -> None:
++            for proc in spawned:
++                with contextlib.suppress(OSError):
++                    os.killpg(proc.pid, signal.SIGKILL)
++                with contextlib.suppress(OSError):
++                    proc.kill()
++                proc.wait()
++        self.addCleanup(kill_leftovers)
++
++        def review(d: Path, cfg: Config) -> None:
++            (d / "check-review.md").write_text("# reviewer\n", encoding="utf-8")
++            reviewer_done.set()
++
++        def advisory(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
++            if leaf_id == "sleeper":
++                sandbox = self.tmp / "sleeper-sandbox"
++                sandbox.mkdir(exist_ok=True)
++                leaves._invoke_leaf_resilient(
++                    LeafConfig(mode="command", family="generic", argv=list(SLEEPER_ARGV)),
++                    sandbox, "review the patch",
++                    error_log=leaves.advisory_error_log(d, leaf_id),
++                    label=f"Advisory {leaf_id} {d.name}")
++                leaves.advisory_artifact(d, leaf_id).write_text("# sleeper\n", encoding="utf-8")
++                return
++            if not sleeper_spawned.wait(RENDEZVOUS_SECS):
++                raise RuntimeError("boom — but leaf 'sleeper' never started beside it")
++            reviewer_done.wait(RENDEZVOUS_SECS)
++            raised_at.append(time.monotonic())
++            raise RuntimeError("boom")
++
++        err = io.StringIO()
++        with mock.patch.object(progress.subprocess, "Popen", popen), \
++                mock.patch.object(leaves, "_run_review_sandboxed", review), \
++                mock.patch.object(leaves, "_run_advisory_sandboxed", advisory), \
++                contextlib.redirect_stderr(err), \
++                self.assertRaises(RuntimeError) as raised:
++            driver.advance(self.d, self.cfg)
++        returned_at = time.monotonic()
++
++        self.assertTrue(sleeper_spawned.is_set(),
++                        "leaf 'sleeper' never started beside 'boom': the Check leaves ran one "
++                        "at a time")
++        self.assertEqual(str(raised.exception), "boom", "the ORIGINAL exception must propagate")
++        self.assertLess(returned_at - raised_at[0], 5.0,
++                        "advance must re-raise within seconds, not wait out the 30 s sleeper")
++        sleeper = spawned[0]
++        self.assertIsNotNone(sleeper.poll(), "the sleeper's process outlived the cancel")
++        with self.assertRaises(ProcessLookupError, msg="the sleeper's process group survived"):
++            os.killpg(sleeper.pid, 0)
++        for log in (self.d / state.REVIEW_ERROR_LOG, leaves.advisory_error_log(self.d, "boom"),
++                    leaves.advisory_error_log(self.d, "sleeper")):
++            self.assertFalse(state.leaf_ran_and_failed(log),
++                             f"{log.name} is SETTLED: a cancelled leaf read as ran-and-failed")
++
++        # Resume (#369): the bundle is CHECKED, the reviewer finished; boom and the sleeper
++        # did not, so exactly those two run again.
++        self.assertEqual(state.state(self.d), state.CHECKED)
++        rec = _Leaves(self.d)
++        with rec.patched():
++            self._advance()
++        self.assertEqual(sorted(rec.started), ["boom", "sleeper"])
++        for leaf_id in ("boom", "sleeper"):
++            self.assertTrue(leaves.advisory_artifact(self.d, leaf_id).exists())
++
++
++class OutputPrefix(CheckLeavesBase):
++    """(f) At width > 1 a leaf's tee'd stderr and heartbeat lines start with `[<leaf-id>] `;
++    at width 1 they are what they were."""
++
++    def _reviewer_output(self, width: int) -> tuple[str, list[str], tuple]:
++        self._command_leaves("quiet")
++        setattr(self.cfg, "check_leaf_concurrency", width)
++        seen: dict[str, object] = {}
++
++        def review(d: Path, cfg: Config) -> None:
++            buf = io.StringIO()
++            with contextlib.redirect_stderr(buf):
++                seen["result"] = progress.run_with_heartbeat(
++                    ["sh", "-c", "echo x >&2; sleep 1.5"], tee_stderr=True, interval=1,
++                    label="Check review")
++            seen["stderr"] = buf.getvalue()
++            (d / "check-review.md").write_text("# reviewer\n", encoding="utf-8")
++
++        rec = _Leaves(self.d)
++        with mock.patch.object(leaves, "_run_review_sandboxed", review), \
++                mock.patch.object(leaves, "_run_advisory_sandboxed", rec.advisory):
++            self._advance()
++        lines = str(seen["stderr"]).splitlines(keepends=True)
++        tee = "".join(line for line in lines if "still working" not in line)
++        beats = [line for line in lines if "still working" in line]
++        self.assertTrue(beats, f"no heartbeat line in {seen['stderr']!r}")
++        return tee, beats, seen["result"]
++
++    def test_width_above_one_prefixes_each_line_with_the_leaf_id(self) -> None:
++        tee, beats, result = self._reviewer_output(0)
++        self.assertEqual(tee, "[reviewer] x\n")
++        for beat in beats:
++            self.assertTrue(beat.startswith("[reviewer] "), beat)
++        self.assertEqual(result[:2], (0, "x\n"), "the error-log tail stays unprefixed")
++
++    def test_width_one_output_is_unchanged(self) -> None:
++        tee, beats, result = self._reviewer_output(1)
++        self.assertEqual(tee, "x\n")
++        for beat in beats:
++            self.assertFalse(beat.startswith("["), beat)
++        self.assertEqual(result[:2], (0, "x\n"))
++
++
++class MemoryBudget(unittest.TestCase):
++    """(g) `pdca doctor` budgets the concurrent leaves' memory bounds against host RAM — and
++    prints no such row at all while they run one at a time. Host-independent: the bounds are
++    absurdly large or tiny, and the host probe is the patched `leaves._resolve_memory_cap`
++    seam (non-empty: enforceable; `[]`: this host cannot enforce it)."""
++
++    WRAPPER = ["systemd-run", "--user", "--scope", "--"]
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
++        leaves._MEMORY_CAP_DECISION.clear()
++        self.addCleanup(leaves._MEMORY_CAP_DECISION.clear)
++
++    def _cfg(self, width, bound: str, *, advisory_bound: str = "") -> Config:
++        cfg = _stub_config(self.tmp)
++        cfg.reviewer = LeafConfig(mode="command", family="generic", argv=["true"])
++        cfg.advisory_leaves = [
++            {"id": "a", "mode": "command", "family": "generic", "argv": ["true"]},
++            {"id": "b", "mode": "command", "family": "generic", "argv": ["true"],
++             **({"memory_max": advisory_bound} if advisory_bound else {})},
++        ]
++        cfg.leaf_memory_max = bound
++        setattr(cfg, "check_leaf_concurrency", width)
++        return cfg
++
++    def _rows(self, cfg: Config, wrapper: list[str]) -> list[str]:
++        leaves._MEMORY_CAP_DECISION.clear()
++        out = io.StringIO()
++        with mock.patch.object(leaves, "_resolve_memory_cap", return_value=list(wrapper)), \
++                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
++            doctor.run(cfg)
++        return [line for line in out.getvalue().splitlines()
++                if "check_leaf_concurrency" in line]
++
++    def _one(self, rows: list[str], status: str) -> str:
++        self.assertEqual(len(rows), 1, f"want one check_leaf_concurrency row, got {rows}")
++        self.assertTrue(rows[0].startswith(status), rows[0])
++        return rows[0]
++
++    def test_bounds_above_ram_warn(self) -> None:
++        row = self._one(self._rows(self._cfg(0, "1000T"), self.WRAPPER), doctor.WARN)
++        self.assertIn("lanes", row)
++        self.assertIn("memory_max", row)
++
++    @unittest.skipUnless(Path("/proc/meminfo").is_file(), "host RAM is read from /proc/meminfo")
++    def test_bounds_that_fit_are_ok(self) -> None:
++        self._one(self._rows(self._cfg(0, "1K"), self.WRAPPER), doctor.OK)
++
++    def test_a_concurrent_leaf_without_a_bound_warns(self) -> None:
++        row = self._one(self._rows(self._cfg(0, "1K", advisory_bound="off"), self.WRAPPER),
++                        doctor.WARN)
++        self.assertIn("nothing bounds the concurrent total", row)
++
++    def test_a_bound_the_host_cannot_enforce_warns(self) -> None:
++        row = self._one(self._rows(self._cfg(0, "1K"), []), doctor.WARN)
++        self.assertIn("systemd-run --user --scope", row)
++
++    def test_width_one_prints_no_row(self) -> None:
++        self.assertEqual(self._rows(self._cfg(1, "1000T"), self.WRAPPER), [])
++
++
++class KnobParsing(unittest.TestCase):
++    """`Config.load`: exactly a TOML integer >= 0 that is not a boolean, or "all" (= 0).
++    Anything else is one stderr note and 1; absent is 1 and says nothing."""
++
++    def _load(self, line: str) -> tuple[object, str]:
++        tmp = Path(tempfile.mkdtemp())
++        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
++        (tmp / "pdca.toml").write_text(
++            '[project]\ndefault_branch = "main"\n[driver]\n' + line, encoding="utf-8")
++        err = io.StringIO()
++        with contextlib.redirect_stderr(err):
++            cfg = Config.load(tmp)
++        return getattr(cfg, "check_leaf_concurrency", None), err.getvalue()
++
++    def test_accepted_values(self) -> None:
++        for line, want in (("", 1), ("check_leaf_concurrency = 1\n", 1),
++                           ("check_leaf_concurrency = 0\n", 0),
++                           ("check_leaf_concurrency = 3\n", 3),
++                           ('check_leaf_concurrency = "all"\n', 0)):
++            with self.subTest(line=line):
++                got, err = self._load(line)
++                self.assertEqual(got, want)
++                self.assertNotIn("check_leaf_concurrency", err)
++
++    def test_refused_values_read_as_one_with_a_note(self) -> None:
++        for raw in ("-1", "1.5", "true", "false", '"2"', '"ALL"'):
++            with self.subTest(raw=raw):
++                got, err = self._load(f"check_leaf_concurrency = {raw}\n")
++                self.assertEqual(got, 1)
++                self.assertEqual(err.count("check_leaf_concurrency"), 1, err)
++
++
++if __name__ == "__main__":
++    unittest.main()

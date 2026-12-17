@@ -1,0 +1,19 @@
+Extract the publisher’s checkout-copy, environment-scrubbing and Git-refusal code into an independently importable module while preserving the existing behavior and callers.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines a falsifiable boundary for all 18 names, a fresh-interpreter import check, and compatibility for existing callers (`brief.md:8`, `brief.md:39`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, six tests asserted that the standalone module was absent and the seventh found all 18 definitions still in `leaves.py` (`template/tests/test_publisher_confine_boundary.py:179`, `template/tests/test_publisher_confine_boundary.py:194`). |
+| C3 Change | PASS | All 18 moved definitions and the trust-boundary rationale match the base, and the publish and workspace-admission entry points retain their behavior (`template/src/pdca_harness/publisher_confine.py:28`, `template/src/pdca_harness/leaves.py:79`, `template/src/pdca_harness/leaves.py:11110`). |
+| C4 Verification (red→green) | PASS | The same seven tests failed by assertion on the stashed base and passed after the patch was restored. The frozen gate recorded the same results (`gate-logs/C4-verify.log:10`, `gate-logs/C4-verify.log:124`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Keep the compatibility test focused on the 18 `leaves` exports so #1076 can switch `sweep.py` to direct imports. Repointing its three references in memory produced three `AttributeError`s because the test requires `sweep.leaves` (`template/tests/test_publisher_confine_boundary.py:212`, `template/src/pdca_harness/sweep.py:45`, `brief.md:55`). |
+| T1 Structure | PASS | The extracted code has one definition per name, keeps the publish banner with its entry point, and loads without importing `leaves` or `publish` in a fresh interpreter (`template/src/pdca_harness/leaves.py:11103`, `template/tests/test_publisher_confine_boundary.py:182`, `template/tests/test_publisher_confine_boundary.py:258`). |
+| T2 Shape | PASS | The updated docs point to the owner of the scrub policy. Local lint, site rendering, 720 relative-link checks and the ADR index passed, consistent with the lint and render evidence in both frozen docs logs (`docs/03-plan.md:509`, `gate-logs/T2-docs.log:11`, `gate-logs/host-ci-docs.log:11`). |
+| T3 Runtime | PASS | All 157 affected tests and all seven boundary tests in a fresh Copier render passed locally. The frozen log records 61 root tests including release-update cases and 4,086 driver tests with five skips. The supplied snapshot has no release tags for a local update rerun (`gate-logs/T3-suite.log:77`, `gate-logs/T3-suite.log:93`, `gate-logs/T3-suite.log:3878`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The gate deferred the audit to its required publish rerun (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the merged and closed/rejected prior-art search covers the affected paths before signing off. The brief records searches for `leaves.py` and `sweep.py`, but the supplied checkout has one synthetic base commit and no remote, so the claimed #932 history and closed PRs could not be independently confirmed (`brief.md:75`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether an independently importable, behavior-preserving publisher boundary meets this slice of #505’s reviewability goal, with the sweep dependency change assigned to #1076 (`template/src/pdca_harness/publisher_confine.py:4`, `template/src/pdca_harness/sweep.py:45`, `brief.md:35`). |
+
+The production-path scanner recognized the added test’s production import. An in-memory check also confirmed that the source audit now catches the prior round’s lazy `from pdca_harness import leaves` case (`gate-logs/C5-prod-path.log:10`, `template/tests/test_publisher_confine_boundary.py:124`).
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,880 @@
+"""Concurrent Check leaves (issue #1043; stdlib unittest — no deps).
+
+Run from the project root:  PYTHONPATH=src python -m unittest discover -s tests
+
+`[driver] check_leaf_concurrency` lets the Check beat's model leaves — the reviewer and every
+selected `[[leaves.advisory]]` leaf — start together, so a round costs the slowest leaf instead
+of the sum of them all. The default `1` keeps today's sequential order. Every runner leg drives
+the real beat, `driver.advance` from BUILT (and from CHECKED for the #369 resume), with only the
+leaves' sandboxed runners (`leaves._run_review_sandboxed`, `leaves._run_advisory_sandboxed`)
+patched.
+
+`Cancellation` puts a leaf in each place a cancel can find it, through the real code that holds
+it there: the wait loop of the real `progress.run_with_heartbeat`, reached through the real
+retry loop (a stream-less `generic` sleeper; one that never reads its prompt; one whose
+descendant ignores SIGTERM; one whose descendant left its process group), the retry loop's
+backoff (only `leaves._invoke` stands in, for a transient death), and the queue. A sibling that
+raises cancels the round from its worker; Ctrl-C — SIGINT to the driver's own thread — cancels
+it through the runner's interrupt arm, which no raising sibling reaches.
+
+The knob is set with `setattr` on a constructed Config, or read by `Config.load`, and the cancel
+scope's own API is looked up when a test runs: a test that imported or passed anything this
+change adds would fail to LOAD without it, and a module that does not load proves nothing.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import contextvars
+import io
+import os
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from pdca_harness import doctor, driver, lane, leaves, progress, state
+from pdca_harness.config import Config, LeafConfig
+
+TOY_BRIEF = Path(__file__).resolve().parents[1] / "examples" / "toy" / "brief.md"
+
+#: How long a leaf waits at the rendezvous for its siblings. Run one at a time, the first leaf
+#: waits this long, finds itself alone, and the leg fails naming it.
+RENDEZVOUS_SECS = 5.0
+
+#: How soon a cancelled round must re-raise — the sleepers below would take 30 s.
+CANCEL_SECS = 5.0
+
+#: The same bound where the cancel has to outlast a process that shrugs off the first kill
+#: (SIGTERM, then the sweep's 2 s grace) or that holds a pipe from outside the group.
+STUBBORN_SECS = 8.0
+
+#: How long a raising sibling lets the sleeper run first: long enough that the sleeper is
+#: blocked in its wait loop's `proc.wait` — the 15 s heartbeat interval, unless the wait
+#: looks at the cancel event more often — as a leaf that has run for minutes is.
+IN_FLIGHT_SECS = 0.5
+
+#: The cancellation legs' real sibling: a stream-less (`generic`) leaf that would sleep 30 s.
+SLEEPER_ARGV = ["sh", "-c", "sleep 30"]
+
+#: A prompt far beyond a pipe's buffer (64 KiB on Linux): written to a child that never reads
+#: its stdin, the write blocks until the child is gone.
+BIG_PROMPT = "review the patch\n" * 65536
+
+
+def _stub_config(root: Path) -> Config:
+    return Config(
+        root=root,
+        bundle_root=root / "results",
+        process_dir=root / "process",
+        templates_dir=root / "templates",
+        default_branch="main",
+        tracker_system="github",
+        tracker_url="",
+        issue_id_example="#1",
+        builder=LeafConfig(mode="stub", family="claude"),
+        reviewer=LeafConfig(mode="stub", family="codex"),
+    )
+
+
+def _advisory(leaf_id: str | None, mode: str = "command", **extra) -> dict:
+    spec = {"role": "x", "mode": mode, **extra}
+    if leaf_id is not None:
+        spec["id"] = leaf_id
+    return spec
+
+
+def _group_gone(pgid: int, within: float = 1.0) -> bool:
+    """No live member left in process group ``pgid`` (``progress._group_alive``, the harness's
+    own zombie-aware probe), allowing ``within`` seconds for a just-killed one to die."""
+    deadline = time.monotonic() + within
+    while progress._group_alive(pgid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+class _Leaves:
+    """Stand-ins for the two sandboxed runners, recording what each leaf saw.
+
+    ``body(leaf_id)`` runs where the real runner would spawn the model; afterwards the leaf
+    files its artifact, as a real one does. Each call is recorded as it starts and ends, so a
+    leg can read the order, the threads, the lane slots and the most leaves ever in flight."""
+
+    def __init__(self, d: Path, body=None) -> None:
+        self.d = d
+        self.body = body or (lambda leaf_id: None)
+        self.lock = threading.Lock()
+        self.started: list[str] = []
+        self.threads: dict[str, threading.Thread] = {}
+        self.lanes: dict[str, int | None] = {}
+        self.context: dict[str, object] = {}
+        self.inflight = 0
+        self.max_inflight = 0
+        self.var: contextvars.ContextVar | None = None
+
+    def _run(self, leaf_id: str, artifact: Path) -> None:
+        with self.lock:
+            self.started.append(leaf_id)
+            self.threads[leaf_id] = threading.current_thread()
+            self.lanes[leaf_id] = lane.current()
+            if self.var is not None:
+                self.context[leaf_id] = self.var.get("<unset>")
+            self.inflight += 1
+            self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            self.body(leaf_id)
+        finally:
+            with self.lock:
+                self.inflight -= 1
+        artifact.write_text(f"# {leaf_id}\n", encoding="utf-8")
+
+    def review(self, d: Path, cfg: Config) -> None:
+        self._run("reviewer", d / "check-review.md")
+
+    def advisory(self, d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
+        self._run(leaf_id, leaves.advisory_artifact(d, leaf_id))
+
+    @contextlib.contextmanager
+    def patched(self):
+        with mock.patch.object(leaves, "_run_review_sandboxed", self.review), \
+                mock.patch.object(leaves, "_run_advisory_sandboxed", self.advisory):
+            yield
+
+
+class _Rendezvous:
+    """An N-party meeting point with a short timeout. A leaf that times out — its siblings
+    never arrived while it waited — is recorded as never having overlapped."""
+
+    def __init__(self, parties: int) -> None:
+        self.barrier = threading.Barrier(parties, timeout=RENDEZVOUS_SECS)
+        self.alone: list[str] = []
+
+    def __call__(self, leaf_id: str) -> None:
+        try:
+            self.barrier.wait()
+        except threading.BrokenBarrierError:
+            self.alone.append(leaf_id)
+
+
+class _Spawns:
+    """Watches ``subprocess.Popen`` for one argv — the real child a leaf's real
+    ``progress.run_with_heartbeat`` spawns — recording each such child and the session it
+    runs in, calling ``then()`` once it is up, and killing any the test leaves behind."""
+
+    def __init__(self, test: unittest.TestCase, argv: list[str], then=None) -> None:
+        self.argv = list(argv)
+        self.then = then
+        self.procs: list[subprocess.Popen] = []
+        self.sessions: dict[int, int | None] = {}
+        self.up = threading.Event()
+        test.addCleanup(self._kill)
+
+    def _kill(self) -> None:
+        for proc in self.procs:
+            with contextlib.suppress(OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                proc.kill()
+            proc.wait()
+
+    @contextlib.contextmanager
+    def watching(self):
+        real = subprocess.Popen
+
+        def popen(*args, **kw):
+            proc = real(*args, **kw)
+            if list(args[0] if args else kw.get("args", [])) == self.argv:
+                self.procs.append(proc)
+                try:
+                    self.sessions[proc.pid] = os.getsid(proc.pid)
+                except OSError:
+                    self.sessions[proc.pid] = None
+                self.up.set()
+                if self.then is not None:
+                    self.then()
+            return proc
+
+        with mock.patch.object(progress.subprocess, "Popen", popen):
+            yield self
+
+
+class CheckLeavesBase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg = _stub_config(self.tmp)
+        self.d = self._bundle("CONC")
+        self.addCleanup(lane.set_current, None)
+
+    def _bundle(self, name: str) -> Path:
+        """A BUILT bundle: the toy brief and a patch, no gate record yet."""
+        d = self.cfg.bundle(name)
+        d.mkdir(parents=True)
+        shutil.copyfile(TOY_BRIEF, d / "brief.md")
+        (d / "patch.diff").write_text("--- a/f\n+++ b/f\n", encoding="utf-8")
+        self.assertEqual(state.state(d), state.BUILT)
+        return d
+
+    def _command_leaves(self, *advisory_ids, reviewer: LeafConfig | None = None) -> None:
+        self.cfg.reviewer = reviewer or LeafConfig(mode="command", family="codex")
+        self.cfg.advisory_leaves = [_advisory(i) for i in advisory_ids]
+
+    def _advance(self, d: Path | None = None) -> str:
+        """`driver.advance` once, its stderr captured and returned."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            driver.advance(d or self.d, self.cfg)
+        return err.getvalue()
+
+
+class Concurrency(CheckLeavesBase):
+    """(a) At width 0 every leaf reaches one shared rendezvous, so they overlapped; at width 1
+    they run one at a time, reviewer first, in today's order, on the driver's own thread."""
+
+    def test_width_zero_starts_every_leaf_together(self) -> None:
+        self._command_leaves("code-review", "security")
+        setattr(self.cfg, "check_leaf_concurrency", 0)
+        meet = _Rendezvous(3)
+        rec = _Leaves(self.d, meet)
+        with rec.patched():
+            self._advance()
+        for leaf_id in meet.alone:
+            self.fail(f"leaf {leaf_id!r} waited {RENDEZVOUS_SECS:g}s at the rendezvous alone: "
+                      "the Check leaves never overlapped (run one at a time)")
+        self.assertEqual(sorted(rec.started), ["code-review", "reviewer", "security"])
+        self.assertEqual(state.state(self.d), state.CHECKED)
+
+    def test_width_one_runs_them_in_todays_order(self) -> None:
+        self._command_leaves("code-review", "security")
+        setattr(self.cfg, "check_leaf_concurrency", 1)
+        rec = _Leaves(self.d, lambda _id: time.sleep(0.05))
+        with rec.patched():
+            self._advance()
+        self.assertEqual(rec.started, ["reviewer", "code-review", "security"])
+        self.assertEqual(rec.max_inflight, 1)
+        main = threading.main_thread()
+        self.assertTrue(all(t is main for t in rec.threads.values()),
+                        "width 1 must run on the driver's own thread, no pool")
+
+
+class Width(CheckLeavesBase):
+    """(b) Width k with n > k leaves: never more than k in flight, and k reached. Width 0
+    collapses to one at a time for an interactive reviewer and for colliding advisory ids."""
+
+    def test_at_most_k_in_flight(self) -> None:
+        self._command_leaves("a", "b", "c")   # n = 4
+        setattr(self.cfg, "check_leaf_concurrency", 2)
+        meet = _Rendezvous(2)  # reusable: each pair in flight meets, then the next pair
+        rec = _Leaves(self.d, meet)
+        with rec.patched():
+            self._advance()
+        for leaf_id in meet.alone:
+            self.fail(f"leaf {leaf_id!r} found no sibling in flight at width 2: the Check "
+                      "leaves ran one at a time")
+        self.assertEqual(rec.max_inflight, 2, "width 2 must bound the leaves in flight at 2")
+        self.assertEqual(sorted(rec.started), ["a", "b", "c", "reviewer"])
+
+    def _assert_sequential(self, rec: _Leaves, order: list[str]) -> None:
+        self.assertEqual(rec.started, order)
+        self.assertEqual(rec.max_inflight, 1)
+
+    def test_interactive_reviewer_runs_the_round_one_at_a_time(self) -> None:
+        self._command_leaves("a", "b", reviewer=LeafConfig(mode="command", family="codex",
+                                                           interactive=True))
+        setattr(self.cfg, "check_leaf_concurrency", 0)
+        rec = _Leaves(self.d, lambda _id: time.sleep(0.05))
+        with rec.patched():
+            err = self._advance()
+        self._assert_sequential(rec, ["reviewer", "a", "b"])
+        notes = [line for line in err.splitlines() if "one at a time" in line]
+        self.assertEqual(len(notes), 1, f"want one stderr note saying why:\n{err}")
+        self.assertIn("interactive", notes[0])
+        # Config alone decides it, so a resumed round that does not run the reviewer stays
+        # one at a time too — the round `pdca doctor` budgets no fan-out for.
+        for leaf_id in ("a", "b"):
+            leaves.advisory_artifact(self.d, leaf_id).unlink()
+        rec = _Leaves(self.d, lambda _id: time.sleep(0.05))
+        with rec.patched():
+            self._advance()
+        self._assert_sequential(rec, ["a", "b"])
+
+    def test_two_advisory_leaves_with_one_id_run_one_at_a_time(self) -> None:
+        for ids, shared in ((["dup", "dup", "other"], "dup"),
+                            ([None, None, "other"], "advisory")):
+            with self.subTest(ids=ids):
+                d = self._bundle(f"DUP-{shared}")
+                self.cfg.reviewer = LeafConfig(mode="command", family="codex")
+                self.cfg.advisory_leaves = [_advisory(i) for i in ids]
+                setattr(self.cfg, "check_leaf_concurrency", 0)
+                rec = _Leaves(d, lambda _id: time.sleep(0.05))
+                with rec.patched():
+                    err = self._advance(d)
+                self._assert_sequential(rec, ["reviewer", shared, shared, "other"])
+                notes = [line for line in err.splitlines() if repr(shared) in line]
+                self.assertEqual(len(notes), 1, f"want one stderr note naming {shared!r}:\n{err}")
+
+
+class SameArtifacts(CheckLeavesBase):
+    """(c) A concurrent round leaves the same artifact paths as a sequential one — selection
+    (vendor-complement's decorrelation note included), placeholders and error logs."""
+
+    @staticmethod
+    def _artifacts(d: Path) -> list[str]:
+        return sorted(p.name for p in d.iterdir()
+                      if p.name == "check-review.md" or p.name.startswith("check-advisory-")
+                      or p.name.endswith(".error.log"))
+
+    def _round(self, name: str, width: int) -> list[str]:
+        d = self._bundle(name)
+        setattr(self.cfg, "check_leaf_concurrency", width)
+
+        def body(leaf_id: str) -> None:
+            if leaf_id == "flaky":  # a leaf that degraded: settled log + §6 placeholder
+                leaves.advisory_error_log(d, leaf_id).write_text(
+                    state.settled_record("----- attempt 1 — exit 1 -----\nboom\n"),
+                    encoding="utf-8")
+
+        with _Leaves(d, body).patched():
+            self._advance(d)
+        self.assertEqual(state.state(d), state.CHECKED)
+        return self._artifacts(d)
+
+    def test_concurrent_round_files_what_a_sequential_one_does(self) -> None:
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
+        self.cfg.advisory_leaves = [_advisory("code-review"), _advisory("flaky"),
+                                    _advisory("lens", mode="stub")]
+        sequential = self._round("SEQ", 1)
+        self.assertIn("check-advisory-flaky.error.log", sequential)
+        self.assertEqual(self._round("ALL", 0), sequential)
+
+    def test_stub_leaves(self) -> None:
+        self.cfg.advisory_leaves = [_advisory("a", mode="stub"), _advisory("b", mode="stub")]
+        self.assertEqual(self._round("ALL", 0), self._round("SEQ", 1))
+
+    def test_vendor_complement_selects_what_a_sequential_round_does(self) -> None:
+        # No loop-telemetry.json: the builder family is unknown, so selection falls back to
+        # the first leaf and files the decorrelation note.
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
+        self.cfg.advisory_selection = {"mode": "vendor-complement"}
+        self.cfg.advisory_leaves = [_advisory("claude-lens", family="claude"),
+                                    _advisory("codex-lens", family="codex")]
+        sequential = self._round("SEQ", 1)
+        self.assertIn("check-advisory-decorrelation.md", sequential)
+        self.assertEqual(self._round("ALL", 0), sequential)
+
+
+class LaneIdentity(CheckLeavesBase):
+    """(d) A leaf on a worker thread resolves the caller's lane slot (worktree.path reads it)
+    and runs in a copy of the caller's contextvars context."""
+
+    def test_workers_carry_the_callers_slot_and_context(self) -> None:
+        self._command_leaves("a", "b")
+        setattr(self.cfg, "check_leaf_concurrency", 0)
+        var: contextvars.ContextVar[str] = contextvars.ContextVar("pdca-test-run")
+        for slot in (1, None):
+            with self.subTest(slot=slot):
+                d = self._bundle(f"LANE-{slot}")
+                rec = _Leaves(d, _Rendezvous(3))
+                rec.var = var
+                token = var.set(f"run-{slot}")
+                lane.set_current(slot)
+                try:
+                    with rec.patched():
+                        self._advance(d)
+                finally:
+                    lane.set_current(None)
+                    var.reset(token)
+                main = threading.main_thread()
+                self.assertTrue(all(t is not main for t in rec.threads.values()),
+                                "width 0 must run the leaves on worker threads")
+                self.assertEqual(rec.lanes, {"reviewer": slot, "a": slot, "b": slot})
+                self.assertEqual(rec.context, dict.fromkeys(("reviewer", "a", "b"),
+                                                            f"run-{slot}"))
+
+
+class Cancellation(CheckLeavesBase):
+    """(e) A cancelled round: a leaf still running kills its whole process group and unwinds
+    unsettled, a leaf still queued never starts, a leaf that finished keeps its artifact, the
+    first exception propagates within seconds — and the next advance re-runs exactly the
+    leaves that did not finish (#369).
+
+    The legs where a sibling raises cancel the round from that sibling's worker; the Ctrl-C
+    leg (SIGINT to the driver's own thread, as a terminal delivers it with `lanes = 1`) is the
+    one that takes the runner's interrupt arm on the waiting thread."""
+
+    def _real_leaf(self, d: Path, leaf_id: str, argv: list[str], prompt: str) -> None:
+        """The way a command advisory leaf reaches its child: the real retry loop
+        (`leaves._invoke_leaf_resilient`, its #540 error log) and, through `leaves._invoke`,
+        the real `progress.run_with_heartbeat` — for a stream-less `generic` leaf."""
+        sandbox = self.tmp / f"{leaf_id}-sandbox"
+        sandbox.mkdir(exist_ok=True)
+        failed = leaves._invoke_leaf_resilient(
+            LeafConfig(mode="command", family="generic", argv=list(argv)), sandbox, prompt,
+            error_log=leaves.advisory_error_log(d, leaf_id),
+            label=f"Advisory {leaf_id} {d.name}")
+        if failed is None:
+            leaves.advisory_artifact(d, leaf_id).write_text(f"# {leaf_id}\n", encoding="utf-8")
+
+    def _review_at_once(self, done: threading.Event):
+        def review(d: Path, cfg: Config) -> None:
+            (d / "check-review.md").write_text("# reviewer\n", encoding="utf-8")
+            done.set()
+        return review
+
+    def _cancelled_by_a_raise(self, argv: list[str], prompt: str = "review the patch", *,
+                              ready: Path | None = None) -> tuple[_Spawns, float, str]:
+        """`advance` from BUILT at width 0 with three leaves: the reviewer, which files its
+        artifact at once; `boom`, which raises once `sleeper` is up (and its child has made
+        ``ready``, when given), the reviewer is done and :data:`IN_FLIGHT_SECS` have passed;
+        and `sleeper`, on the real path to its child (``argv``, fed ``prompt``). Returns the
+        child's watcher, the seconds from boom's raise to advance's, and advance's stderr."""
+        self._command_leaves("boom", "sleeper")  # boom first: run in order, it waits in vain
+        setattr(self.cfg, "check_leaf_concurrency", 0)
+        spawns = _Spawns(self, argv)
+        reviewer_done = threading.Event()
+        raised_at: list[float] = []
+
+        def advisory(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
+            if leaf_id == "sleeper":
+                self._real_leaf(d, leaf_id, argv, prompt)
+                return
+            if not spawns.up.wait(RENDEZVOUS_SECS):
+                raise RuntimeError("boom — but leaf 'sleeper' never started beside it")
+            deadline = time.monotonic() + RENDEZVOUS_SECS
+            while ready is not None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            reviewer_done.wait(RENDEZVOUS_SECS)
+            time.sleep(IN_FLIGHT_SECS)
+            raised_at.append(time.monotonic())
+            raise RuntimeError("boom")
+
+        err = io.StringIO()
+        with spawns.watching(), \
+                mock.patch.object(leaves, "_run_review_sandboxed",
+                                  self._review_at_once(reviewer_done)), \
+                mock.patch.object(leaves, "_run_advisory_sandboxed", advisory), \
+                contextlib.redirect_stderr(err), \
+                self.assertRaises(RuntimeError) as raised:
+            driver.advance(self.d, self.cfg)
+        returned_at = time.monotonic()
+        self.assertTrue(spawns.up.is_set(),
+                        "leaf 'sleeper' never started beside 'boom': the Check leaves ran one "
+                        "at a time")
+        self.assertEqual(str(raised.exception), "boom", "the ORIGINAL exception must propagate")
+        return spawns, returned_at - raised_at[0], err.getvalue()
+
+    def _assert_cancelled(self, spawns: _Spawns, *advisory_ids: str) -> None:
+        """The sleeper's child is gone, and so is every member of its process group; it ran
+        in a session of its own (a terminal's Ctrl-C reaches only the driver); and no leaf's
+        error log reads as SETTLED — a cancelled leaf is unfinished, not ran-and-failed."""
+        sleeper = spawns.procs[0]
+        self.assertIsNotNone(sleeper.poll(), "the sleeper's process outlived the cancel")
+        self.assertTrue(_group_gone(sleeper.pid),
+                        "a member of the sleeper's process group outlived the cancel")
+        self.assertEqual(spawns.sessions[sleeper.pid], sleeper.pid,
+                         "the pooled `generic` child ran in the driver's session, where the "
+                         "terminal's Ctrl-C would kill it into a settled failure")
+        for log in [self.d / state.REVIEW_ERROR_LOG,
+                    *(leaves.advisory_error_log(self.d, i) for i in advisory_ids)]:
+            self.assertFalse(state.leaf_ran_and_failed(log),
+                             f"{log.name} is SETTLED: a cancelled leaf read as ran-and-failed")
+
+    def _assert_resume_reruns(self, *unfinished: str) -> None:
+        """The bundle is CHECKED; the next advance re-runs exactly ``unfinished``."""
+        self.assertEqual(state.state(self.d), state.CHECKED)
+        rec = _Leaves(self.d)
+        with rec.patched():
+            self._advance()
+        self.assertEqual(sorted(rec.started), sorted(unfinished))
+        for leaf_id in unfinished:
+            if leaf_id != "reviewer":
+                self.assertTrue(leaves.advisory_artifact(self.d, leaf_id).exists())
+
+    def test_raise_cancels_the_real_sleeper_and_resume_reruns_only_the_unfinished(self):
+        spawns, took, _err = self._cancelled_by_a_raise(SLEEPER_ARGV)
+        self.assertLess(took, CANCEL_SECS,
+                        "advance must re-raise within seconds, not wait out the 30 s sleeper")
+        self._assert_cancelled(spawns, "boom", "sleeper")
+        self._assert_resume_reruns("boom", "sleeper")
+
+    def test_a_child_that_never_reads_its_prompt_cannot_hold_the_cancel(self) -> None:
+        spawns, took, _err = self._cancelled_by_a_raise(SLEEPER_ARGV, BIG_PROMPT)
+        self.assertLess(took, CANCEL_SECS,
+                        "the prompt write to a child that never reads it held the cancel")
+        self._assert_cancelled(spawns, "boom", "sleeper")
+
+    def test_a_descendant_that_ignores_sigterm_is_swept(self) -> None:
+        # The descendant ignores SIGTERM, then says so (`ready`), and holds the leaf's stderr
+        # pipe for 30 s: killing the group's leader alone leaves that pipe — and the leaf's
+        # reader on it — open.
+        ready = self.tmp / "stubborn.ready"
+        argv = ["sh", "-c", f"(trap '' TERM; : > '{ready}'; exec sleep 30) & exec sleep 30"]
+        spawns, took, err = self._cancelled_by_a_raise(argv, ready=ready)
+        self.assertTrue(ready.exists(), "the SIGTERM-proof descendant never got ready")
+        self.assertLess(took, STUBBORN_SECS,
+                        "a descendant that ignored SIGTERM held the leaf's pipe, and the round")
+        self._assert_cancelled(spawns, "boom", "sleeper")
+        swept = [line for line in err.splitlines() if "swept surviving processes" in line]
+        self.assertEqual(len(swept), 1, err)
+        self.assertTrue(swept[0].startswith("[sleeper] "), swept[0])
+
+    def test_a_process_outside_the_group_cannot_hold_the_round(self) -> None:
+        if shutil.which("setsid") is None:
+            self.skipTest("needs setsid(1) for a descendant that leaves its process group")
+        pidfile = self.tmp / "escapee.pid"
+
+        def kill_escapee() -> None:
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(pidfile.read_text(encoding="utf-8")), signal.SIGKILL)
+        self.addCleanup(kill_escapee)
+        # In a session of its own (it writes `pidfile` once there), so the group kill never
+        # reaches it; it holds the leaf's stderr pipe for 30 s, the reader blocked on it — and
+        # a pipe cannot be closed under a reader blocked in it. The leaf unwinds without that
+        # reader.
+        argv = ["sh", "-c", "setsid sh -c 'echo $$ > \"$0\"; exec sleep 30' "
+                f"'{pidfile}' & exec sleep 30"]
+        spawns, took, _err = self._cancelled_by_a_raise(argv, ready=pidfile)
+        self.assertTrue(pidfile.exists(), "the descendant never left the leaf's group")
+        self.assertLess(took, STUBBORN_SECS,
+                        "a process outside the leaf's group held its pipe, and the round")
+        self._assert_cancelled(spawns, "boom", "sleeper")
+
+    def test_a_leaf_in_its_retry_backoff_unwinds_without_another_attempt(self) -> None:
+        self._command_leaves("boom", "flaky")  # boom first: run in order, it waits in vain
+        setattr(self.cfg, "check_leaf_concurrency", 0)
+        attempts: list[float] = []
+        failed_once = threading.Event()
+        reviewer_done = threading.Event()
+        raised_at: list[float] = []
+
+        def transient_death(leaf: LeafConfig, workdir: Path, prompt: str, **kw) -> None:
+            attempts.append(time.monotonic())
+            failed_once.set()
+            # Died before emitting any work: transient, so the loop backs off 4 s, then 8 s.
+            raise leaves.LeafError(1, list(leaf.argv), produced=False)
+
+        def advisory(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
+            if leaf_id == "flaky":
+                self._real_leaf(d, leaf_id, ["true"], "review the patch")
+                return
+            if not failed_once.wait(RENDEZVOUS_SECS):
+                raise RuntimeError("boom — but leaf 'flaky' never started beside it")
+            reviewer_done.wait(RENDEZVOUS_SECS)
+            time.sleep(0.2)  # flaky is in its 4 s backoff now
+            raised_at.append(time.monotonic())
+            raise RuntimeError("boom")
+
+        err = io.StringIO()
+        with mock.patch.object(leaves, "_invoke", transient_death), \
+                mock.patch.object(leaves, "_run_review_sandboxed",
+                                  self._review_at_once(reviewer_done)), \
+                mock.patch.object(leaves, "_run_advisory_sandboxed", advisory), \
+                contextlib.redirect_stderr(err), \
+                self.assertRaises(RuntimeError) as raised:
+            driver.advance(self.d, self.cfg)
+        returned_at = time.monotonic()
+        self.assertTrue(failed_once.is_set(), "leaf 'flaky' never started beside 'boom': the "
+                        "Check leaves ran one at a time")
+        self.assertEqual(str(raised.exception), "boom")
+        self.assertLess(returned_at - raised_at[0], 2.0,
+                        "a leaf in its 4 s retry backoff must unwind on the cancel, not sleep "
+                        "the backoff out")
+        self.assertEqual(len(attempts), 1, "a cancelled leaf started another attempt")
+        log = leaves.advisory_error_log(self.d, "flaky")
+        self.assertIn("attempt 1", log.read_text(encoding="utf-8"),
+                      "attempt 1's record (#540) must stay on disk for the post-mortem")
+        self.assertFalse(state.leaf_ran_and_failed(log),
+                         "flaky's error log is SETTLED: a cancelled leaf read as ran-and-failed")
+        retries = [line for line in err.getvalue().splitlines() if "transient infra" in line]
+        self.assertEqual(len(retries), 1, err.getvalue())
+        self.assertTrue(retries[0].startswith("[flaky] leaves: "), retries[0])
+        self._assert_resume_reruns("boom", "flaky")
+
+    def test_a_leaf_still_queued_never_starts(self) -> None:
+        # Width 2, three leaves: `b` (a stub, which would file its artifact at once) waits for
+        # a free worker. The reviewer raises while `a` still runs, its own worker free first.
+        self.cfg.reviewer = LeafConfig(mode="command", family="codex")
+        self.cfg.advisory_leaves = [_advisory("a"), _advisory("b", mode="stub")]
+        setattr(self.cfg, "check_leaf_concurrency", 2)
+        a_running = threading.Event()
+        reviewer_raised = threading.Event()
+
+        def body(leaf_id: str) -> None:
+            if leaf_id == "reviewer":
+                if not a_running.wait(RENDEZVOUS_SECS):
+                    raise RuntimeError("reviewer — but leaf 'a' never started beside it")
+                reviewer_raised.set()
+                raise RuntimeError("reviewer")
+            a_running.set()
+            reviewer_raised.wait(RENDEZVOUS_SECS)
+            time.sleep(0.3)  # still running while the reviewer's worker looks for more work
+
+        rec = _Leaves(self.d, body)
+        with rec.patched(), self.assertRaises(RuntimeError) as raised:
+            self._advance()
+        self.assertTrue(a_running.is_set(), "leaf 'a' never started beside the reviewer: the "
+                        "Check leaves ran one at a time")
+        self.assertEqual(str(raised.exception), "reviewer")
+        self.assertEqual(sorted(rec.started), ["a", "reviewer"])
+        self.assertTrue(leaves.advisory_artifact(self.d, "a").exists(),
+                        "leaf 'a' finished: its artifact stands")
+        self.assertFalse(leaves.advisory_artifact(self.d, "b").exists(),
+                         "leaf 'b' started after its round was cancelled")
+        self._assert_resume_reruns("reviewer")  # and the stub `b`, which files its artifact
+        self.assertTrue(leaves.advisory_artifact(self.d, "b").exists())
+
+    def test_an_interrupted_round_files_no_selection_record_ahead_of_its_leaves(self) -> None:
+        # vendor-complement's decorrelation note says the advisory leaf "ran same-vendor". A
+        # round interrupted before that leaf started must not have filed it — at width 1, as
+        # today, and at width 0 kept to one at a time by an interactive reviewer.
+        for width in (1, 0):
+            with self.subTest(width=width):
+                d = self._bundle(f"NOTE-{width}")
+                self.cfg.reviewer = LeafConfig(mode="command", family="codex", interactive=True)
+                self.cfg.advisory_selection = {"mode": "vendor-complement"}
+                self.cfg.advisory_leaves = [_advisory("claude-lens", family="claude"),
+                                            _advisory("codex-lens", family="codex")]
+                setattr(self.cfg, "check_leaf_concurrency", width)
+
+                def body(leaf_id: str) -> None:
+                    if leaf_id == "reviewer":
+                        raise RuntimeError("interrupted")
+
+                rec = _Leaves(d, body)
+                with rec.patched(), self.assertRaises(RuntimeError):
+                    self._advance(d)
+                self.assertEqual(rec.started, ["reviewer"])
+                self.assertFalse(leaves.advisory_artifact(d, "decorrelation").exists(),
+                                 "the round claims an advisory review that never started")
+
+    def test_ctrl_c_on_the_drivers_thread_cancels_the_round(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            self.skipTest("SIGINT is taken on the main thread")
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        self._command_leaves("sleeper")
+        setattr(self.cfg, "check_leaf_concurrency", 0)
+        reviewer_done = threading.Event()
+        pressed_at: list[float] = []
+
+        def ctrl_c() -> None:  # in the thread that spawned the sleeper, once it is up
+            reviewer_done.wait(RENDEZVOUS_SECS)
+            pressed_at.append(time.monotonic())
+            signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+        spawns = _Spawns(self, SLEEPER_ARGV, then=ctrl_c)
+
+        def advisory(d: Path, cfg: Config, leaf: LeafConfig, spec: dict, leaf_id: str) -> None:
+            self._real_leaf(d, leaf_id, SLEEPER_ARGV, "review the patch")
+
+        with spawns.watching(), \
+                mock.patch.object(leaves, "_run_review_sandboxed",
+                                  self._review_at_once(reviewer_done)), \
+                mock.patch.object(leaves, "_run_advisory_sandboxed", advisory), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(KeyboardInterrupt):
+            driver.advance(self.d, self.cfg)
+        returned_at = time.monotonic()
+        self.assertTrue(spawns.up.is_set(), "leaf 'sleeper' never started")
+        self.assertLess(returned_at - pressed_at[0], CANCEL_SECS,
+                        "advance must re-raise Ctrl-C within seconds, not wait out the sleeper")
+        self._assert_cancelled(spawns, "sleeper")
+        self._assert_resume_reruns("sleeper")
+
+
+class CancelScope(unittest.TestCase):
+    """The cancel point `progress.run_with_heartbeat` keeps before it spawns: a leaf whose
+    round is already cancelled spawns nothing. Its API is looked up here, when the test runs
+    (see the module docstring)."""
+
+    def _api(self, name: str):
+        found = getattr(progress, name, None)
+        if found is None:
+            self.fail(f"progress.{name} is missing: no cancel scope for a pooled Check leaf")
+        return found
+
+    def test_a_cancelled_leaf_spawns_nothing(self) -> None:
+        cancel_scope, cancelled = self._api("cancel_scope"), self._api("Cancelled")
+        event = threading.Event()
+        event.set()
+        with mock.patch.object(progress.subprocess, "Popen",
+                               side_effect=AssertionError("spawned after the cancel")), \
+                cancel_scope(event, prefix="[x] "), self.assertRaises(cancelled):
+            progress.run_with_heartbeat(["sh", "-c", "exit 0"], input_text="prompt",
+                                        tee_stderr=True, label="x")
+
+
+class OutputPrefix(CheckLeavesBase):
+    """(f) At width > 1 a leaf's tee'd stderr and heartbeat lines start with `[<leaf-id>] `;
+    at width 1 they are what they were."""
+
+    def _reviewer_output(self, width: int) -> tuple[str, list[str], tuple]:
+        self._command_leaves("quiet")
+        setattr(self.cfg, "check_leaf_concurrency", width)
+        seen: dict[str, object] = {}
+
+        def review(d: Path, cfg: Config) -> None:
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                seen["result"] = progress.run_with_heartbeat(
+                    ["sh", "-c", "echo x >&2; sleep 1.5"], tee_stderr=True, interval=1,
+                    label="Check review")
+            seen["stderr"] = buf.getvalue()
+            (d / "check-review.md").write_text("# reviewer\n", encoding="utf-8")
+
+        rec = _Leaves(self.d)
+        with mock.patch.object(leaves, "_run_review_sandboxed", review), \
+                mock.patch.object(leaves, "_run_advisory_sandboxed", rec.advisory):
+            self._advance()
+        lines = str(seen["stderr"]).splitlines(keepends=True)
+        tee = "".join(line for line in lines if "still working" not in line)
+        beats = [line for line in lines if "still working" in line]
+        self.assertTrue(beats, f"no heartbeat line in {seen['stderr']!r}")
+        return tee, beats, seen["result"]
+
+    def test_width_above_one_prefixes_each_line_with_the_leaf_id(self) -> None:
+        tee, beats, result = self._reviewer_output(0)
+        self.assertEqual(tee, "[reviewer] x\n")
+        for beat in beats:
+            self.assertTrue(beat.startswith("[reviewer] "), beat)
+        self.assertEqual(result[:2], (0, "x\n"), "the error-log tail stays unprefixed")
+
+    def test_width_one_output_is_unchanged(self) -> None:
+        tee, beats, result = self._reviewer_output(1)
+        self.assertEqual(tee, "x\n")
+        for beat in beats:
+            self.assertFalse(beat.startswith("["), beat)
+        self.assertEqual(result[:2], (0, "x\n"))
+
+
+class MemoryBudget(unittest.TestCase):
+    """(g) `pdca doctor` budgets the concurrent leaves' memory bounds against host RAM — and
+    prints no such row at all for a setup whose rounds run one leaf at a time, by the
+    runner's own rule. Host-independent: the bounds are absurdly large or tiny, and the host
+    probe is the patched `leaves._resolve_memory_cap` seam (non-empty: enforceable; `[]`: this
+    host cannot enforce it)."""
+
+    WRAPPER = ["systemd-run", "--user", "--scope", "--"]
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        leaves._MEMORY_CAP_DECISION.clear()
+        self.addCleanup(leaves._MEMORY_CAP_DECISION.clear)
+
+    @staticmethod
+    def _leaf(leaf_id: str | None, **extra) -> dict:
+        return _advisory(leaf_id, family="generic", argv=["true"], **extra)
+
+    def _cfg(self, width, bound: str, *, advisory: list[dict] | None = None,
+             reviewer: LeafConfig | None = None) -> Config:
+        cfg = _stub_config(self.tmp)
+        cfg.reviewer = reviewer or LeafConfig(mode="command", family="generic", argv=["true"])
+        cfg.advisory_leaves = (advisory if advisory is not None
+                               else [self._leaf("a"), self._leaf("b")])
+        cfg.leaf_memory_max = bound
+        setattr(cfg, "check_leaf_concurrency", width)
+        return cfg
+
+    def _rows(self, cfg: Config, wrapper: list[str] = WRAPPER) -> list[str]:
+        leaves._MEMORY_CAP_DECISION.clear()
+        out = io.StringIO()
+        with mock.patch.object(leaves, "_resolve_memory_cap", return_value=list(wrapper)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            doctor.run(cfg)
+        return [line for line in out.getvalue().splitlines()
+                if "check_leaf_concurrency" in line]
+
+    def _one(self, rows: list[str], status: str) -> str:
+        self.assertEqual(len(rows), 1, f"want one check_leaf_concurrency row, got {rows}")
+        self.assertTrue(rows[0].startswith(status), rows[0])
+        return rows[0]
+
+    def test_bounds_above_ram_warn(self) -> None:
+        row = self._one(self._rows(self._cfg(0, "1000T")), doctor.WARN)
+        self.assertIn("3 at once", row)
+        self.assertIn("lanes", row)
+        self.assertIn("memory_max", row)
+
+    @unittest.skipUnless(Path("/proc/meminfo").is_file(), "host RAM is read from /proc/meminfo")
+    def test_bounds_that_fit_are_ok(self) -> None:
+        self._one(self._rows(self._cfg(0, "1K")), doctor.OK)
+
+    def test_a_concurrent_leaf_without_a_bound_warns(self) -> None:
+        cfg = self._cfg(0, "1K", advisory=[self._leaf("a"), self._leaf("b", memory_max="off")])
+        row = self._one(self._rows(cfg), doctor.WARN)
+        self.assertIn("nothing bounds the concurrent total", row)
+
+    def test_a_bound_the_host_cannot_enforce_warns(self) -> None:
+        row = self._one(self._rows(self._cfg(0, "1K"), []), doctor.WARN)
+        self.assertIn("systemd-run --user --scope", row)
+
+    def test_one_leaf_at_a_time_prints_no_row(self) -> None:
+        for why, cfg in (
+                ("width 1", self._cfg(1, "1000T")),
+                ("the reviewer alone", self._cfg(0, "1000T", advisory=[])),
+                ("an interactive reviewer", self._cfg(0, "1000T", reviewer=LeafConfig(
+                    mode="command", family="generic", argv=["true"], interactive=True))),
+                ("two leaves every round runs with one id",
+                 self._cfg(0, "1000T", advisory=[self._leaf("dup"), self._leaf("dup")])),
+                ("two leaves every round runs with no id",
+                 self._cfg(0, "1000T", advisory=[self._leaf(None), self._leaf(None)]))):
+            with self.subTest(why=why):
+                self.assertEqual(self._rows(cfg), [])
+
+    def test_conditional_leaves_with_one_id_count_once(self) -> None:
+        # No bundle, no `when`: a round may select both, and then runs them one at a time —
+        # never together, so the pair counts as one leaf beside the reviewer.
+        when = {"field": "Kind", "substring": "bug"}
+        cfg = self._cfg(0, "1000T", advisory=[self._leaf("dup", when=when),
+                                              self._leaf("dup", when=when)])
+        self.assertIn("2 at once", self._one(self._rows(cfg), doctor.WARN))
+
+    def test_vendor_complement_counts_one_advisory_leaf(self) -> None:
+        cfg = self._cfg(0, "1000T", advisory=[self._leaf("a"), self._leaf("b"),
+                                              self._leaf("c")])
+        cfg.advisory_selection = {"mode": "vendor-complement"}
+        self.assertIn("2 at once", self._one(self._rows(cfg), doctor.WARN))
+
+
+class KnobParsing(unittest.TestCase):
+    """`Config.load`: exactly a TOML integer >= 0 that is not a boolean, or "all" (= 0).
+    Anything else is one stderr note and 1; absent is 1 and says nothing."""
+
+    def _load(self, line: str) -> tuple[object, str]:
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (tmp / "pdca.toml").write_text(
+            '[project]\ndefault_branch = "main"\n[driver]\n' + line, encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cfg = Config.load(tmp)
+        return getattr(cfg, "check_leaf_concurrency", None), err.getvalue()
+
+    def test_accepted_values(self) -> None:
+        for line, want in (("", 1), ("check_leaf_concurrency = 1\n", 1),
+                           ("check_leaf_concurrency = 0\n", 0),
+                           ("check_leaf_concurrency = 3\n", 3),
+                           ('check_leaf_concurrency = "all"\n', 0)):
+            with self.subTest(line=line):
+                got, err = self._load(line)
+                self.assertEqual(got, want)
+                self.assertNotIn("check_leaf_concurrency", err)
+
+    def test_refused_values_read_as_one_with_a_note(self) -> None:
+        for raw in ("-1", "1.5", "true", "false", '"2"', '"ALL"'):
+            with self.subTest(raw=raw):
+                got, err = self._load(f"check_leaf_concurrency = {raw}\n")
+                self.assertEqual(got, 1)
+                self.assertEqual(err.count("check_leaf_concurrency"), 1, err)
+
+
+if __name__ == "__main__":
+    unittest.main()
