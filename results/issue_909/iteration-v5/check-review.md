@@ -1,0 +1,20 @@
+Review of #909, which requires Check to record only driver-captured gate evidence and refuse a run that changes owned bundle files.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines what counts as owned evidence, what refusal must preserve, and which residual risks are reserved for sign-off. It specifies an offline test with no external dependency. `brief.md:12`, `brief.md:21`, `brief.md:22`, `brief.md:45` |
+| C2 Reproduction (red pre-fix) | PASS | With the fix stashed, both log-order tests failed because current-run logs were visible before the rows finished. The frozen refusal case also reached its assertion and found that the base returned without refusing. `template/tests/test_gate_provenance.py:389`, `template/tests/test_gate_provenance.py:451`, `gate-logs/C4-verify.log:532` |
+| C3 Change | PASS | The patch covers Check, standalone gates, and settled rows within the approved scope, including the revised Pass A policy and preservation of pending rows on a refused Pass B. `template/src/pdca_harness/driver.py:111`, `template/src/pdca_harness/cli.py:1253`, `template/src/pdca_harness/gates.py:364`, `docs/05-check.md:626` |
+| C4 Verification (red→green) | PASS | Both independently rerun log-order tests passed after restoring the patch. The frozen instance verifier shows 27 settled-round tests and 20 provenance tests passing with the fix, and assertion failures with production reverted. `template/tests/test_gate_provenance.py:389`, `template/tests/test_gate_provenance.py:451`, `gate-logs/C4-verify.log:10`, `gate-logs/C4-verify.log:840` |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Keep rollback permission changes inside the bundle — the directory walk continues after an ancestor fails its real-directory check, which can extend cleanup beyond the intended path. A mocked check confirmed traversal continued after rejection. `template/src/pdca_harness/gates.py:1119` |
+| T1 Structure | PASS | The evidence decision stays in the deterministic gate driver. Both rounds use the shared hold and audit, and the CLI handles refusal through the gate exception. `template/src/pdca_harness/gates.py:346`, `template/src/pdca_harness/gates.py:710`, `template/src/pdca_harness/cli.py:1254` |
+| T2 Shape | PASS | The target docs lint and link audit passed on a fresh 79-page render, matching both frozen docs logs. `.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10` |
+| T3 Runtime | PASS | The local regression selection passed 195 tests. The frozen full suite reports 61 root tests and 4,127 driver tests with five skips. `review-runtime.log:552`, `gate-logs/T3-suite.log:93`, `gate-logs/T3-suite.log:3890` |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The gate deferred its substantive audit to publish. `gate-logs/T4-contribution.log:10` |
+| T5 Judgment | NEEDS-HUMAN [impl] | Give a pinned, read-only bundle the same one-line CLI refusal as other bundles that fail preflight — a local run at AWAITING_SIGNOFF attempted zero rows and raised an uncaught marker-write PermissionError. `template/src/pdca_harness/gates.py:254`, `template/src/pdca_harness/cli.py:1254` |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the documented residual risks are acceptable for this release and whether the 0.60 backport can omit the settled-round cases — those decisions set the assurance each branch provides. `docs/05-check.md:646`, `brief.md:53` |
+
+- The production-path scanner reports one added driver-suite test importing the production package. An independent AST check located the imports, and the local log-order tests exercised the production gate path. `template/tests/test_gate_provenance.py:42`, `gate-logs/C5-prod-path.log:10`
+- The brief records merged history filtered by the affected production path, `template/src/pdca_harness/gates.py`, and a closed-work search that includes superseded PR #599 and the earlier #909 attempts. The target copy contains a single synthetic base commit, so the prior-art assessment rests on the searches recorded in the brief. `brief.md:48`
+
+<!-- pdca:leaf-complete -->

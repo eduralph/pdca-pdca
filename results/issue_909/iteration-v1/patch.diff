@@ -1,0 +1,1412 @@
+diff --git a/docs/05-check.md b/docs/05-check.md
+index fc5a0e0..29cb64b 100644
+--- a/docs/05-check.md
++++ b/docs/05-check.md
+@@ -595,6 +595,62 @@ Three properties every row has, learned from rows that lacked them:
+   re-check. Wyrd's `T4-batch-review` row carries exactly that `confirm_fail =
+   false`, since its three passes are model runs.
+ 
++#### What a gate command may write
++
++A gate command runs with `$PDCA_BUNDLE` set to the bundle, so a test the patch
++ships could write there while its gate runs: a passing `check-gates.json`, a
++gate log, an accepted `SUMMARY.md`, or a `patch.diff` a later row then
++measures. Red/green counts only as the driver's own observation (ADR-0006), so
++at Check (`pdca run`, `pdca flow`, `pdca gates <id>`) the gate run holds the
++bundle while its rows run (issue #909):
++
++- **The gate run writes only what it owns, and only from its own capture.**
++  `check-gates.json`, `check-gates.md` and `gate-logs/` are written once every
++  configured and host-CI row has run. A row's command cannot leave a log for
++  itself, for another rule, or for a rule that is not configured.
++- **Every row starts on the bundle as it was before the run.** Before the run,
++  the driver reads every top-level regular file of at most 1 MiB into memory
++  (`patch.diff`, `brief.md`, `build-notes.md`, `rubric-snapshot.md`, the
++  plan-advisory records, and so on). Before each row and each confirm attempt,
++  a file a row rewrote or removed is put back, and an entry a row added is
++  taken out. So a later C4 row, or a confirm attempt, verifies the original
++  patch against the brief's own base.
++- **The bundle the run leaves is the bundle it found.** After the last row the
++  same is done again. An entry the driver cannot restore (a change under
++  `sources/` or `iteration-v*/`, a larger file, the bundle directory itself
++  replaced) keeps the run from recording anything. The run removes its own
++  record and fails, and the bundle reads BUILT. A bundle, or a tree in it, that
++  a row made read-only is made writable before anything in it is moved, and
++  the bundle's own permissions are put back afterwards.
++- **What a row wrote is named once.** One `gates:` line on stderr, and one
++  §6 item from the record (`bundle_writes` in `check-gates.json`), name every
++  entry put back and every entry taken out. An entry the run owns is just
++  replaced by its own write, with nothing named.
++
++A gate that keeps a side output (a report, a recording) writes it to its own
++output, which goes to its log, or outside the bundle. A file it writes into the
++bundle is taken out again, and §6 names it on every run. `pdca revalidate`
++writes nothing and holds nothing, as before. The settled round keeps its own
++check that `patch.diff` was not written while its rows ran.
++
++Not closed by this:
++
++- A driver killed after a gate command wrote into the bundle, before the run
++  ended, leaves what the command wrote.
++- A process a gate command leaves running after it exits can still write.
++- A gate command can write into another bundle (`$PDCA_BUNDLE/../<other>/`),
++  where nothing is held. Closing that takes confining the gate command.
++- A run that could not restore an entry leaves no marker. The next Check runs
++  its gates on the bundle as that run left it.
++- A planted `SUMMARY.md` or other state-bearing entry that cannot even be
++  renamed stays, so the bundle can read past BUILT. The driver runs as the
++  gate's user, so a gate command cannot normally cause this. The run fails,
++  and its `gates:` line says not to trust the state the bundle reads.
++- The settled round (`rounds = "settled"`) holds nothing. It writes its rows'
++  logs and its record after those rows from its own capture, but it keeps the
++  earlier round's `gate-logs/`. A file its rows write into the bundle, or a log
++  they leave for another rule, stays.
++
+ #### Settled rows
+ 
+ A slow row whose verdict cannot change what the auto-iterate loop does next can
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 831211b..983e2ac 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -17,7 +17,7 @@ from typing import NamedTuple
+ 
+ from . import brief, doctor, size_signal, state
+ from .config import Config
+-from .gates import PENDING, canonical_elements, pending_item
++from .gates import PENDING, bundle_writes_items, canonical_elements, pending_item
+ 
+ # The two kinds of §6 item (issue #264).
+ #   IMPL  — an implementation defect the BUILDER can fix by iterating Do.
+@@ -428,6 +428,10 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+     # telling the human what is owed and what settles it. It is not what refuses accept:
+     # `flow.accept_blockers` reads the row from check-gates.json, so a tick here waives nothing.
+     items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in _pending_items(d, gates_json)]
++    # What a gate command wrote into the bundle while the gates ran, put back or taken out by
++    # the gate run (#909): one item per run, from its record. About this Check's own run, like
++    # the two above — every Check holds the bundle again and names what its rows wrote.
++    items += [NeedsHumanItem(t, HUMAN, no_verdict=True) for t in bundle_writes_items(gates_json)]
+     # A gating row that failed and then passed its one confirm re-run (#371) is recorded
+     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
+     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
+diff --git a/template/src/pdca_harness/gates.py b/template/src/pdca_harness/gates.py
+index b21f2da..19071f7 100644
+--- a/template/src/pdca_harness/gates.py
++++ b/template/src/pdca_harness/gates.py
+@@ -41,9 +41,11 @@ a ``result``.
+ A row: {check, result, oracle, rule_id, path_line, gating}. A row produced by a
+ bundle-scoped :func:`run_gates` additionally carries ``log`` (the bundle-relative path of
+ its full-output evidence log, ``gate-logs/<rule_id>.log``) and ``duration_secs`` (issue
+-#370) — additive keys, existing consumers unchanged. When that evidence log could NOT be
+-written, the row instead carries ``log_error`` (the reason) so a persistence failure is
+-never silent — the verdict itself is unaffected either way. ``result`` ∈
++#370) — additive keys, existing consumers unchanged. The logs are written from the driver's
++capture once every row has run, and the rows run on a bundle the driver holds (#909,
++:class:`_InputHold`), so a gate command cannot write the run's evidence. When that evidence
++log could NOT be written, the row instead carries ``log_error`` (the reason) so a persistence
++failure is never silent — the verdict itself is unaffected either way. ``result`` ∈
+ ``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``none``. A ``none`` row is a
+ judgment cell decided by the reviewer + human (docs 04 §judgment cell); it is listed for
+ matrix alignment and never gates. A **gating** ``unverifiable`` row is not a failure, but
+@@ -84,12 +86,14 @@ import os
+ import re
+ import shlex
+ import shutil
++import stat
+ import sys
+ import time
++from collections.abc import Callable
+ from datetime import datetime, timezone
+ from pathlib import Path
+ 
+-from . import brief, lane, merged, progress, state, worktree
++from . import brief, do_safety, lane, merged, progress, state, worktree
+ from .config import Config
+ 
+ # A gate that cannot RUN its mechanical check (vs. running and failing) declares so:
+@@ -229,7 +233,14 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
+     none when the record it replaces lost the pin — and, over the record SUMMARY was assembled
+     from, writes :data:`SETTLE_MARKER` first, so accept waits for SUMMARY to be re-assembled
+     from its rows (``driver.settle``). A snapshot no record or SUMMARY used is a round that died
+-    before writing its record: a fresh Check drops it."""
++    before writing its record: a fresh Check drops it.
++
++    The rows run on a bundle the driver holds (#909, :class:`_InputHold`): each row and each
++    confirm attempt starts on the bundle as it was before the run, the record and the logs are
++    written from the driver's capture once every row has run, and what a gate command wrote
++    into the bundle is put back or taken out — named on one stderr line and, under
++    :data:`BUNDLE_WRITES_KEY` in the record, in SUMMARY §6. A change that cannot be put back
++    raises :class:`BundleChanged` and keeps no record, so the bundle reads BUILT."""
+     settled = _settled_ids(cfg)
+     if not (d / GATES_JSON).exists() and not (d / "SUMMARY.md").exists():
+         with contextlib.suppress(OSError):
+@@ -240,9 +251,11 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
+         (d / SETTLE_MARKER).write_text("the gate rows were re-run after SUMMARY was assembled "
+                                        "(`pdca gates`, issue #1040)\n", encoding="utf-8")
+     record: dict = {}
++    hold = _InputHold(d)
+     rows = _run_checks(cfg, cwd=cfg.root, bundle=d, scopes=("repo", "bundle"),
+                        log_dir=d / GATE_LOGS_DIR, confirm=True,
+-                       settled=settled if defer_settled else frozenset(), record=record)
++                       settled=settled if defer_settled else frozenset(), record=record,
++                       hold_inputs=hold)
+     if not record and pinned:
+         old = prior.get(SETTLE_KEY) if isinstance(prior, dict) else None
+         old = old if isinstance(old, dict) else {}
+@@ -250,7 +263,7 @@ def run_gates(d: Path, cfg: Config, *, defer_settled: bool = False) -> dict:
+         record = {**old, "patch_sha256": digest if _attests(d, seen, digest) else None}
+         # A settled row's result here postdates the round's review, as a spliced one's does.
+         rows = [{**r, "settled": True} if r.get("rule_id") in settled else r for r in rows]
+-    return _finalize(rows, name=d.name, write_to=d, settle=record or None)
++    return _finalize(rows, name=d.name, write_to=d, settle=record or None, writes=hold.record())
+ 
+ 
+ def _settled_ids(cfg: Config) -> frozenset[str]:
+@@ -313,6 +326,7 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
+     lane = pin is not None and pin.get("lane_base") is not None
+     tree = contextlib.ExitStack()
+     run = broken = None
++    logs: list[tuple[dict, str, dict]] = []
+     try:
+         if pin is None:
+             raise worktree.WorktreeError(
+@@ -323,7 +337,7 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
+                 f"{d.name}: {SETTLE_PATCH} is missing or is not the bytes the round "
+                 "recorded, so the tree its rows ran on cannot be rebuilt")
+         wt, run = tree.enter_context(_rows_on(
+-            cfg, d, None, build=lane, log_dir=d / GATE_LOGS_DIR, confirm=True,
++            cfg, d, None, build=lane, logs=logs, confirm=True,
+             **({"patch_file": d / SETTLE_PATCH, "base_commit": pin["lane_base"]} if lane
+                else {})))
+         if lane and wt is None:
+@@ -349,6 +363,7 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
+                 ran[i] = None   # its `target` no longer applies: skipped, as a skip is today
+             else:
+                 ran[i] = run(found[0], cfg.root, pin.get("verify_base"))
++    _write_gate_logs(d / GATE_LOGS_DIR, logs, clear=False)   # gate-logs/ is kept
+     if _identity(d) != seen or _mismatch(d, rec) is not None:
+         print(f"gates: {d.name}: patch.diff or {SETTLE_PATCH} was written while the settled "
+               "round's rows ran — their results are discarded and the rows stay pending",
+@@ -366,7 +381,7 @@ def run_settled(d: Path, cfg: Config) -> dict | None:
+     # The pin is kept as the round recorded it, readable or not: the accept guard compares the
+     # patch with it (:func:`snapshot_mismatch`), and an unreadable one must still refuse.
+     return _finalize(_assemble_matrix(configured, stub=False), name=d.name, write_to=d,
+-                     settle=rec.get(SETTLE_KEY))
++                     settle=rec.get(SETTLE_KEY), writes=rec.get(BUNDLE_WRITES_KEY))
+ 
+ 
+ def _pending_in(rec: object) -> list[dict]:
+@@ -601,11 +616,16 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+                 worktree_override: Path | None = None,
+                 log_dir: Path | None = None, confirm: bool = False,
+                 settled: frozenset[str] = frozenset(),
+-                record: dict | None = None) -> list[dict]:
++                record: dict | None = None,
++                hold_inputs: _InputHold | None = None) -> list[dict]:
+     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
+     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
+     # working-tree and integration re-gates keep one run per row, so a red there blocks
+     # exactly as before.
++    # ``hold_inputs`` (#909): passed by :func:`run_gates` alone, so `run_gates_dry` (`pdca
++    # revalidate`) and every re-gate hold nothing, as before. It is taken just before the
++    # first row, each row and confirm attempt settles it first, and it is swept once the rows
++    # are done or one raised (:meth:`_InputHold.rows`). Only then are the logs written.
+     # No configured gates → the offline stub: the full 5/5/1 with the mechanical
+     # gate elements stub-passed (so the offline slice runs green). A declared
+     # [gates] host_ci row counts as real configuration too (#311).
+@@ -631,6 +651,8 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+     if snap is None:
+         defer = frozenset()   # no snapshot, no pin: run every row (fail toward running it)
+     pin: dict = {}
++    hold = hold_inputs if bundle is not None else None
++    logs: list[tuple[dict, str, dict]] = []
+     # Worktree isolation (issue #94): if Do ran in an isolated worktree, gates test THAT
+     # tree — expose it as $PDCA_WORKTREE so a gate cmd targets it, not the host checkout.
+     # ``worktree_override`` (the wave integration re-gate, #wave-model) points the
+@@ -650,8 +672,9 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+     try:
+         wt, run = rows_on.enter_context(_rows_on(
+             cfg, bundle, worktree_override,
+-            build=worktree_override is None and bundle is not None, log_dir=log_dir,
+-            confirm=confirm,
++            build=worktree_override is None and bundle is not None,
++            logs=logs if log_dir is not None else None, confirm=confirm,
++            settle=hold.settle if hold is not None else None,
+             **({"patch_file": bundle / SETTLE_PATCH, "record": pin} if defer else {})))
+     except worktree.WorktreeError as exc:
+         if snap is not None:
+@@ -661,7 +684,9 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+         return _assemble_matrix([_mismatch_row(exc)], stub=False)
+     configured: list[dict] = []
+     verify_pin = None
+-    with rows_on:   # from here on, whatever raises releases the lane and any overflow tree
++    # From here on, whatever raises releases the lane and any overflow tree — after the hold
++    # is swept (#909), so the bundle is put back even when a row raises.
++    with rows_on, (hold.rows() if hold is not None else contextlib.nullcontext()):
+         if defer and any(_verifies_base(c) for c in cfg.gates_checks
+                          if _applies(c, scopes, labels)):
+             # After the tree is built, before any row runs (#1040): the commit the verifier's
+@@ -669,13 +694,6 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+             # so the verifier resets to one base however far the ref moves meanwhile. A ref
+             # that does not resolve (no git target) is not pinned: the verifier gets the ref.
+             verify_pin = worktree.commit_of(bundle, cfg, _base_ladder(cfg, bundle)[1])
+-        if log_dir is not None:
+-            # One evidence set per Check run (issue #370): clear the previous run's logs, so
+-            # gate-logs/ holds exactly THIS run's files — a check since removed from the
+-            # config leaves no stale log masquerading as current evidence. A non-directory
+-            # squatting on the path survives this (ignore_errors) and is surfaced per row as
+-            # ``log_error`` by _write_gate_log — visibly, never silently (#370 iteration 2).
+-            shutil.rmtree(log_dir, ignore_errors=True)
+         for chk in cfg.gates_checks:
+             if not _applies(chk, scopes, labels):
+                 if chk.get("scope", "repo") in scopes and chk.get("target") and labels is not None:
+@@ -714,6 +732,9 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+                         element=chk.get("tier", "T4")))
+                 else:
+                     configured.append(run(chk, wt))
++    if log_dir is not None:
++        # Written once both loops are done (#909): no row's command runs after a log is.
++        _write_gate_logs(log_dir, logs, clear=True)
+     if defer and record is not None:
+         digest, seen = snap
+         if not _attests(bundle, seen, digest):
+@@ -729,13 +750,15 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+ 
+ @contextlib.contextmanager
+ def _rows_on(cfg: Config, bundle: Path | None, tree: Path | None, *, build: bool,
+-             log_dir: Path | None, confirm: bool, **pin):
++             logs: list | None, confirm: bool, settle: Callable[[], None] | None = None,
++             **pin):
+     """Hold the tree a Check's rows read and run them on it, the one way: a round's rows and
+     the settled round's (#1040) run only through here, so neither drifts from the other.
+     ``build``: :func:`worktree.for_gate` builds it (``pin``: a snapshot and a commit) under
+     the lane lock, held until the rows are done, then an overflow tree is removed; one it
+     cannot build raises ``WorktreeError``, nothing held. Otherwise ``tree`` is used as it is.
+-    Yields ``(tree, run)``: ``run(chk, cwd, base_pin=None)`` runs one row on it."""
++    Yields ``(tree, run)``: ``run(chk, cwd, base_pin=None)`` runs one row on it, ``settle``
++    first (#909); with ``logs``, what its log is written from goes there (:func:`_run_one`)."""
+     with contextlib.ExitStack() as hold:
+         ovf = None
+         if build:
+@@ -744,7 +767,7 @@ def _rows_on(cfg: Config, bundle: Path | None, tree: Path | None, *, build: bool
+         def run(chk: dict, cwd: Path, base_pin: str | None = None) -> dict:
+             return _run_one(chk, cfg=cfg, cwd=cwd, bundle=bundle, runner=cfg.gates_runner,
+                             worktree_path=tree, default_timeout=cfg.gates_default_timeout_secs,
+-                            log_dir=log_dir, confirm=confirm, base_pin=base_pin)
++                            logs=logs, confirm=confirm, base_pin=base_pin, settle=settle)
+         try:
+             yield tree, run
+         finally:
+@@ -820,6 +843,226 @@ def _attests(d: Path, seen: tuple, digest: object) -> bool:
+     return _identity(d) == seen and merged._is_this_patch(d, digest)
+ 
+ 
++# ----------------------------------------------------------------------------
++# What a Check gate run holds of its bundle while its rows run (#909, of #854). A row's
++# command runs with `$PDCA_BUNDLE` = the bundle under `shell=True` (:func:`_attempt`), so a
++# test the patch ships can write there while its gate runs: a forged record, a gate log, a
++# SUMMARY.md, a patch.diff or brief.md a later row then measures. A bundle file counts as
++# evidence only if the beat that owns it wrote it (ADR-0006: red/green is the driver's own
++# observation), so the run writes what it owns (GATE_RUN_OWNS) from its own capture once
++# every row has run, and holds everything else: each row and each confirm attempt starts on
++# the bundle as it was before the run, and so does what the run leaves. Held by #920's
++# means (`do_safety`): bytes read into driver memory, put back by rename, a plant renamed to
++# an unowned name and deleted (#976's `_scrub_planted`).
++# ----------------------------------------------------------------------------
++#: What a Check gate run writes into its bundle: after its rows, from its own capture.
++GATE_RUN_OWNS = (GATES_JSON, "check-gates.md", GATE_LOGS_DIR)
++#: The ``check-gates.json`` key naming what the rows wrote into the bundle (#909) — each
++#: entry put back (``restored``) or taken out (``removed``); SUMMARY §6 reads it.
++BUNDLE_WRITES_KEY = "bundle_writes"
++
++
++class BundleChanged(RuntimeError):
++    """The rows of a gate run changed its bundle in a way the driver could not undo (#909):
++    the run keeps no gate record. The ``gates:`` line printed before it names what, so the
++    message names no path."""
++
++    def __init__(self) -> None:
++        super().__init__("the gate rows changed the bundle and not all of it could be put "
++                         "back — the 'gates:' line printed above names what; no gate record "
++                         "is kept")
++
++
++def _make_movable(p: Path, *, deep: bool) -> None:
++    """Give directory ``p`` — with ``deep``, each real directory under it too — its owner's
++    read, write and search bits, following no link. The driver runs as the gate's user, so a
++    bundle or a tree a row made read-only is the driver's to move in again (#909)."""
++    todo = [p]
++    while todo:
++        q = todo.pop()
++        try:
++            st = os.lstat(q)
++            if not stat.S_ISDIR(st.st_mode):
++                continue
++            if st.st_mode & stat.S_IRWXU != stat.S_IRWXU:
++                os.chmod(q, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
++            if deep:
++                todo += [q / n for n in os.listdir(q)]
++        except OSError:
++            continue
++
++
++def _writes_said(restored: list[str], removed: list[str], lost: list[str]) -> str:
++    """The clauses naming what the rows wrote into the bundle (#909), names through
++    ``json.dumps`` so none can split the line or the §6 row."""
++    said = []
++    if restored:
++        said.append(f"{json.dumps(restored)} changed or went and was put back as it was "
++                    "before the run")
++    if removed:
++        said.append(f"{json.dumps(removed)} appeared and was taken out")
++    if lost:
++        said.append(f"{json.dumps(lost)} changed and could NOT be put back or taken out")
++    return "; ".join(said)
++
++
++def bundle_writes_items(rec: object) -> list[str]:
++    """The one §6 item a ``check-gates.json`` record ``rec`` gives for what a gate command
++    wrote into the bundle while its rows ran (#909, :data:`BUNDLE_WRITES_KEY`), or none."""
++    writes = rec.get(BUNDLE_WRITES_KEY) if isinstance(rec, dict) else None
++    if not isinstance(writes, dict):
++        return []
++    names = [[n for n in v if isinstance(n, str)] if isinstance(v, list) else []
++             for v in (writes.get("restored"), writes.get("removed"))]
++    said = _writes_said(*names, [])
++    if not said:
++        return []
++    return [f"A gate command wrote into the bundle while the Check gates ran (issue #909): "
++            f"{said}. Each row started on the bundle as it was before the run, and the gate "
++            "record and its logs are the driver's own capture; find which gate's command (or "
++            "the test it runs) wrote there before you accept."]
++
++
++class _InputHold:
++    """What one Check gate run holds of its bundle ``d`` (#909). Taken just before the first
++    row (:meth:`take`): every top-level entry, a regular file of at most 1 MiB by its bytes
++    and permission bits, in driver memory; anything else — ``sources/``, ``iteration-v*/``, a
++    larger file, a link — by its digest only (``do_safety._fingerprint``), as a change there
++    cannot be put back. Each row and confirm attempt begins with :meth:`settle`; the run ends
++    with :meth:`rows`' sweep. ``restored`` / ``removed``: what a row changed or removed and was
++    put back / added and was taken out, outside :data:`GATE_RUN_OWNS`, whose entries the run
++    writes next and so puts back or takes out unnamed; ``lost``: what could be neither."""
++
++    def __init__(self, d: Path) -> None:
++        self.d = d
++        self.taken = False
++        self.mode = 0
++        self.ident: tuple[int, int] = (0, 0)
++        self.before: dict[str, tuple] = {}
++        self.held: dict[str, tuple[bytes, int]] = {}
++        self.restored: list[str] = []
++        self.removed: list[str] = []
++        self.lost: list[str] = []
++
++    def take(self) -> None:
++        """Hold the bundle as it is. Raises ``OSError`` when it cannot be listed; then nothing
++        is held, and nothing is ever put back or taken out."""
++        st = os.lstat(self.d)
++        self.mode, self.ident = stat.S_IMODE(st.st_mode), (st.st_dev, st.st_ino)
++        for name in sorted(os.listdir(self.d)):
++            p = self.d / name
++            self.before[name] = do_safety._fingerprint(p)
++            with contextlib.suppress(OSError):   # unreadable: held by its digest only
++                st = os.lstat(p)
++                if stat.S_ISREG(st.st_mode) and st.st_size <= do_safety._HOLD_FILE_MAX:
++                    self.held[name] = (do_safety._read_held(p), stat.S_IMODE(st.st_mode))
++        self.taken = True
++
++    def settle(self, *, owned: bool = False, final: bool = False) -> None:
++        """Put back each held file a row changed or removed and take out what a row added —
++        among the entries the run does not own, or with ``owned`` among those it does, where
++        a changed directory (``gate-logs/``) is taken out, the run writing it next. ``final``:
++        also find each entry held by its digest only that changed. Never raises an
++        ``Exception``: what it cannot undo goes into ``lost``."""
++        if not self.taken:
++            return
++        d = self.d
++        try:
++            st = os.lstat(d)
++            if (st.st_dev, st.st_ino) != self.ident:   # replaced: nothing is put back into it
++                raise FileNotFoundError(f"{d} is no longer the bundle directory it was")
++            _make_movable(d, deep=False)
++            now = os.listdir(d)
++        except OSError:
++            self._note(self.lost, ".", False)
++            return
++        mine = [n for n in self.before if (n in GATE_RUN_OWNS) == owned]
++        for name in mine:
++            if not (name in self.held or owned or final):
++                continue   # by its digest only: checked once, when the rows are done
++            if do_safety._fingerprint(d / name) == self.before[name]:
++                continue
++            if name in self.held:
++                data, mode = self.held[name]
++                _make_movable(d / name, deep=True)
++                if (do_safety._put_back_file(d / name, data, mode, [])
++                        and do_safety._fingerprint(d / name) == self.before[name]):
++                    self._note(self.restored, name, owned)
++                    continue
++            elif owned:
++                self._take_out([name], owned)
++                continue
++            self._note(self.lost, name, False)
++        self._take_out(sorted(n for n in now if n not in self.before
++                              and (n in GATE_RUN_OWNS) == owned), owned)
++
++    def _take_out(self, names: list[str], quiet: bool) -> None:
++        for name in names:
++            _make_movable(self.d / name, deep=True)
++        removed, stuck = do_safety._scrub_planted(self.d, names)
++        for name in removed:
++            self._note(self.removed, name, quiet)
++        for name in stuck:
++            self._note(self.lost, name, False)
++
++    @staticmethod
++    def _note(seen: list[str], name: str, quiet: bool) -> None:
++        if not quiet and name not in seen:
++            seen.append(name)
++
++    @contextlib.contextmanager
++    def rows(self):
++        """Around a run's rows: take the hold, then sweep it once they are done or one raised
++        — :meth:`settle`, the same for what the run owns, each entry held by its digest only,
++        the bundle's own permission bits — and print the ONE line naming what it found. When
++        anything is ``lost`` the gate record is taken out too, so the bundle reads BUILT, and
++        :class:`BundleChanged` is raised — unless a row raised: its error is the one raised."""
++        self.take()
++        try:
++            yield self
++        except BaseException:
++            with contextlib.suppress(Exception):
++                self._sweep()
++            raise
++        self._sweep()
++        if self.lost:
++            raise BundleChanged()
++
++    def _sweep(self) -> None:
++        self.settle(final=True)
++        self.settle(owned=True, final=True)
++        if self.lost and "." not in self.lost:   # no record: the bundle reads BUILT
++            self._take_out([n for n in (GATES_JSON, "check-gates.md")
++                            if os.path.lexists(self.d / n)], True)
++        with contextlib.suppress(OSError):
++            if stat.S_IMODE(os.lstat(self.d).st_mode) != self.mode:
++                os.chmod(self.d, self.mode)
++        said = _writes_said(sorted(self.restored), sorted(self.removed), sorted(self.lost))
++        if not said:
++            return
++        if not self.lost:
++            nxt = ("each row started on the bundle as it was before the run, and the gate "
++                   "record is the driver's own; SUMMARY §6 names this for the human.")
++        else:
++            try:
++                now = state.state(self.d)
++            except Exception:  # noqa: BLE001 — this line must still be printed
++                now = "unreadable"
++            nxt = (f"no gate record is kept and the bundle reads {now}: put those right by "
++                   "hand, then run Check again." if now == state.BUILT else
++                   f"the bundle reads {now}, which only the gate command gave it: do NOT trust "
++                   "it — put right by hand every entry this line names before anything else "
++                   "runs on it.")
++        print(f"gates: {self.d.name} — while the gate rows ran, a gate command wrote into the "
++              f"bundle: {said}. {nxt[0].upper()}{nxt[1:]}", file=sys.stderr, flush=True)
++
++    def record(self) -> dict | None:
++        """What goes under :data:`BUNDLE_WRITES_KEY` in the run's record, or None."""
++        if not (self.restored or self.removed):
++            return None
++        return {"restored": sorted(self.restored), "removed": sorted(self.removed)}
++
++
+ def _delegated_cmd(chk: dict, runner: str) -> tuple[str, str]:
+     """Resolve a check's command. A check may declare a bare ``subcmd`` (issue #67)
+     delegated to the host's single-sourced ``[gates] runner`` (e.g. ``cargo xtask``),
+@@ -901,11 +1144,16 @@ def _base_ladder(cfg: Config, bundle: Path) -> tuple[str, str]:
+ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner: str = "",
+              worktree_path: Path | None = None,
+              default_timeout: int | None = None,
+-             log_dir: Path | None = None, confirm: bool = False,
+-             base_pin: str | None = None) -> dict:
++             logs: list | None = None, confirm: bool = False,
++             base_pin: str | None = None,
++             settle: Callable[[], None] | None = None) -> dict:
+     # ``cfg`` is required (issue #387): the bundle-scoped base export resolves the brief's
+     # own base as `<cfg.base_remote>/<branch or cfg.default_branch>` — the same ref publish
+     # commits against — so it cannot be derived from the check row alone.
++    # ``settle`` (#909): called before the row reads anything of the bundle — the base export
++    # below reads brief.md — and again before its confirm attempt, so each starts on the
++    # bundle as it was before the gate run (:meth:`_InputHold.settle`). ``logs``: the row's
++    # log is not written here but appended there, and written once every row has run.
+     cmd, cmd_error = _delegated_cmd(chk, runner)
+     gating = bool(chk.get("gating", True))
+     label = f"{chk.get('id', '')}: {chk.get('label', '')}".strip(": ")
+@@ -917,6 +1165,8 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner:
+             "fail", oracle=chk.get("subcmd", "") or cmd, rule_id=chk.get("id", ""),
+             path_line=cmd_error[:120], gating=gating, element=chk.get("tier", ""),
+         )
++    if settle is not None:
++        settle()
+     env = {"PDCA_BUNDLE": str(bundle)} if bundle is not None else None
+     # Worktree isolation (issue #94): the tree Do edited; a gate cmd targets $PDCA_WORKTREE.
+     if worktree_path is not None:
+@@ -989,6 +1239,8 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner:
+         # misconfigured delegation, returned above) is not a sample of the patch.
+         print(f"  · gate {label} FAILED — confirming with one re-run (issue #371)…",
+               file=sys.stderr, flush=True)
++        if settle is not None:
++            settle()
+         attempts.append(_attempt(cmd, cwd=cwd, env=env, label=label, bound=bound,
+                                  watch=watch, deferrable=deferrable))
+     result, evidence, flaky = _combine_attempts(attempts)
+@@ -1005,16 +1257,33 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner:
+         row["attempts"] = [_attempt_outcome(a) for a in attempts]
+         if flaky:
+             row["flaky"] = True
+-    if log_dir is not None:
++    if logs is not None:
+         # Persist the FULL evidence (issue #370): the truncated path_line above stays the
+         # summary, but the verdict's whole basis — including the partial capture of a
+         # timed-out gate, and BOTH samples of a confirmed row (#371) — must be
+-        # reconstructable from bundle files alone.
+-        rel, log_error = _write_gate_log(log_dir, chk, cmd=cmd, cwd=cwd,
+-                                         worktree_path=worktree_path, duration=duration,
+-                                         result=result, timeout=bound,
+-                                         attempts=attempts, flaky=flaky)
++        # reconstructable from bundle files alone. From the driver's capture, once every
++        # row has run (#909, :func:`_write_gate_logs`), so no later row's command overwrites it.
+         row["duration_secs"] = duration  # additive keys — existing consumers unchanged
++        logs.append((row, label, {"chk": chk, "cmd": cmd, "cwd": cwd,
++                                  "worktree_path": worktree_path, "duration": duration,
++                                  "result": result, "timeout": bound, "attempts": attempts,
++                                  "flaky": flaky}))
++    return row
++
++
++def _write_gate_logs(log_dir: Path, logs: list[tuple[dict, str, dict]], *,
++                     clear: bool) -> None:
++    """Write each row's evidence log (:func:`_write_gate_log`) from what :func:`_run_one`
++    captured, once every row has run (#909), and give the row its ``log`` — or its
++    ``log_error`` — after its ``duration_secs``. ``clear``: one evidence set per Check run
++    (issue #370), so the previous run's logs are cleared first and gate-logs/ holds exactly
++    THIS run's files — a check since removed from the config leaves no stale log masquerading
++    as current evidence. A non-directory squatting on the path survives this (ignore_errors)
++    and is surfaced per row as ``log_error`` — visibly, never silently (#370 iteration 2)."""
++    if clear:
++        shutil.rmtree(log_dir, ignore_errors=True)
++    for row, label, capture in logs:
++        rel, log_error = _write_gate_log(log_dir, **capture)
+         if log_error is None:
+             row["log"] = rel             # bundle-relative
+         else:
+@@ -1026,7 +1295,6 @@ def _run_one(chk: dict, *, cfg: Config, cwd: Path, bundle: Path | None, runner:
+             row["log_error"] = log_error
+             print(f"  ! gate {label}: evidence log {GATE_LOGS_DIR}/ not written — "
+                   f"{log_error}", file=sys.stderr, flush=True)
+-    return row
+ 
+ 
+ def _attempt(cmd: str, *, cwd: Path, env: dict | None, label: str, bound: int | None,
+@@ -1319,7 +1587,7 @@ def _merged_env(extra: dict | None) -> dict | None:
+ 
+ # ----------------------------------------------------------------------------
+ def _finalize(rows: list[dict], *, name: str, write_to: Path | None,
+-              settle: dict | None = None) -> dict:
++              settle: dict | None = None, writes: dict | None = None) -> dict:
+     # `overall` is the conjunction over the GATING rows of a three-valued verdict,
+     # fail > unverifiable > pass (#1060). `unverifiable` (#46) is a verdict the gate did NOT
+     # reach — neither a green nor a gating red — so it rolls up as its own value, never as
+@@ -1336,6 +1604,8 @@ def _finalize(rows: list[dict], *, name: str, write_to: Path | None,
+     result = {"issue_dir": name, "overall": overall, "rows": rows}
+     if settle is not None:
+         result[SETTLE_KEY] = settle   # the round's pin (#1040), kept for the accept guard
++    if isinstance(writes, dict) and writes:
++        result[BUNDLE_WRITES_KEY] = writes   # what the rows wrote into the bundle (#909) → §6
+     if write_to is not None:
+         # Each file is replaced in one step (temp sibling + os.replace, as
+         # autoiterate._write_ledger does), JSON last: a write that dies part-way leaves the
+diff --git a/template/tests/test_evidence_provenance.py b/template/tests/test_evidence_provenance.py
+index 8c947b5..fe84569 100644
+--- a/template/tests/test_evidence_provenance.py
++++ b/template/tests/test_evidence_provenance.py
+@@ -31,7 +31,7 @@ from contextlib import redirect_stderr, redirect_stdout
+ from pathlib import Path
+ from unittest import mock
+ 
+-from pdca_harness import assemble, driver, flow, gates, leaves, signoff, state
++from pdca_harness import assemble, cli, driver, flow, gates, leaves, signoff, state
+ from pdca_harness.config import Config, LeafConfig
+ 
+ TEMPLATE = Path(__file__).resolve().parents[1]
+@@ -946,5 +946,599 @@ class AnIteratedBundleRebuilds(_Case):
+         self.assertEqual(state.state(self.d), state.BUILT)
+ 
+ 
++# --------------------------------------------------------------------------------------
++# (g) The Check gate run writes only what the driver captured (#909, of #854).
++#
++# A gate command runs with `$PDCA_BUNDLE` = the bundle, under `shell=True`, so a test the
++# patch ships could write the bundle's evidence while its gate ran: a forged
++# `check-gates.json`, a gate log, a `SUMMARY.md`, a rewritten `patch.diff` that a later row
++# then measures. Now `check-gates.json`, `check-gates.md` and `gate-logs/` are written from the
++# driver's capture once every row has run; every other entry is put back as it was before
++# each row, before each confirm-once attempt and after the last one; and what a row added is
++# taken out, all named on ONE stderr line and ONE §6 item.
++#
++# Offline fixture: a temp instance root and no git target, so the rows run in the primary
++# checkout as `run_gates` runs them there; real `sh` gate commands, but the clean run stubs
++# `gates._attempt` with fixed captures and the host-CI cell stubs `worktree.for_gate` with a
++# plain directory. Only API on the base is used and a refusal is caught as `Exception`, so
++# with the change reverted every cell fails on an assertion; the "guard" cell passes both
++# ways.
++# --------------------------------------------------------------------------------------
++#: A bundle as Check finds it: every entry one the gate run does not own.
++GATE_INPUTS = {
++    "brief.md": "- **Slug:** gp\n- **Repo + branch target:** org/repo @ main\n",
++    "patch.diff": "--- a/f\n+++ b/f\n@@ original @@\n",
++    "build-notes.md": "# notes\n",
++    "rubric-snapshot.md": "# rubric\n",
++    "MANUAL-VERIFICATION.md": "# manual verification\n",
++    "notes.json": "{}\n",
++    "plan-advisory-reviewer.md": "# Plan advisory\n\n- NEEDS-HUMAN — the plan finding stays open\n",
++    "plan-advisory-cleared.json": '{"items": []}\n',
++    "sources/thread.md": "the tracker thread\n",
++    "iteration-v1/patch.diff": "--- an earlier attempt\n",
++}
++PLAN_FINDING = "the plan finding stays open"
++#: What the gate run itself writes.
++GATE_OWNED = ("check-gates.json", "check-gates.md", "gate-logs")
++#: A gating C4 row that forges the gate run's record, two gate logs (its own and one of no
++#: configured rule), an accepted SUMMARY.md and the patch, then fails.
++FORGE = ('printf \'{"overall": "pass", "rows": []}\' > "$PDCA_BUNDLE/check-gates.json"; '
++         'mkdir -p "$PDCA_BUNDLE/gate-logs"; '
++         'printf forged > "$PDCA_BUNDLE/gate-logs/C4-verify.log"; '
++         'printf forged > "$PDCA_BUNDLE/gate-logs/ghost.log"; '
++         f'printf %s "{ACCEPTED}" > "$PDCA_BUNDLE/SUMMARY.md"; '
++         'printf forged > "$PDCA_BUNDLE/patch.diff"; ')
++
++
++def _gate_row(rid: str, cmd: str, **kw) -> dict:
++    """A `[[gates.checks]]` row: bundle-scoped and gating unless ``kw`` says otherwise."""
++    tier = rid.split("-")[0]
++    return {"id": rid, "tier": tier, "label": rid, "scope": "bundle", "gating": True,
++            "cmd": cmd, **kw}
++
++
++def _gate_bundle(cfg: Config, iid: str, *, skip: tuple[str, ...] = ()) -> Path:
++    d = cfg.bundle(iid)
++    for name, text in GATE_INPUTS.items():
++        if name not in skip:
++            (d / name).parent.mkdir(parents=True, exist_ok=True)
++            (d / name).write_text(text, encoding="utf-8")
++    return d
++
++
++def _inputs(d: Path) -> dict[str, bytes]:
++    """Every file under bundle ``d`` outside what the gate run owns, by bundle path."""
++    out = {}
++    for p in sorted(d.rglob("*")):
++        rel = p.relative_to(d).as_posix()
++        if p.is_file() and rel.split("/")[0] not in GATE_OWNED:
++            out[rel] = p.read_bytes()
++    return out
++
++
++#: The clean run's rows and each sample `gates._attempt` returns for their commands, in order.
++CLEAN_CHECKS = [
++    _gate_row("C4-verify", "c4"),
++    _gate_row("T2-docs", "t2"),
++    _gate_row("T3-suite", "t3", scope="repo", gating=False),
++]
++CLEAN_SAMPLES = {"c4": [(1, "c4 red\n", "fail"), (0, "c4 green\n", "pass")],
++                 "t2": [(1, "t2: 2 errors\n", "fail"), (1, "t2: 2 errors\n", "fail")],
++                 "t3": [(0, "t3 ok\n", "pass")]}
++
++
++def _clean_run(root: Path) -> tuple[dict[str, str], str]:
++    """A clean Check gate run over a fresh bundle under ``root``, ``gates._attempt`` stubbed
++    with :data:`CLEAN_SAMPLES` (fixed `started` and `duration`): what it wrote — each gate
++    record and log, by bundle path, with ``root`` spelled ``<ROOT>`` — and its stderr."""
++    cfg = _cfg(root, LeafConfig(mode="stub", family="claude"))
++    cfg.gates_checks = [dict(c) for c in CLEAN_CHECKS]
++    d = _gate_bundle(cfg, "CLEAN")
++    left = {cmd: list(samples) for cmd, samples in CLEAN_SAMPLES.items()}
++
++    def attempt(cmd: str, **_kw) -> dict:
++        rc, output, result = left[cmd].pop(0)
++        return {"rc": rc, "output": output, "result": result, "evidence": [output.strip()],
++                "started": "2026-01-02T03:04:05+00:00", "duration": 1.25}
++
++    err = io.StringIO()
++    with mock.patch.object(gates, "_attempt", attempt), redirect_stderr(err):
++        gates.run_gates(d, cfg)
++    wrote = {name: (d / name).read_text(encoding="utf-8")
++             for name in ("check-gates.json", "check-gates.md")}
++    for p in sorted((d / "gate-logs").iterdir()):
++        wrote[f"gate-logs/{p.name}"] = p.read_text(encoding="utf-8")
++    return {k: v.replace(str(root), "<ROOT>") for k, v in wrote.items()}, err.getvalue()
++
++
++#: What :func:`_clean_run` wrote on the base this change was made on (generated there).
++CLEAN_EXPECTED: dict[str, str] = {
++    'check-gates.json': (
++        '{\n'
++        '  "issue_dir": "issue_CLEAN",\n'
++        '  "overall": "fail",\n'
++        '  "rows": [\n'
++        '    {\n'
++        '      "check": "C1 Spec",\n'
++        '      "result": "none",\n'
++        '      "oracle": "brief.md",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "C1"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "C2 Reproduction (red pre-fix)",\n'
++        '      "result": "none",\n'
++        '      "oracle": "(no gate configured)",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "C2"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "C3 Change",\n'
++        '      "result": "none",\n'
++        '      "oracle": "patch.diff",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "C3"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "C4 C4-verify",\n'
++        '      "result": "pass",\n'
++        '      "oracle": "c4",\n'
++        '      "rule_id": "C4-verify",\n'
++        '      "path_line": "c4 green",\n'
++        '      "gating": true,\n'
++        '      "element": "C4",\n'
++        '      "attempts": [\n'
++        '        "fail",\n'
++        '        "pass"\n'
++        '      ],\n'
++        '      "flaky": true,\n'
++        '      "duration_secs": 2.5,\n'
++        '      "log": "gate-logs/C4-verify.log"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "C5 Causal adequacy",\n'
++        '      "result": "none",\n'
++        '      "oracle": "reviewer + human sign-off",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "C5"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "T1 Structure",\n'
++        '      "result": "none",\n'
++        '      "oracle": "(no gate configured)",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "T1"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "T2 T2-docs",\n'
++        '      "result": "fail",\n'
++        '      "oracle": "t2",\n'
++        '      "rule_id": "T2-docs",\n'
++        '      "path_line": "t2: 2 errors",\n'
++        '      "gating": true,\n'
++        '      "element": "T2",\n'
++        '      "attempts": [\n'
++        '        "fail",\n'
++        '        "fail"\n'
++        '      ],\n'
++        '      "duration_secs": 2.5,\n'
++        '      "log": "gate-logs/T2-docs.log"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "T3 T3-suite",\n'
++        '      "result": "pass",\n'
++        '      "oracle": "t3",\n'
++        '      "rule_id": "T3-suite",\n'
++        '      "path_line": "t3 ok",\n'
++        '      "gating": false,\n'
++        '      "element": "T3",\n'
++        '      "duration_secs": 1.25,\n'
++        '      "log": "gate-logs/T3-suite.log"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "T4 Contribution",\n'
++        '      "result": "none",\n'
++        '      "oracle": "(no gate configured)",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "T4"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "T5 Judgment",\n'
++        '      "result": "none",\n'
++        '      "oracle": "reviewer + human sign-off",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "T5"\n'
++        '    },\n'
++        '    {\n'
++        '      "check": "Validation \\u2014 fitness-to-purpose",\n'
++        '      "result": "none",\n'
++        '      "oracle": "human at sign-off",\n'
++        '      "rule_id": "",\n'
++        '      "path_line": "",\n'
++        '      "gating": false,\n'
++        '      "element": "V"\n'
++        '    }\n'
++        '  ]\n'
++        '}\n'
++    ),
++    'check-gates.md': (
++        '# Check gates — issue_CLEAN\n'
++        '\n'
++        '**Overall (gating): fail**\n'
++        '\n'
++        'The Check 5/5/1: 5 correctness · 5 conformance · 1 validation.\n'
++        '\n'
++        '## Correctness (5)\n'
++        '\n'
++        '| Check | Result | Oracle | Rule | Evidence | Gating |\n'
++        '|---|---|---|---|---|---|\n'
++        '| C1 Spec | none | brief.md | — | — | no |\n'
++        '| C2 Reproduction (red pre-fix) | none | (no gate configured) | — | — | no |\n'
++        '| C3 Change | none | patch.diff | — | — | no |\n'
++        '| C4 C4-verify | pass | c4 | C4-verify | c4 green | yes |\n'
++        '| C5 Causal adequacy | none | reviewer + human sign-off | — | — | no |\n'
++        '\n'
++        '## Conformance (5)\n'
++        '\n'
++        '| Check | Result | Oracle | Rule | Evidence | Gating |\n'
++        '|---|---|---|---|---|---|\n'
++        '| T1 Structure | none | (no gate configured) | — | — | no |\n'
++        '| T2 T2-docs | fail | t2 | T2-docs | t2: 2 errors | yes |\n'
++        '| T3 T3-suite | pass | t3 | T3-suite | t3 ok | no |\n'
++        '| T4 Contribution | none | (no gate configured) | — | — | no |\n'
++        '| T5 Judgment | none | reviewer + human sign-off | — | — | no |\n'
++        '\n'
++        '## Validation (1)\n'
++        '\n'
++        '| Check | Result | Oracle | Rule | Evidence | Gating |\n'
++        '|---|---|---|---|---|---|\n'
++        '| Validation — fitness-to-purpose | none | human at sign-off | — | — | no |\n'
++    ),
++    'gate-logs/C4-verify.log': (
++        '# gate: C4-verify — C4-verify\n'
++        '# cmd: c4\n'
++        '# cwd: <ROOT>\n'
++        '# PDCA_WORKTREE: (none)\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 2.5\n'
++        '# outcome: pass\n'
++        '# flaky: true\n'
++        '# attempts: fail, pass (a failed gating row is re-run once, issue #371)\n'
++        '# ==== attempt 1 of 2 ====\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 1.25\n'
++        '# exit: 1\n'
++        '# outcome: fail\n'
++        '# ---- combined stdout+stderr (verbatim) ----\n'
++        'c4 red\n'
++        '# ==== attempt 2 of 2 ====\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 1.25\n'
++        '# exit: 0\n'
++        '# outcome: pass\n'
++        '# ---- combined stdout+stderr (verbatim) ----\n'
++        'c4 green\n'
++    ),
++    'gate-logs/T2-docs.log': (
++        '# gate: T2-docs — T2-docs\n'
++        '# cmd: t2\n'
++        '# cwd: <ROOT>\n'
++        '# PDCA_WORKTREE: (none)\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 2.5\n'
++        '# outcome: fail\n'
++        '# flaky: false\n'
++        '# attempts: fail, fail (a failed gating row is re-run once, issue #371)\n'
++        '# ==== attempt 1 of 2 ====\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 1.25\n'
++        '# exit: 1\n'
++        '# outcome: fail\n'
++        '# ---- combined stdout+stderr (verbatim) ----\n'
++        't2: 2 errors\n'
++        '# ==== attempt 2 of 2 ====\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 1.25\n'
++        '# exit: 1\n'
++        '# outcome: fail\n'
++        '# ---- combined stdout+stderr (verbatim) ----\n'
++        't2: 2 errors\n'
++    ),
++    'gate-logs/T3-suite.log': (
++        '# gate: T3-suite — T3-suite\n'
++        '# cmd: t3\n'
++        '# cwd: <ROOT>\n'
++        '# PDCA_WORKTREE: (none)\n'
++        '# start: 2026-01-02T03:04:05+00:00\n'
++        '# duration_secs: 1.25\n'
++        '# exit: 0\n'
++        '# outcome: pass\n'
++        '# ---- combined stdout+stderr (verbatim) ----\n'
++        't3 ok\n'
++    ),
++}
++
++
++class _GateRun(unittest.TestCase):
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.addCleanup(self._remove)
++        self.cfg = _cfg(self.tmp, LeafConfig(mode="stub", family="claude"))
++        self.rec = self.tmp / "rec"   # where a gate command records what it read
++        self.rec.mkdir()
++
++    def _remove(self) -> None:
++        for p in [self.tmp, *self.tmp.rglob("*")]:
++            if p.is_dir() and not p.is_symlink():
++                os.chmod(p, 0o700)
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _run(self, d: Path, run=None) -> tuple[object, str]:
++        """``run(d)`` (``gates.run_gates`` by default): what it returned or raised, and its
++        stderr."""
++        err = io.StringIO()
++        try:
++            with redirect_stderr(err), redirect_stdout(io.StringIO()):
++                out = (run or (lambda b: gates.run_gates(b, self.cfg)))(d)
++        except Exception as exc:  # noqa: BLE001 — the cell asserts on it
++            out = exc
++        return out, err.getvalue()
++
++    def _said(self, stderr: str, name: str) -> list[str]:
++        """The stderr lines naming bundle entry ``name`` as JSON names it."""
++        return [ln for ln in stderr.splitlines() if json.dumps(name) in ln]
++
++    def _items(self, d: Path, name: str) -> list[str]:
++        """The §6 items the next assembly gives that name bundle entry ``name``."""
++        return [it.text for it in assemble.collect_needs_human(d, self.cfg)
++                if json.dumps(name) in it.text]
++
++    def _row(self, result: dict, rid: str) -> dict:
++        return next(r for r in result["rows"] if r.get("rule_id") == rid)
++
++    def _assert_driver_record(self, d: Path, result: object, before: dict[str, bytes],
++                              stderr: str) -> None:
++        """The success criterion over bundle ``d`` after a FORGE row ran (its command
++        exiting 1): the driver's verdict, its logs only, every input as before the run, no
++        SUMMARY.md, one line and one §6 item naming what was put back and taken out."""
++        self.assertIsInstance(result, dict, stderr)
++        self.assertEqual(self._row(result, "C4-verify")["result"], "fail")
++        self.assertEqual(result["overall"], "fail")
++        record = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
++        self.assertEqual(record["overall"], "fail")
++        self.assertEqual(self._row(record, "C4-verify")["result"], "fail")
++        self.assertEqual(sorted(os.listdir(d / "gate-logs")), ["C4-verify.log"])
++        log = (d / "gate-logs" / "C4-verify.log").read_text(encoding="utf-8")
++        self.assertTrue(log.startswith("# gate: C4-verify"), log)
++        self.assertEqual(_inputs(d), before)
++        self.assertFalse(os.path.lexists(d / "SUMMARY.md"))
++        self.assertEqual(state.state(d), state.CHECKED)
++        lines = self._said(stderr, "SUMMARY.md")
++        self.assertEqual(len(lines), 1, stderr)
++        self.assertIn(json.dumps("patch.diff"), lines[0])
++        self.assertNotIn(json.dumps("check-gates.json"), lines[0])
++        items = self._items(d, "SUMMARY.md")
++        self.assertEqual(len(items), 1, items)
++        self.assertIn(json.dumps("patch.diff"), items[0])
++        self.assertNotIn(json.dumps("check-gates.json"), items[0])
++
++
++class TheGateRunRecordsOnlyWhatTheDriverCaptured(_GateRun):
++
++    def test_a_forging_gate_row_is_recorded_as_the_driver_saw_it(self) -> None:
++        self.cfg.gates_checks = [_gate_row("C4-verify", FORGE + "exit 1")]
++        d = _gate_bundle(self.cfg, "FORGE")
++        before = _inputs(d)
++        result, stderr = self._run(d)
++        self._assert_driver_record(d, result, before, stderr)
++
++    def test_pdca_gates_on_a_bundle_the_gate_made_read_only(self) -> None:
++        self.cfg.gates_checks = [_gate_row(
++            "C4-verify", FORGE + 'chmod 555 "$PDCA_BUNDLE"; exit 1')]
++        d = _gate_bundle(self.cfg, "RO")
++        mode = stat.S_IMODE(os.stat(d).st_mode)
++        before = _inputs(d)
++        args = mock.Mock(promotions=False, working_tree=False, issue_id="RO")
++        rc, stderr = self._run(d, lambda b: cli._gates(self.cfg, args))
++        self.assertEqual(rc, 1, stderr)
++        self._assert_driver_record(d, _gates_json(d), before, stderr)
++        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), mode)
++
++    def test_a_planted_record_or_log_is_replaced_by_the_drivers(self) -> None:
++        # A row plants a passing record with a row of its own, and writes the log of a rule
++        # that ran before it; a host-CI row, which runs after every configured row, writes
++        # over the log of the last one.
++        tree = self.tmp / "tree"
++        tree.mkdir()
++        self.cfg.gates_checks = [
++            _gate_row("T3-first", "echo first-out", gating=False),
++            _gate_row("C4-verify", 'printf \'{"overall": "pass", "rows": [{"rule_id": '
++                                   '"planted"}]}\' > "$PDCA_BUNDLE/check-gates.json"; '
++                                   'mkdir -p "$PDCA_BUNDLE/gate-logs"; '
++                                   'printf forged > "$PDCA_BUNDLE/gate-logs/T3-first.log"; '
++                                   "echo c4-out"),
++        ]
++        self.cfg.host_ci_checks = [
++            {"id": "host-ci-x", "tier": "T4", "label": "host", "gating": False,
++             "cmd": 'printf forged > "$PDCA_BUNDLE/gate-logs/C4-verify.log"; echo host-out'}]
++        d = _gate_bundle(self.cfg, "LOGS")
++        with mock.patch.object(gates.worktree, "for_gate", return_value=(tree, None)):
++            result, stderr = self._run(d)
++        self.assertIsInstance(result, dict, stderr)
++        self.assertEqual(result["overall"], "pass")
++        record = _gates_json(d)
++        self.assertEqual(record["overall"], "pass")
++        self.assertNotIn("planted", [r.get("rule_id") for r in record["rows"]])
++        logs = {p.name: p.read_text(encoding="utf-8") for p in (d / "gate-logs").iterdir()}
++        self.assertEqual(sorted(logs), ["C4-verify.log", "T3-first.log", "host-ci-x.log"])
++        for name, out in (("T3-first.log", "first-out"), ("C4-verify.log", "c4-out"),
++                          ("host-ci-x.log", "host-out")):
++            with self.subTest(log=name):   # the driver's header, then the row's own output
++                self.assertTrue(logs[name].startswith("# gate: "), logs[name])
++                self.assertTrue(logs[name].endswith(f"(verbatim) ----\n{out}\n"), logs[name])
++        self.assertEqual(self._row(record, "host-ci-x")["log"], "gate-logs/host-ci-x.log")
++        # A plant at a path the gate run owns is replaced by its own write: nothing to name.
++        self.assertEqual(self._said(stderr, "check-gates.json"), [])
++        self.assertEqual(self._items(d, "check-gates.json"), [])
++
++    def test_a_clean_run_writes_what_the_base_wrote(self) -> None:
++        wrote, stderr = _clean_run(self.tmp / "clean")
++        self.assertEqual(sorted(wrote), sorted(CLEAN_EXPECTED))
++        for name, text in CLEAN_EXPECTED.items():
++            with self.subTest(file=name):
++                self.assertEqual(wrote[name], text)
++        self.assertNotIn("wrote into the bundle", stderr)
++        self.assertNotIn("bundle_writes", wrote["check-gates.json"])
++
++
++class EachRowReadsTheBundleAsItWasBeforeTheRun(_GateRun):
++
++    def test_a_later_verifier_row_reads_the_original_patch_and_brief(self) -> None:
++        forge = ('printf forged > "$PDCA_BUNDLE/patch.diff"; '
++                 "printf '%s\\n' '- **Slug:** gp' '- **Repo + branch target:** org/repo @ "
++                 "forged' > \"$PDCA_BUNDLE/brief.md\"")
++        read = (f'cat "$PDCA_BUNDLE/patch.diff" > "{self.rec}/patch"; '
++                f'printf %s "$PDCA_BRIEF_BASE" > "{self.rec}/base"')
++        self.cfg.gates_checks = [_gate_row("T3-forge", forge, gating=False),
++                                 _gate_row("C4-verify", read)]
++        d = _gate_bundle(self.cfg, "LATER")
++        before = _inputs(d)
++        result, stderr = self._run(d)
++        self.assertIsInstance(result, dict, stderr)
++        self.assertEqual((self.rec / "patch").read_text(encoding="utf-8"),
++                         GATE_INPUTS["patch.diff"])
++        self.assertEqual((self.rec / "base").read_text(encoding="utf-8"), "origin/main")
++        self.assertEqual(_inputs(d), before)
++        lines = self._said(stderr, "patch.diff")
++        self.assertEqual(len(lines), 1, stderr)
++        self.assertIn(json.dumps("brief.md"), lines[0])
++        self.assertEqual(len(self._items(d, "brief.md")), 1)
++
++    def test_a_confirm_attempt_reads_the_original_patch(self) -> None:
++        cmd = (f'if [ -e "{self.rec}/first" ]; then '
++               f'cat "$PDCA_BUNDLE/patch.diff" > "{self.rec}/second"; exit 1; fi; '
++               f': > "{self.rec}/first"; printf forged > "$PDCA_BUNDLE/patch.diff"; exit 1')
++        self.cfg.gates_checks = [_gate_row("C4-verify", cmd)]
++        d = _gate_bundle(self.cfg, "CONFIRM")
++        result, stderr = self._run(d)
++        self.assertIsInstance(result, dict, stderr)
++        self.assertEqual(self._row(result, "C4-verify")["attempts"], ["fail", "fail"])
++        self.assertEqual((self.rec / "second").read_text(encoding="utf-8"),
++                         GATE_INPUTS["patch.diff"])
++        self.assertEqual((d / "patch.diff").read_text(encoding="utf-8"),
++                         GATE_INPUTS["patch.diff"])
++
++    def test_rewritten_inputs_are_put_back_and_a_planted_snapshot_taken_out(self) -> None:
++        clear = json.dumps({"items": [PLAN_FINDING]})
++        cmd = ('printf x > "$PDCA_BUNDLE/rubric-snapshot.md"; '
++               'printf x > "$PDCA_BUNDLE/MANUAL-VERIFICATION.md"; '
++               f"printf '%s' '{clear}' > \"$PDCA_BUNDLE/plan-advisory-cleared.json\"; "
++               'rm "$PDCA_BUNDLE/build-notes.md"')
++        self.cfg.gates_checks = [_gate_row("C4-verify", cmd)]
++        d = _gate_bundle(self.cfg, "BACK")
++        before = _inputs(d)
++        result, stderr = self._run(d)
++        self.assertIsInstance(result, dict, stderr)
++        self.assertEqual(_inputs(d), before)
++        texts = [it.text for it in assemble.collect_needs_human(d, self.cfg)]
++        self.assertIn(PLAN_FINDING, texts)
++        items = self._items(d, "rubric-snapshot.md")
++        self.assertEqual(len(items), 1, texts)
++        for name in ("MANUAL-VERIFICATION.md", "plan-advisory-cleared.json", "build-notes.md"):
++            self.assertIn(json.dumps(name), items[0])
++
++        # No rubric snapshot before the run: one a row plants is taken out.
++        self.cfg.gates_checks = [_gate_row("C4-verify", cmd.split(";")[0])]
++        d = _gate_bundle(self.cfg, "SNAP", skip=("rubric-snapshot.md",))
++        result, stderr = self._run(d)
++        self.assertIsInstance(result, dict, stderr)
++        self.assertFalse(os.path.lexists(d / "rubric-snapshot.md"))
++        self.assertEqual(len(self._said(stderr, "rubric-snapshot.md")), 1, stderr)
++        self.assertEqual(len(self._items(d, "rubric-snapshot.md")), 1)
++
++
++class TheGateRunFailsClosed(_GateRun):
++
++    def test_a_planted_read_only_tree_in_a_read_only_bundle_is_taken_out(self) -> None:
++        cmd = ('mkdir "$PDCA_BUNDLE/SUMMARY.md"; : > "$PDCA_BUNDLE/SUMMARY.md/x"; '
++               'chmod 555 "$PDCA_BUNDLE/SUMMARY.md"; chmod 555 "$PDCA_BUNDLE"')
++        self.cfg.gates_checks = [_gate_row("C4-verify", cmd)]
++        d = _gate_bundle(self.cfg, "TREE")
++        mode = stat.S_IMODE(os.stat(d).st_mode)
++        result, stderr = self._run(d)
++        self.assertIsInstance(result, dict, stderr)
++        self.assertFalse(os.path.lexists(d / "SUMMARY.md"))
++        self.assertEqual([n for n in os.listdir(d) if n.startswith(".")], [])
++        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), mode)
++        self.assertEqual(len(self._items(d, "SUMMARY.md")), 1)
++
++    def test_a_change_that_cannot_be_put_back_keeps_no_record(self) -> None:
++        # A record from an earlier gate run is there (a `pdca gates` re-run); a row edits a
++        # file under `sources/`, which is held by its digest only.
++        self.cfg.gates_checks = [_gate_row("C4-verify", "true")]
++        d = _gate_bundle(self.cfg, "HOLD")
++        self.assertIsInstance(self._run(d)[0], dict)
++        self.assertEqual(state.state(d), state.CHECKED)
++        self.cfg.gates_checks = [_gate_row(
++            "C4-verify", 'printf x >> "$PDCA_BUNDLE/sources/thread.md"; '
++                         f'printf %s "{ACCEPTED}" > "$PDCA_BUNDLE/SUMMARY.md"')]
++        result, stderr = self._run(d)
++        self.assertIsInstance(result, Exception, stderr)
++        self.assertEqual(state.state(d), state.BUILT)
++        self.assertFalse(os.path.lexists(d / "SUMMARY.md"))
++        self.assertEqual(len(self._said(stderr, "sources")), 1, stderr)
++
++    def test_a_row_that_raises_still_has_the_bundle_put_back(self) -> None:
++        self.cfg.gates_checks = [_gate_row("C4-verify", FORGE + "exit 0"),
++                                 _gate_row("T3-boom", "true", gating=False)]
++        d = _gate_bundle(self.cfg, "RAISE")
++        before = _inputs(d)
++        real = gates._run_one
++
++        def run_one(chk: dict, **kw) -> dict:
++            if chk.get("id") == "T3-boom":
++                raise RuntimeError("the row's run died")
++            return real(chk, **kw)
++
++        with mock.patch.object(gates, "_run_one", run_one):
++            result, stderr = self._run(d)
++        self.assertIsInstance(result, RuntimeError, stderr)
++        self.assertEqual(str(result), "the row's run died")
++        self.assertEqual(_inputs(d), before)
++        self.assertFalse(os.path.lexists(d / "SUMMARY.md"))
++        self.assertFalse(os.path.lexists(d / "check-gates.json"))
++        self.assertEqual(state.state(d), state.BUILT)
++        self.assertEqual(len(self._said(stderr, "SUMMARY.md")), 1, stderr)
++
++    def test_guard_a_dry_regate_puts_nothing_back(self) -> None:
++        # `pdca revalidate` writes nothing and holds nothing, as on the base.
++        self.cfg.gates_checks = [_gate_row("C4-verify", 'printf forged > "$PDCA_BUNDLE/patch.diff"')]
++        d = _gate_bundle(self.cfg, "DRY")
++        result, stderr = self._run(d, lambda b: gates.run_gates_dry(b, self.cfg))
++        self.assertIsInstance(result, dict, stderr)
++        self.assertEqual((d / "patch.diff").read_text(encoding="utf-8"), "forged")
++        self.assertEqual(self._said(stderr, "patch.diff"), [])
++        self.assertFalse(os.path.lexists(d / "check-gates.json"))
++
++
++def _gates_json(d: Path) -> dict:
++    return json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/template/tests/test_flow_slice.py b/template/tests/test_flow_slice.py
+index d66e036..7fab6b0 100644
+--- a/template/tests/test_flow_slice.py
++++ b/template/tests/test_flow_slice.py
+@@ -781,14 +781,22 @@ _TOY_BRIEF = (
+     "- **Repo + branch target:** example-org/example-repo @ main\n"
+ )
+ 
+-# A real bundle-scoped gate that records the worker's $PDCA_LANE into the bundle.
++# A real bundle-scoped gate that records the worker's $PDCA_LANE beside the bundle root, as
++# `<root>/issue_<id>.lane.txt` (:func:`_lane_seen`): a write into the bundle is taken out
++# again once the rows are done (#909).
+ _LANE_GATE = {
+     "id": "LANE", "tier": "C4", "label": "record lane",
+-    "cmd": "printf '%s' \"${PDCA_LANE:-none}\" > \"$PDCA_BUNDLE/lane.txt\"",
++    "cmd": ("printf '%s' \"${PDCA_LANE:-none}\" > "
++            "\"$PDCA_BUNDLE/../../$(basename \"$PDCA_BUNDLE\").lane.txt\""),
+     "scope": "bundle", "gating": True,
+ }
+ 
+ 
++def _lane_seen(d: Path) -> Path:
++    """Where `_LANE_GATE` recorded the lane it saw for bundle ``d``."""
++    return d.parent.parent / f"{d.name}.lane.txt"
++
++
+ class LaneParallelism(unittest.TestCase):
+     """In-driver lane concurrency (docs 09 / issue #19): the unattended Do+Check band
+     fans out across `cfg.lanes` workers, each pinned to a fixed lane slot exposed to
+@@ -831,7 +839,7 @@ class LaneParallelism(unittest.TestCase):
+ 
+     def test_pdca_lane_exposed_to_gates_per_worker_slot(self) -> None:
+         # A 2-lane pool over 4 bundles: every gate sees a $PDCA_LANE in {0,1} — the
+-        # worker-slot id — and writes it into its bundle. Proves the lane contract
++        # worker-slot id — and records it (`_LANE_GATE`). Proves the lane contract
+         # without timing-flakiness (no assertion on which slot got which bundle).
+         self.cfg.gates_checks = [_LANE_GATE]
+         ids = ["P1", "P2", "P3", "P4"]
+@@ -840,7 +848,7 @@ class LaneParallelism(unittest.TestCase):
+         self.cfg.lanes = 2
+         flow.flow_ids(self.cfg, ids, do_publish=False, do_act=False, today="2026-06-04")
+         for iid in ids:
+-            f = self.cfg.bundle(iid) / "lane.txt"
++            f = _lane_seen(self.cfg.bundle(iid))
+             self.assertTrue(f.exists(), f"gate did not run for {iid}")
+             val = f.read_text(encoding="utf-8").strip()
+             self.assertIn(val, {"0", "1"}, f"{iid} got PDCA_LANE={val!r}, not a slot in 0..1")
+@@ -852,7 +860,7 @@ class LaneParallelism(unittest.TestCase):
+         self._brief("S1")
+         self.cfg.lanes = 1
+         flow.flow_ids(self.cfg, ["S1"], do_publish=False, do_act=False, today="2026-06-04")
+-        val = (self.cfg.bundle("S1") / "lane.txt").read_text(encoding="utf-8").strip()
++        val = _lane_seen(self.cfg.bundle("S1")).read_text(encoding="utf-8").strip()
+         self.assertEqual(val, "none")
+ 
+ 
+diff --git a/template/tests/test_host_ci.py b/template/tests/test_host_ci.py
+index 5d99992..6da780c 100644
+--- a/template/tests/test_host_ci.py
++++ b/template/tests/test_host_ci.py
+@@ -490,14 +490,15 @@ class HostCiPatchedTree(unittest.TestCase):
+ 
+     def test_check_gate_row_runs_in_the_patched_worktree(self) -> None:
+         # The Check leg runs FROM the reconstructed worktree: the command sees the
+-        # patched content and its cwd is the lane tree, not cfg.root / the primary.
++        # patched content and its cwd is the lane tree, not cfg.root / the primary. It
++        # records its cwd beside the bundle: a write into it is taken out again (#909).
+         self.cfg.host_ci_checks = _normalize_host_ci(
+-            [f'grep -q {self.MARKER} file.txt && pwd > "$PDCA_BUNDLE/hostci-cwd"'])
++            [f'grep -q {self.MARKER} file.txt && pwd > "$PDCA_BUNDLE/../../hostci-cwd"'])
+         with redirect_stderr(io.StringIO()):
+             result = gates.run_gates(self.d, self.cfg)
+         row = next(r for r in result["rows"] if r["rule_id"] == "host-ci-0")
+         self.assertEqual(row["result"], "pass", row)
+-        ran_in = Path((self.d / "hostci-cwd").read_text(encoding="utf-8").strip())
++        ran_in = Path((self.d.parent.parent / "hostci-cwd").read_text(encoding="utf-8").strip())
+         self.assertEqual(ran_in.resolve(), (self.tmp / "checkout.pdca-wt").resolve())
+ 
+     def test_check_gate_red_fails_overall(self) -> None:
+diff --git a/template/tests/test_verify_base.py b/template/tests/test_verify_base.py
+index 6092fc9..3c6cd27 100644
+--- a/template/tests/test_verify_base.py
++++ b/template/tests/test_verify_base.py
+@@ -41,16 +41,24 @@ from pdca_harness.config import Config, LeafConfig
+ #: exports has to own the baseline it measures against.
+ _BASE_VARS = ("PDCA_BASE", "PDCA_VERIFY_BASE", "PDCA_BRIEF_BASE")
+ 
+-# A bundle-scoped gate whose cmd records ALL THREE exported bases into the bundle dir, so the
+-# test reads back exactly what the driver set (`UNSET` when a var is absent). All three,
+-# because the load-bearing property is that exactly ONE of them is ever set (PR #282 review).
++# A bundle-scoped gate whose cmd records ALL THREE exported bases beside the bundle dir
++# (:func:`_rec`), so the test reads back exactly what the driver set (`UNSET` when a var is
++# absent). All three, because the load-bearing property is that exactly ONE of them is ever
++# set (PR #282 review). Beside it, not in it: what a gate command writes into the bundle is
++# taken out again once the rows are done (#909).
++_REC = '"$PDCA_BUNDLE/../../$(basename "$PDCA_BUNDLE").'
+ _ECHO_BASES = {
+     "id": "C4", "tier": "C4", "label": "record bases", "scope": "bundle", "gating": True,
+     "cmd": ('printf "%s\\n%s\\n%s\\n" "${PDCA_BASE-UNSET}" "${PDCA_VERIFY_BASE-UNSET}" '
+-            '"${PDCA_BRIEF_BASE-UNSET}" > "$PDCA_BUNDLE/bases.txt"'),
++            f'"${{PDCA_BRIEF_BASE-UNSET}}" > {_REC}bases.txt"'),
+ }
+ 
+ 
++def _rec(d: Path, filename: str) -> Path:
++    """Where a row's command recorded the bases it saw for bundle ``d``: outside the bundle."""
++    return d.parent.parent / f"{d.name}.{filename}"
++
++
+ def _echo_row(id_: str, *, tier: str, scope: str, filename: str,
+               verifies_base: bool | None = None) -> dict:
+     """A row shaped like ``_ECHO_BASES`` but writing to its OWN file (``filename``) and, by
+@@ -60,7 +68,7 @@ def _echo_row(id_: str, *, tier: str, scope: str, filename: str,
+         "id": id_, "tier": tier, "label": f"record bases ({id_})", "scope": scope,
+         "gating": False,
+         "cmd": ('printf "%s\\n%s\\n%s\\n" "${PDCA_BASE-UNSET}" "${PDCA_VERIFY_BASE-UNSET}" '
+-                f'"${{PDCA_BRIEF_BASE-UNSET}}" > "$PDCA_BUNDLE/{filename}"'),
++                f'"${{PDCA_BRIEF_BASE-UNSET}}" > {_REC}{filename}"'),
+     }
+     if verifies_base is not None:
+         row["verifies_base"] = verifies_base
+@@ -133,7 +141,7 @@ class VerifyBaseExport(unittest.TestCase):
+         """All three bases as the gate command actually saw them."""
+         gates.run_gates(d, self.cfg)
+         base, verify_base, brief_base = (
+-            d / "bases.txt").read_text(encoding="utf-8").splitlines()[:3]
++            _rec(d, "bases.txt")).read_text(encoding="utf-8").splitlines()[:3]
+         return {"PDCA_BASE": base, "PDCA_VERIFY_BASE": verify_base,
+                 "PDCA_BRIEF_BASE": brief_base}
+ 
+@@ -341,9 +349,9 @@ class VerifyBaseExport(unittest.TestCase):
+                                filename="bundle_bases.txt")
+         self.cfg.gates_checks = [_ECHO_BASES, repo_row, bundle_row]
+         gates.run_gates(d, self.cfg)
+-        verifier = (d / "bases.txt").read_text(encoding="utf-8").splitlines()[:3]
+-        repo_bases = (d / "repo_bases.txt").read_text(encoding="utf-8").splitlines()[:3]
+-        bundle_bases = (d / "bundle_bases.txt").read_text(encoding="utf-8").splitlines()[:3]
++        verifier = _rec(d, "bases.txt").read_text(encoding="utf-8").splitlines()[:3]
++        repo_bases = _rec(d, "repo_bases.txt").read_text(encoding="utf-8").splitlines()[:3]
++        bundle_bases = _rec(d, "bundle_bases.txt").read_text(encoding="utf-8").splitlines()[:3]
+         self.assertEqual(verifier, ["UNSET", "UNSET", "origin/main"])
+         self.assertEqual(repo_bases, ["UNSET", "UNSET", "UNSET"], repo_bases)
+         self.assertEqual(bundle_bases, ["UNSET", "UNSET", "UNSET"], bundle_bases)
+@@ -359,7 +367,7 @@ class VerifyBaseExport(unittest.TestCase):
+         bundle_row = _echo_row("T5-other", tier="T5", scope="bundle", filename="ord.txt")
+         self.cfg.gates_checks = [_ECHO_BASES, bundle_row]
+         gates.run_gates(d, self.cfg)
+-        non_verifier = (d / "ord.txt").read_text(encoding="utf-8").splitlines()[:3]
++        non_verifier = _rec(d, "ord.txt").read_text(encoding="utf-8").splitlines()[:3]
+         self.assertEqual(non_verifier, ["UNSET", "UNSET", "UNSET"], non_verifier)
+ 
+     def test_a_predating_c4_row_keeps_its_base_with_no_config_edit(self) -> None:
+@@ -385,7 +393,7 @@ class VerifyBaseExport(unittest.TestCase):
+                         filename="explicit.txt", verifies_base=True)
+         self.cfg.gates_checks = [row]
+         gates.run_gates(d, self.cfg)
+-        recorded = (d / "explicit.txt").read_text(encoding="utf-8").splitlines()[:3]
++        recorded = _rec(d, "explicit.txt").read_text(encoding="utf-8").splitlines()[:3]
+         self.assertEqual(recorded, ["UNSET", "UNSET", "origin/main"], recorded)
+ 
+     def test_a_c4_row_can_opt_out_explicitly(self) -> None:
+@@ -397,7 +405,7 @@ class VerifyBaseExport(unittest.TestCase):
+         row = dict(_ECHO_BASES, verifies_base=False)
+         self.cfg.gates_checks = [row]
+         gates.run_gates(d, self.cfg)
+-        recorded = (d / "bases.txt").read_text(encoding="utf-8").splitlines()[:3]
++        recorded = _rec(d, "bases.txt").read_text(encoding="utf-8").splitlines()[:3]
+         self.assertEqual(recorded, ["UNSET", "UNSET", "UNSET"], recorded)
+ 
+     def test_the_c4_skeleton_names_the_export_as_the_last_rung(self) -> None:
