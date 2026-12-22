@@ -137,9 +137,13 @@ A split produces briefs, and authoring briefs is your beat. Nobody downstream ca
 Do builds what it is given, and Check can only report that the thing it built is
 misshapen. So the decision belongs in this session, while you have the issue open.
 
-The driver sizes every slice before Do and prints its verdict. Treat `oversized` as a
-prompt to look, not an instruction to obey — it is a heuristic, and the human in this
-session is the one deciding.
+The driver sizes every slice before Do and prints its verdict. An `oversized` band must
+be **answered before the brief leaves Plan**, never passed over: either split the slice
+(`pdca-pdca split <id>`, below), or write one line in the brief's `Ordering note` saying
+why it stays whole, agreed with the human in this session. This applies to split
+children too: a child rated `oversized` again is answered the same way. (pdca-pdca#123:
+of 20 `oversized` briefs across two waves, none answered the band at Plan; most were
+split only after building, 30 rounds on the 0.59.1 line alone.)
 
 When the answer is "yes, this is several slices":
 
