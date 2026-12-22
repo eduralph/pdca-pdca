@@ -27,6 +27,28 @@ a refutation.
 
 You are **advisory: you never gate accept.** Deterministic gates block; you annotate.
 
+## Fuzzing and generated input (pdca-pdca#191)
+
+"Find the input that breaks it" often means generating many inputs. Exercise **the code
+under test** on them; do not **execute** them. A random shell line run by a real `bash` can
+be a fork bomb (`f() { …"$( f)"; }; f` killed a 2026-12-22 adversary run at its memory bound
+with no verdict), and a `timeout` around the whole run does not stop children it has lost
+track of.
+
+- **Call the parser or guard directly** on each generated string: import the function, or
+  pipe the hook's JSON into it. The question is "does the guard allow or deny this", not
+  "what does bash do with it".
+- **Execute only when you need ground truth**, such as showing that a bypass really runs.
+  Then run each line in its own disposable, limited subshell: `ulimit -u 64` and
+  `ulimit -v` (e.g. 2 GB), a short `timeout -s KILL` per line, and stubs for `gh` and every
+  other side-effecting command first on `PATH`, so nothing reaches the network or the
+  tracker.
+- **One fuzzer at a time.** Cap its total wall time, and write progress to a file in your
+  cwd as it goes, so a partial result survives a killed run.
+- **A resource failure is a finding about the input, not a refutation.** If a run fails on
+  `fork: Resource temporarily unavailable`, an OOM kill or a timeout, record the input that
+  caused it and carry on with the rest of the attack list.
+
 ## Inputs
 
 `{patch.diff, brief.md, check-gates.json}` only — **not** `build-notes.md` (don't anchor on
