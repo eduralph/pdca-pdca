@@ -1,0 +1,17 @@
+Review #642’s fix for repeated §6 findings, stale gate questions, false dependency declarations, and checkbox consent across iterations.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines an offline check for when a deferred question may disappear, whose consent an edited tick carries, and byte-identical §6 output without a ledger (`template/tests/test_deferred_rows_section6.py:165`, `template/tests/test_deferred_rows_section6.py:516`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production changes stashed and the tests retained, 174 tests ran and produced 60 assertion failures covering false dependency items, stale gate rows, and grouping (`template/tests/test_deferred_rows_section6.py:168`, `template/tests/test_deferred_rows_section6.py:269`, `template/tests/test_deferred_rows_section6.py:288`). |
+| C3 Change | PASS | The patch stays within §6 assembly, dependency declarations, and iterate-time clearance, which are the paths that govern whether a deferred question reaches sign-off (`template/src/pdca_harness/assemble.py:603`, `template/src/pdca_harness/assemble.py:1210`, `template/src/pdca_harness/driver.py:139`). |
+| C4 Verification (red→green) | PASS | Restoring the patch made both red-leg modules and the three named parser, Do-halt, and provenance suites pass, 262 tests total. The frozen C4 log records the same two-leg result (`gate-logs/C4-verify.log:1168`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Make Plan-advisory clearance honor the same checkbox as ledger retirement. Ticking only a standalone T5 IMPL row left an identically worded Plan finding in an open group and in the ledger, yet recorded it as cleared and suppressed it from the next §6 (`template/src/pdca_harness/assemble.py:547`, `template/src/pdca_harness/assemble.py:805`). |
+| T1 Structure | PASS | Assembly and iterate use the same deterministic row model and keep the existing ledger format. The production-import scan also confirmed that the added test imports the harness it exercises (`template/src/pdca_harness/assemble.py:752`, `template/src/pdca_harness/autoiterate.py:389`, `gate-logs/C5-prod-path.log:10`). |
+| T2 Shape | PASS | The local docs lint, 80-page render and link audit, and host workflow’s checker tests passed, including the relative-link and ADR checks (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:16`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | Local regression, Plan-advisory and Act checks passed. The frozen suite ran 62 root tests and 4,209 driver tests with five driver skips. Full render/update coverage comes from that log because the reviewer copy lacks Copier and release tags (`gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3893`). |
+| T4 Contribution | N/A | Check ran before the contribution artifacts were drafted. The substantive audit reruns at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the merged and closed/rejected prior art by affected path and decide whether any earlier disposition constrains this fix. The brief records a path-based Plan search for the core implementation, while the review copy has one synthetic commit and no remote to verify the history. |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether one checkbox should convey consent for every full wording under a shared 5/5/1 label, including materially different concerns. That choice defines what maintainers agree to clear at handover (`docs/07-crosscutting.md:534`). |
+
+<!-- pdca:leaf-complete -->

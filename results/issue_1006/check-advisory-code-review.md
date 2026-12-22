@@ -1,0 +1,20 @@
+# Advisory code review — issue 1006 (correctness + reuse/simplification)
+
+Grounded on `$PDCA_TARGET` (patched tree). Gate evidence: `gate-logs/C4-verify.log` shows the new file at 7/7 green with the fix and 52 sub-test failures with it reverted. Every test method except the two guard cells, (c) and (d), goes red: (a) 8, (b) 12, no-absolute-path 6, any-character 24, resolves-to 2. `gate-logs/T3-suite.log` shows the driver suite OK, so the builder's shared carry path and `test_driver_slice.py:2446` stay green.
+
+**Verdict: no correctness bugs found in this diff.** I traced each point below and found it sound:
+
+- **Slicing:** `template/src/pdca_harness/leaf_confine.py:870-873` slices the rule instead of matching it with a regex. That closes the line-break gap from round 1. Edge cases give `/` rather than `//` or an empty string: `Read(//)`, `Read(//**)` and `Read(//a/**/b)`.
+- **Filtering:** the `denyRead` filter at `leaf_confine.py:876-877` is sound. If the rule path P is at or under a `denyRead` entry D, any allow that meets P also meets D, whether it is under P, at P or above it. Both P and D are in rule form (`_rule_path`), so the literal prefix test compares like with like. The physical twin is filtered on its own, so a twin that leaves `denyRead` (the `profiles/other` → `disk/other` case) is still compared.
+- **Fail-closed:** any `Read` rule not shaped `Read(//…)` becomes `/` (`leaf_confine.py:866-868`). `Edit(...)` and `Bash(...)` rules are skipped (`:864`). This matches the brief's Cases.
+- **Error handling:** `_harness_read_denies` runs outside `_operator_denies`' best-effort `try`. A raise there would fail the seed, which is fail-closed and correct for a guard. Non-strict `os.path.realpath` does not raise for loops or missing paths, and harness rule paths never contain a NUL.
+
+Notes (advisory, none blocking):
+
+- `template/src/pdca_harness/leaf_confine.py:875` (efficiency, P3-grade): `_physical_twin` runs `os.path.realpath` once per `Read` rule, before the dedup at `:876`. That includes the three `_CLAUDE_PROJECT_DENIES` rules per spelling, which all cut to the same `projects` path, and one rule per past-session folder. The docstring at `:859` says some hosts have thousands of these. Deduping the cut paths before resolving them (for example, resolving over `dict.fromkeys(paths)`) gives the same result and skips the repeated realpath walks. This is cheap either way and needs no human.
+- `template/src/pdca_harness/leaf_confine.py:850-855` and `docs/05-check.md:1107-1108` (scope note, informational): also comparing each rule's **physical twin** goes a little beyond the brief's "What is compared" line. Through it, an operator allow is now dropped when it lies under the place a harness-denied config-dir entry links to. This follows the brief's invariant ("reaches nothing the harness denies by ANY channel") and its fail-closed rule, it matches how Claude Code applies a rule (`_physical_twin`, `:379-392`), and it is pinned by `template/tests/test_operator_allow_read_carry.py:150-163`. I'm not raising it as a defect. The human may want to know at sign-off that the drop set is a little wider than the brief's bullet list.
+- `template/src/pdca_harness/leaves.py:120` (no action): the new `_harness_read_denies` is re-imported into `leaves`, though nothing there calls it. That follows the stated convention at `leaves.py:107-109`, which imports every name `leaf_confine` defines. Not a finding.
+
+Tests: the new cells use the production package through the real reviewer and advisory spawn sites (`test_operator_allow_read_carry.py:83-87`). They can fail, as the C4 red leg shows. They cover the brief's cells (a) to (d), plus three cells beyond the brief: a line break or other character in the path, the physical twin, and a `Read` rule with no absolute path. `enterContext` (`:52`, `:56`) needs Python 3.11 or later, which `requires-python = ">=3.11"` (`template/pyproject.toml.jinja:10`) already guarantees. No rubric defect class applies: there are no bundle, branch or tracker writes, no Markdown parsing, no workflow, and no template/rendered doc pair for `docs/05-check.md`.
+
+<!-- pdca:leaf-complete -->
