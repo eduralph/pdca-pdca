@@ -245,11 +245,16 @@ Contract-tested by `engine/tests/test_run_verify.py`.
   (`pdca-pdca split <id>`) or one line saying why the slice stays whole. `size_guard`
   stays `warn` — the hold mode is deliberately unimplemented
   (`src/pdca_harness/plan_policy.py:117`) — so this is the human's rule, checked at
-  sign-off.
+  sign-off. It applies to split children as well, and since pdca-pdca#123 the planner
+  reads it where it works: `.claude/agents/planner.md` (§If the slice is too big) and
+  the `Ordering note` hint in `templates/brief.md.tpl`. Retire this stopgap if
+  eduralph/pdca-harness#945 (an opt-in hold mode) lands.
 - **Plan-time case coverage** (Act 2026-10-30): a second plan-advisory leaf,
   `plan-cases` (`.claude/agents/plan-cases.md`, instance-owned so it survives
-  `copier update`), runs on briefs whose `Kind` contains `enhancement` and reports the
-  cells the brief leaves to Do. Advisory, like `plan-reviewer`.
+  `copier update`), runs on every brief and reports the cells the brief leaves to Do.
+  Advisory, like `plan-reviewer`. (It first ran only on briefs whose `Kind` contained
+  `enhancement`; pdca-pdca#124 dropped that filter, since the brief template has no
+  `Kind` field and bug briefs churned as much.)
 
 ## 7. Bundle and act-log paths
 - **Bundle root + ID format:** `results/issue_<id>/`
