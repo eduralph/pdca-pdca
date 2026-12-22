@@ -358,14 +358,25 @@ class RefusalWatcher(_FakeScope):
         self.tel.tick(777)  # progress.py's spawn-time baseline: nothing refused yet
         with open(self.events, "r+", encoding="utf-8") as fh:  # in place, like kernfs
             fh.write("max 9\n")
-        self._wait_for(lambda: any(r.get("event") == "forks-refused"
-                                   for r in self._records()))
+        self._wait_for(lambda: self.tel.refused == 9)
         shutil.rmtree(self.scope)  # the leaf exited; --collect removed the scope
         report = self.tel.post_mortem(-9)
         self.assertIn("TasksMax=64) refused 9 fork(s)", report)
         self.assertIn({"event": "forks-refused", "count": 9},
                       [{k: r[k] for k in ("event", "count")} for r in self._records()
                        if r.get("event") == "forks-refused"])
+
+    def test_only_the_attempt_owner_writes_the_refusal_line(self):
+        # A watcher stalled past stop() must not land a line under the next attempt.
+        self.tel.tick(777)
+        with open(self.events, "r+", encoding="utf-8") as fh:
+            fh.write("max 4\n")
+        self.assertTrue(self._wait_for(lambda: self.tel.refused == 4))
+        self.assertNotIn("forks-refused", [r.get("event") for r in self._records()])
+        self.tel.stop()
+        self.tel.stop()  # idempotent: one line
+        self.assertEqual([r["count"] for r in self._records()
+                          if r.get("event") == "forks-refused"], [4])
 
     def test_the_watcher_ends_when_the_scope_is_removed(self):
         self.tel.tick(777)

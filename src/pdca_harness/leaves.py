@@ -569,6 +569,8 @@ class _MemoryTelemetry:
         self.last: dict | None = None
         #: The most forks the scope's process limit refused, as the watcher saw it (#193).
         self.refused = 0
+        self._refused_at = 0.0
+        self._logged_refused = False
         self._stop = threading.Event()
         self._watcher: threading.Thread | None = None
         self._append({"event": "spawn", "bound": bound})
@@ -661,9 +663,10 @@ class _MemoryTelemetry:
                     fh.seek(0)
                     n = _pids_max_events(fh.read().decode())  # ENODEV once removed
                     if n is not None and n > self.refused:
-                        self.refused = n
-                        self._append({"event": "forks-refused", "count": n,
-                                      "elapsed": round(time.monotonic() - self.start, 1)})
+                        # Only the count: the attempt's owner writes the log line in
+                        # stop(), so a watcher stalled past it can never land a line
+                        # under the next attempt's spawn record.
+                        self.refused, self._refused_at = n, time.monotonic() - self.start
                     if self._stop.is_set() or not os.path.exists(fh.name):
                         return
                     poller.poll(self._REFUSAL_POLL * 1000)
@@ -676,6 +679,10 @@ class _MemoryTelemetry:
         w = self._watcher
         if w is not None and w.is_alive() and w is not threading.current_thread():
             w.join(timeout=1.0)
+        if self.refused and not self._logged_refused:
+            self._logged_refused = True
+            self._append({"event": "forks-refused", "count": self.refused,
+                          "elapsed": round(self._refused_at, 1)})
 
     def _forks_refused(self) -> int | None:
         """How often the scope's ``TasksMax`` refused a fork (``pids.events`` ``max``),
