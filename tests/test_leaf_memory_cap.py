@@ -452,6 +452,32 @@ class LeafTasksCap(_SpawnRecorder):
                   "forks_refused": 17}
         self.assertIn("TasksMax=1024", t.post_mortem(-9))
 
+    def test_refused_forks_are_read_without_memory_accounting(self) -> None:
+        cg = self.tmp / "cg2"
+        cg.mkdir()
+        (cg / "pids.events").write_text("max 3\n")  # no memory.current in this scope
+        t = leaves._MemoryTelemetry(self.tmp / "m2.jsonl", "unbounded", tasks="64")
+        t.cgroup = cg
+        self.assertEqual(t.tick(1), "")
+        report = t.post_mortem(-9)
+        self.assertIn("TasksMax=64", report)
+        self.assertIn("refused 3 fork(s)", report)
+
+    def test_a_fallback_without_tasks_max_names_no_configured_limit(self) -> None:
+        self.assertEqual(leaves._applied_tasks_bound(
+            ["systemd-run", "--property", "MemoryMax=8G", "--"]), "")
+        self.assertEqual(leaves._applied_tasks_bound(
+            ["systemd-run", "--property", "TasksMax=1024", "--"]), "1024")
+        cg = self.tmp / "cg3"
+        cg.mkdir()
+        (cg / "pids.events").write_text("max 2\n")
+        t = leaves._MemoryTelemetry(self.tmp / "m3.jsonl", _BOUND, tasks="")
+        t.cgroup = cg
+        t.tick(1)
+        report = t.post_mortem(-9)
+        self.assertIn("systemd's default TasksMax", report)
+        self.assertNotIn("TasksMax=", report)
+
 class ConfigParsing(unittest.TestCase):
     """The public config surface: [driver].leaf_memory_max + [leaves.*].memory_max."""
 

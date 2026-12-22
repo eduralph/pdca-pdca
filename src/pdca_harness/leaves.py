@@ -375,6 +375,16 @@ def _leaf_tasks_bound(leaf: LeafConfig, cfg: Config | None) -> str:
     return "" if bound.lower() == "off" else bound
 
 
+def _applied_tasks_bound(cap: list[str]) -> str:
+    """The ``TasksMax`` the wrapper ``cap`` actually applies, or ``""`` when the host's
+    probe fell back to a tier without it (#190): a post-mortem must not name a limit
+    the scope never had."""
+    for a in cap:
+        if a.startswith("TasksMax="):
+            return a.removeprefix("TasksMax=")
+    return ""
+
+
 def _memory_cap_supported(argv: list[str]) -> bool:
     """Does this host actually accept this wrapper? Probed by running it over ``true``.
 
@@ -563,6 +573,11 @@ class _MemoryTelemetry:
             self._discover(pid)
         if self.cgroup is None:
             return ""
+        # Read before the memory files, which a scope without memory accounting lacks:
+        # a process bound's refusals are recorded on such a host too (#190).
+        refused = self._forks_refused()
+        if refused:
+            self.last = {**(self.last or {}), "forks_refused": refused}
         mem = int((self.cgroup / "memory.current").read_text())
         try:
             peak = int((self.cgroup / "memory.peak").read_text())
@@ -578,7 +593,6 @@ class _MemoryTelemetry:
             "procs": len(pids),
             "top": self._top_commands(pids),
         }
-        refused = self._forks_refused()
         if refused is not None:
             record["forks_refused"] = refused
         self.last = record
@@ -658,7 +672,9 @@ class _MemoryTelemetry:
             journal = _scope_journal(self.unit, self.wall_start)
             self._append({"event": "exit", "rc": rc, "journal": journal})
             lines = [f"----- memory telemetry (bound {self.bound}) -----"]
-            if self.last is not None:
+            if self.last is not None and "elapsed" not in self.last:
+                lines.append("no full sample captured (the scope has no memory accounting)")
+            elif self.last is not None:
                 age = round(time.monotonic() - self.start - self.last["elapsed"])
                 head = (f"last sample {age}s before exit: "
                         f"{_fmt_bytes(self.last['memory'])} used")
@@ -666,15 +682,16 @@ class _MemoryTelemetry:
                     head += f" (peak {_fmt_bytes(self.last['peak'])})"
                 head += f", {self.last['procs']} processes in {self.unit or 'the scope'}"
                 lines.append(head)
-                if self.last.get("forks_refused"):
-                    lines.append(f"the process bound (TasksMax={self.tasks or '?'}) refused "
-                                 f"{self.last['forks_refused']} fork(s): a fork storm "
-                                 "was stopped inside the scope")
                 lines += [f"  {t['n']}× {t['cmd']} — {_fmt_bytes(t['rss'])}"
                           for t in self.last["top"]]
             else:
                 lines.append("no sample captured (the leaf died before the first tick, "
                              "or it never entered a scope)")
+            if self.last is not None and self.last.get("forks_refused"):
+                limit = f"the process bound (TasksMax={self.tasks})" if self.tasks \
+                    else "the scope's process limit (systemd's default TasksMax)"
+                lines.append(f"{limit} refused {self.last['forks_refused']} fork(s): a "
+                             "fork storm was stopped inside the scope")
             lines += [f"  {ln}" for ln in journal]
             lines.append(f"samples: {self.log}")
             return "\n" + "\n".join(lines) + "\n"
@@ -950,7 +967,7 @@ def _invoke(
     # spawn would sample the cgroup the leaf shares with the harness — the whole
     # session's numbers attributed to one leaf, worse than no numbers.
     telemetry = (_MemoryTelemetry(memory_log, _leaf_memory_bound(leaf, cfg) or "unbounded",
-                                  tasks=_leaf_tasks_bound(leaf, cfg))
+                                  tasks=_applied_tasks_bound(cap))
                  if cap and memory_log is not None else None)
     observer = on_event
     collector = usage_mod.Collector() if usage_log is not None else None
