@@ -241,6 +241,24 @@ class SpawnWiring(unittest.TestCase):
         self.assertIn("memory telemetry", ctx.exception.output)
         self.assertIn("kernel: oom", ctx.exception.output)
 
+    def test_the_refusal_watcher_is_stopped_on_every_exit_path(self) -> None:
+        # #193: a scope kept alive by a stray child must not keep the watcher (and its
+        # writes to the attempt log) running past the attempt — success, failure, or
+        # an exception out of the run.
+        setattr(self.cfg, "leaf_memory_max", _BOUND)
+        stops: list[str] = []
+        self._patch(leaves._MemoryTelemetry, "stop", lambda tel: stops.append("stop"))
+        leaves._invoke(self._leaf(), self.tmp, "P", cfg=self.cfg, memory_log=self.log)
+        self.assertEqual(stops, ["stop"], "not stopped after a clean exit")
+
+        def interrupted(argv, **kw):
+            raise KeyboardInterrupt
+        self._patch(progress, "run_with_heartbeat", interrupted)
+        stops.clear()
+        with self.assertRaises(KeyboardInterrupt):
+            leaves._invoke(self._leaf(), self.tmp, "P", cfg=self.cfg, memory_log=self.log)
+        self.assertEqual(stops, ["stop"], "not stopped when the run raised")
+
     def test_resilient_derives_and_clears_the_error_logs_twin(self) -> None:
         error_log = self.tmp / "check-review.error.log"
         stale = self.tmp / "check-review.memory.jsonl"
@@ -368,8 +386,12 @@ def _real_scope_ok() -> bool:
     if os.name != "posix" or not shutil.which("systemd-run"):
         return False
     try:
+        # The watcher needs the cgroup v2 counter inside the scope, not just a systemd
+        # that accepts the property (it may apply it through a v1 pids controller).
         return subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect",
-                               "--property", "TasksMax=4", "--", "true"],
+                               "--property", "TasksMax=4", "--", "sh", "-c",
+                               'test -r "/sys/fs/cgroup$(sed -n "s/^0:://p" '
+                               '/proc/self/cgroup)/pids.events"'],
                               capture_output=True, timeout=15).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

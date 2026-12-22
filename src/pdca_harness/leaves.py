@@ -650,7 +650,10 @@ class _MemoryTelemetry:
                     return
                 self._discover(pid)  # raises once the child is gone: nothing to watch
                 if self.cgroup is None:
-                    self._stop.wait(0.05)
+                    # Tight at first: systemd-run enters the scope within milliseconds,
+                    # and a leaf may fork past its limit and exit soon after.
+                    early = time.monotonic() - self.start < 2.0
+                    self._stop.wait(0.005 if early else 0.05)
             with open(self.cgroup / "pids.events", "rb", buffering=0) as fh:
                 poller = select.poll()
                 poller.register(fh, select.POLLPRI | select.POLLERR)
@@ -1071,6 +1074,11 @@ def _invoke(
             with contextlib.suppress(Exception):
                 usage_log.add(collector, family=leaf.family, model=model, ok=False)
         raise
+    finally:
+        # The refusal watcher ends with the attempt on every path (#193), even when a
+        # stray child keeps the scope alive past it.
+        if telemetry is not None:
+            telemetry.stop()
     if collector is not None:
         usage_log.add(collector, family=leaf.family, model=model, ok=rc == 0)
     if rc != 0:
