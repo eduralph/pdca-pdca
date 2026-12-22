@@ -61,6 +61,27 @@ def memory_max_value(raw, where: str) -> str:
     return val
 
 
+_TASKS_MAX_RE = re.compile(r"(?i)\A(off|infinity|[1-9]\d*)\Z")
+
+
+def tasks_max_value(raw, where: str) -> str:
+    """Validate one configured leaf process-count bound; nonsense ⇒ ``""`` plus a note.
+
+    The ``TasksMax=`` of the leaf's scope (#190): a positive count, ``infinity``, or
+    ``off`` (the per-leaf opt-out). Fail-safe as :func:`memory_max_value` is: an
+    unparseable value degrades to no process bound, never to a guessed number.
+    """
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if not _TASKS_MAX_RE.match(val):
+        print(f"config: {where} must be a positive process count such as \"1024\", "
+              f"\"infinity\", or \"off\" — got {val!r}; ignoring it, so leaf spawns get "
+              "no process bound", file=sys.stderr)
+        return ""
+    return val
+
+
 # ----------------------------------------------------------------------------
 #
 # LeafConfig
@@ -88,6 +109,11 @@ class LeafConfig:
     driver-level bound (the same "explicit setting always wins" escape hatch as
     ``argv``). ``""`` (the default) inherits the driver-level bound, which is
     itself unset by default ⇒ today's unbounded spawn, unchanged.
+
+    ``tasks_max`` (optional, issue #190) is this leaf's process-count bound, the
+    scope's ``TasksMax=``: a count that overrides ``[driver].leaf_tasks_max``, or
+    ``"off"``. A fork storm then fails ``fork()`` inside the leaf within seconds,
+    instead of filling the memory bound first.
     """
 
     mode: str = "stub"
@@ -98,6 +124,7 @@ class LeafConfig:
     model: str = ""
     effort: str = ""
     memory_max: str = ""
+    tasks_max: str = ""
 
 
 # ----------------------------------------------------------------------------
@@ -441,6 +468,10 @@ class Config:
     # the same no-op (leaves.py's probe), never to a hard failure. Per-leaf override:
     # ``[leaves.*].memory_max``. ``[driver].leaf_memory_max``.
     leaf_memory_max: str = ""
+    # Per-leaf process-count bound (issue #190): the scope's ``TasksMax=``, so a fork
+    # storm is refused at fork() instead of filling ``leaf_memory_max`` first. "" ⇒ none.
+    # Per-leaf override: ``[leaves.*].tasks_max``. ``[driver].leaf_tasks_max``.
+    leaf_tasks_max: str = ""
     # Free-space preflight threshold in GiB for `pdca doctor`'s workspace row (issue
     # #297): WARN when the filesystem under the project root has less free space, so
     # quota exhaustion is a preflight warning instead of a mid-gate `os error 122`.
@@ -660,6 +691,9 @@ class Config:
                 # this leaf; "off" opts it out entirely, "" inherits the driver bound.
                 memory_max=memory_max_value(
                     d.get("memory_max", ""), f"[leaves.{name}].memory_max"),
+                # Per-leaf process-count bound (#190), with the same precedence.
+                tasks_max=tasks_max_value(
+                    d.get("tasks_max", ""), f"[leaves.{name}].tasks_max"),
             )
 
         # Advisory reviewer leaves (issue #64) — an open list under [[leaves.advisory]].
@@ -822,6 +856,8 @@ class Config:
         # unparseable value degrades to the same unbounded default, with a note.
         leaf_memory_max = memory_max_value(
             driver_cfg.get("leaf_memory_max", ""), "[driver].leaf_memory_max")
+        leaf_tasks_max = tasks_max_value(  # issue #190
+            driver_cfg.get("leaf_tasks_max", ""), "[driver].leaf_tasks_max")
         try:  # free-space WARN threshold (issue #297); 0 disables the doctor row
             doctor_min_free_gb = max(0.0, float(data.get("doctor", {}).get("min_free_gb", 10.0)))
         except (TypeError, ValueError):
@@ -925,6 +961,7 @@ class Config:
             act_cadence=act_cadence,
             sweep_worktrees=sweep_worktrees,
             leaf_memory_max=leaf_memory_max,
+            leaf_tasks_max=leaf_tasks_max,
             doctor_min_free_gb=doctor_min_free_gb,
             close_dispositions=close_dispositions,
             sizing=sizing,

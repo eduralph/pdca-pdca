@@ -68,7 +68,7 @@ from . import sources
 from . import state
 from . import usage as usage_mod
 from . import worktree
-from .config import Config, LeafConfig, memory_max_value
+from .config import Config, LeafConfig, memory_max_value, tasks_max_value
 
 # build-notes.md is DELIBERATELY ABSENT from this list (independence contract).
 # File names only — the round's `gate-logs/` directory is seeded alongside these by
@@ -327,17 +327,26 @@ _MEMORY_CAP_PROPERTY_TIERS = (
     ("MemoryMax={bound}",),
 )
 
+#: The process-count bound (#190). ``TasksMax`` refuses ``fork()`` once the scope holds
+#: that many tasks, so a fork storm fails inside the leaf in seconds (bash reports
+#: "fork: Resource temporarily unavailable") rather than filling ``MemoryMax`` over
+#: minutes until the OOM killer takes the leaf's own CLI. Added to every tier above,
+#: each of which is then probed again WITHOUT it, so a systemd that refuses it still
+#: gets the memory cap.
+_TASKS_CAP_PROPERTY = "TasksMax={tasks}"
+
 #: Seconds allowed for the availability probe (a `systemd-run … true`). Bounded for the
 #: same reason the leaf is: a probe that hangs would hang the whole beat.
 _MEMORY_CAP_PROBE_TIMEOUT = 15
 
-#: The facility decision, resolved ONCE per bound per process: ``bound → wrapper argv``
+#: The facility decision, resolved ONCE per bound per process:
+#: ``(memory bound, tasks bound) → wrapper argv``
 #: (``[]`` = this host cannot enforce it). Probing per spawn instead would pay a
 #: subprocess for every leaf and — worse — let a transient systemd hiccup unbound ONE
 #: leaf of a run while its siblings stayed capped, which is precisely the unattributable
 #: state this issue exists to remove: a run is either bounded or it is not, and it says
 #: which exactly once. A process is one `pdca` run, so this is per-run.
-_MEMORY_CAP_DECISION: dict[str, list[str]] = {}
+_MEMORY_CAP_DECISION: dict[tuple[str, str], list[str]] = {}
 
 
 def _leaf_memory_bound(leaf: LeafConfig, cfg: Config | None) -> str:
@@ -351,6 +360,18 @@ def _leaf_memory_bound(leaf: LeafConfig, cfg: Config | None) -> str:
     bound = (getattr(leaf, "memory_max", "") or "").strip()
     if not bound:
         bound = (getattr(cfg, "leaf_memory_max", "") or "").strip() if cfg else ""
+    return "" if bound.lower() == "off" else bound
+
+
+def _leaf_tasks_bound(leaf: LeafConfig, cfg: Config | None) -> str:
+    """The configured process-count bound for this leaf, or ``""`` for none (#190).
+
+    The precedence of :func:`_leaf_memory_bound`: ``[leaves.*].tasks_max`` wins over
+    ``[driver].leaf_tasks_max``, and ``"off"`` at either level means no bound.
+    """
+    bound = (getattr(leaf, "tasks_max", "") or "").strip()
+    if not bound:
+        bound = (getattr(cfg, "leaf_tasks_max", "") or "").strip() if cfg else ""
     return "" if bound.lower() == "off" else bound
 
 
@@ -380,24 +401,36 @@ def _memory_cap_prefix(leaf: LeafConfig, cfg: Config | None) -> list[str]:
     bound per process (``_MEMORY_CAP_DECISION``), so the answer — and the note when it
     is "cannot" — is the run's, not each spawn's.
     """
-    bound = _leaf_memory_bound(leaf, cfg)
-    if not bound:
+    bound, tasks = _leaf_memory_bound(leaf, cfg), _leaf_tasks_bound(leaf, cfg)
+    if not bound and not tasks:
         return []
-    if bound not in _MEMORY_CAP_DECISION:
-        _MEMORY_CAP_DECISION[bound] = _resolve_memory_cap(bound)
-    return list(_MEMORY_CAP_DECISION[bound])
+    if (bound, tasks) not in _MEMORY_CAP_DECISION:
+        _MEMORY_CAP_DECISION[(bound, tasks)] = _resolve_memory_cap(bound, tasks)
+    return list(_MEMORY_CAP_DECISION[(bound, tasks)])
 
 
-def _resolve_memory_cap(bound: str) -> list[str]:
-    """Probe this host for a wrapper that enforces ``bound``; ``[]`` if none does (#420)."""
-    for properties in _MEMORY_CAP_PROPERTY_TIERS:
+def _resolve_memory_cap(bound: str, tasks: str = "") -> list[str]:
+    """Probe this host for a wrapper that enforces ``bound`` (memory, #420) and ``tasks``
+    (process count, #190); ``[]`` if none does. Either may be ``""``. The tiers with the
+    process bound come first, then the same tiers without it."""
+    mem_tiers = _MEMORY_CAP_PROPERTY_TIERS if bound else ((),)
+    tiers = [(*t, _TASKS_CAP_PROPERTY) for t in mem_tiers] if tasks else []
+    if bound:
+        tiers += list(mem_tiers)
+    for properties in tiers:
         argv = [*_MEMORY_CAP_ARGV]
         for prop in properties:
-            argv += ["--property", prop.format(bound=bound)]
+            argv += ["--property", prop.format(bound=bound, tasks=tasks)]
         argv.append("--")
         if _memory_cap_supported(argv):
+            if tasks and _TASKS_CAP_PROPERTY not in properties:
+                print(f"leaves: process bound {tasks!r} is configured but this host's "
+                      "systemd refuses TasksMax — leaves get the memory bound only",
+                      file=sys.stderr)
             return argv
-    print(f"leaves: memory bound {bound!r} is configured but this host cannot enforce it "
+    what = " and ".join(x for x in (bound and f"memory bound {bound!r}",
+                                    tasks and f"process bound {tasks!r}") if x)
+    print(f"leaves: {what} is configured but this host cannot enforce it "
           "(no usable `systemd-run --user --scope`) — running every leaf unbounded",
           file=sys.stderr)
     return []
@@ -496,11 +529,12 @@ class _MemoryTelemetry:
     tree — there is no hermetic way to fake a real scope.
     """
 
-    def __init__(self, log: Path, bound: str, *,
+    def __init__(self, log: Path, bound: str, *, tasks: str = "",
                  proc_root: Path = Path("/proc"),
                  cgroup_root: Path = Path("/sys/fs/cgroup")) -> None:
         self.log = log
         self.bound = bound
+        self.tasks = tasks
         self.proc_root = proc_root
         self.cgroup_root = cgroup_root
         self.cgroup: Path | None = None  # discovered lazily: the scope outlives no race
@@ -544,9 +578,25 @@ class _MemoryTelemetry:
             "procs": len(pids),
             "top": self._top_commands(pids),
         }
+        refused = self._forks_refused()
+        if refused is not None:
+            record["forks_refused"] = refused
         self.last = record
         self._append(record)
         return f"mem {_fmt_bytes(mem)}/{self.bound} · {len(pids)} procs"
+
+    def _forks_refused(self) -> int | None:
+        """How often the scope's ``TasksMax`` refused a fork (``pids.events`` ``max``),
+        or ``None`` where the file is absent (#190). Read while the scope lives: with
+        ``--collect`` it is gone by the time the post-mortem runs."""
+        try:
+            for line in (self.cgroup / "pids.events").read_text().splitlines():
+                key, _, val = line.partition(" ")
+                if key == "max":
+                    return int(val)
+        except (OSError, ValueError, TypeError):
+            pass
+        return None
 
     def _discover(self, pid: int) -> None:
         """Find the child's scope cgroup — but only once it differs from our own.
@@ -616,6 +666,10 @@ class _MemoryTelemetry:
                     head += f" (peak {_fmt_bytes(self.last['peak'])})"
                 head += f", {self.last['procs']} processes in {self.unit or 'the scope'}"
                 lines.append(head)
+                if self.last.get("forks_refused"):
+                    lines.append(f"the process bound (TasksMax={self.tasks or '?'}) refused "
+                                 f"{self.last['forks_refused']} fork(s): a fork storm "
+                                 "was stopped inside the scope")
                 lines += [f"  {t['n']}× {t['cmd']} — {_fmt_bytes(t['rss'])}"
                           for t in self.last["top"]]
             else:
@@ -895,7 +949,8 @@ def _invoke(
     # Observe the scope only when there IS one (`cap`): telemetry against an unwrapped
     # spawn would sample the cgroup the leaf shares with the harness — the whole
     # session's numbers attributed to one leaf, worse than no numbers.
-    telemetry = (_MemoryTelemetry(memory_log, _leaf_memory_bound(leaf, cfg))
+    telemetry = (_MemoryTelemetry(memory_log, _leaf_memory_bound(leaf, cfg) or "unbounded",
+                                  tasks=_leaf_tasks_bound(leaf, cfg))
                  if cap and memory_log is not None else None)
     observer = on_event
     collector = usage_mod.Collector() if usage_log is not None else None
@@ -2232,6 +2287,10 @@ def _leaf_from_spec(spec: dict, default: LeafConfig) -> LeafConfig:
         memory_max=(memory_max_value(spec.get("memory_max", ""),
                                      "a [[leaves.*]] variant/escalation memory_max")
                     or default.memory_max),
+        # Process-count bound (#190): inherited the same way.
+        tasks_max=(tasks_max_value(spec.get("tasks_max", ""),
+                                   "a [[leaves.*]] variant/escalation tasks_max")
+                   or default.tasks_max),
     )
 
 
@@ -9734,6 +9793,8 @@ def _advisory_leaf(spec: dict, table: str, leaf_id: str) -> LeafConfig:
         model=spec.get("model", ""), effort=spec.get("effort", ""),
         memory_max=memory_max_value(spec.get("memory_max", ""),
                                     f"[[leaves.{table}]] '{leaf_id}'.memory_max"),
+        tasks_max=tasks_max_value(spec.get("tasks_max", ""),
+                                  f"[[leaves.{table}]] '{leaf_id}'.tasks_max"),
     )
 
 

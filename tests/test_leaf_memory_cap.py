@@ -368,6 +368,90 @@ class ArrayFormLeafTables(_SpawnRecorder):
         self.assertWrapped(self.spawned["argv"], "2G", ["escalated-cli"])
 
 
+class LeafTasksCap(_SpawnRecorder):
+    """`TasksMax=` on the same scope (#190): a fork storm is refused at fork() in
+    seconds rather than filling the memory bound over minutes."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg = _cfg(self.tmp)
+
+    def _invoke(self, leaf: LeafConfig) -> list[str]:
+        leaves._invoke(leaf, self.tmp, "TASK-PROMPT", cfg=self.cfg)
+        return self.spawned["argv"]
+
+    def test_the_driver_process_bound_rides_the_memory_scope(self) -> None:
+        setattr(self.cfg, "leaf_memory_max", _BOUND)
+        setattr(self.cfg, "leaf_tasks_max", "1024")
+        argv = self._invoke(self._leaf())
+        self.assertWrapped(argv, _BOUND, _LEAF_ARGV)
+        self.assertIn("TasksMax=1024", argv)
+
+    def test_a_process_bound_alone_still_wraps_the_spawn(self) -> None:
+        setattr(self.cfg, "leaf_tasks_max", "512")
+        argv = self._invoke(self._leaf())
+        self.assertEqual(argv[0], "systemd-run")
+        self.assertIn("TasksMax=512", argv)
+        self.assertFalse([a for a in argv if a.startswith("MemoryMax=")])
+        self.assertEqual(argv[argv.index("--") + 1:], _LEAF_ARGV)
+
+    def test_per_leaf_tasks_max_overrides_and_off_opts_out(self) -> None:
+        setattr(self.cfg, "leaf_memory_max", _BOUND)
+        setattr(self.cfg, "leaf_tasks_max", "1024")
+        leaf = self._leaf(tasks_max="64")
+        argv = self._invoke(leaf)
+        self.assertIn("TasksMax=64", argv)
+        self.assertNotIn("TasksMax=1024", argv)
+        argv = self._invoke(self._leaf(tasks_max="off"))
+        self.assertWrapped(argv, _BOUND, _LEAF_ARGV)
+        self.assertFalse([a for a in argv if a.startswith("TasksMax=")])
+
+    def test_a_host_refusing_tasks_max_keeps_the_memory_cap(self) -> None:
+        setattr(self.cfg, "leaf_memory_max", _BOUND)
+        setattr(self.cfg, "leaf_tasks_max", "1024")
+        self._patch(leaves, "_memory_cap_supported",
+                    lambda argv: not any(a.startswith("TasksMax=") for a in argv))
+        err = io.StringIO()
+        with redirect_stderr(err):
+            argv = self._invoke(self._leaf())
+        self.assertWrapped(argv, _BOUND, _LEAF_ARGV)
+        self.assertIn("ManagedOOMMemoryPressure=kill", argv)
+        self.assertIn("TasksMax", err.getvalue())
+
+    def test_an_advisory_leaf_honours_its_own_tasks_max(self) -> None:
+        d = self.tmp / "results" / "issue_T1"
+        d.mkdir(parents=True)
+        (d / "brief.md").write_text("- **Slug:** t\n- **Defect:** x.\n", encoding="utf-8")
+        cfg = _cfg(self.tmp, advisory_leaves=[{
+            "id": "rev", "mode": "command", "family": "generic",
+            "argv": list(_LEAF_ARGV), "tasks_max": "32"}])
+        setattr(cfg, "leaf_tasks_max", "1024")
+        leaves.run_advisory_leaves(d, cfg)
+        self.assertIn("TasksMax=32", self.spawned["argv"])
+
+    def test_a_builder_variant_inherits_the_base_leafs_tasks_max(self) -> None:
+        builder = self._leaf(tasks_max="128")
+        cfg = _cfg(self.tmp, builder_variants=[{
+            "argv": ["variant-cli"], "when": {"field": "difficulty", "substring": "high"}}])
+        cfg.builder = builder
+        d = self.tmp / "results" / "issue_TV"
+        d.mkdir(parents=True)
+        (d / "brief.md").write_text("- **Slug:** v\n- **Difficulty:** high\n",
+                                    encoding="utf-8")
+        leaves._invoke(leaves.select_builder(d, cfg, 1), self.tmp, "TASK-PROMPT", cfg=cfg)
+        self.assertIn("TasksMax=128", self.spawned["argv"])
+
+    def test_the_post_mortem_names_refused_forks(self) -> None:
+        cg = self.tmp / "cg"
+        cg.mkdir()
+        (cg / "pids.events").write_text("max 17\n")
+        t = leaves._MemoryTelemetry(self.tmp / "m.jsonl", _BOUND, tasks="1024")
+        t.cgroup = cg
+        self.assertEqual(t._forks_refused(), 17)
+        t.last = {"elapsed": 0, "memory": 1, "peak": None, "procs": 1024, "top": [],
+                  "forks_refused": 17}
+        self.assertIn("TasksMax=1024", t.post_mortem(-9))
+
 class ConfigParsing(unittest.TestCase):
     """The public config surface: [driver].leaf_memory_max + [leaves.*].memory_max."""
 
@@ -403,6 +487,16 @@ class ConfigParsing(unittest.TestCase):
         self.assertEqual(getattr(cfg, "leaf_memory_max", ""), "")
         self.assertIn("leaf_memory_max", err.getvalue())
 
+    def test_the_process_bound_keys_are_parsed_and_validated(self) -> None:
+        cfg = self._load('[driver]\nleaf_tasks_max = "1024"\n',
+                         builder_extra='tasks_max = "off"\n')
+        self.assertEqual(getattr(cfg, "leaf_tasks_max", ""), "1024")
+        self.assertEqual(getattr(cfg.builder, "tasks_max", ""), "off")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            cfg = self._load('[driver]\nleaf_tasks_max = "lots"\n')
+        self.assertEqual(getattr(cfg, "leaf_tasks_max", ""), "")
+        self.assertIn("leaf_tasks_max", err.getvalue())
 
 if __name__ == "__main__":
     unittest.main()
