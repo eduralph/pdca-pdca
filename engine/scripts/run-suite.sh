@@ -18,8 +18,14 @@ cd "$WT"
 
 # A fresh, empty bytecode cache for this run (#100): C4 has just reverted and re-applied
 # the production hunks in this tree, and a .pyc keyed on a same-size source written in
-# the same second would let the suite import the reverted code.
-PYTHONPYCACHEPREFIX="$(mktemp -d)"
+# the same second would let the suite import the reverted code. If no cache can be
+# allocated the suite is NOT run: an empty PYTHONPYCACHEPREFIX would silently fall back
+# to the tree's __pycache__, and a verdict on possibly stale bytecode means nothing.
+if ! PYTHONPYCACHEPREFIX="$(mktemp -d)" || [ -z "$PYTHONPYCACHEPREFIX" ] \
+    || [ ! -d "$PYTHONPYCACHEPREFIX" ]; then
+  echo "PDCA-EVIDENCE: T3 NOT RUN — could not allocate a fresh bytecode cache (mktemp -d failed — is TMPDIR='${TMPDIR:-}' missing, unwritable or full?); refusing to run the suites on the worktree's possibly stale __pycache__"
+  exit 1
+fi
 export PYTHONPYCACHEPREFIX
 trap 'rm -rf "$PYTHONPYCACHEPREFIX"' EXIT
 

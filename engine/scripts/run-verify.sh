@@ -179,11 +179,41 @@ _ran_from() {
 # would make the red leg import the FIXED code: a false "still green without the fix".
 # With PYTHONPYCACHEPREFIX set, Python neither reads nor writes the tree's __pycache__,
 # so neither the other leg nor an earlier run in the worktree is visible.
+#
+# The cache is allocated HERE, at top level, before each leg — never inside run_tests,
+# which runs as `run_tests || RC=$?` and so has errexit suppressed: a failed `mktemp -d`
+# there would hand Python an empty PYTHONPYCACHEPREFIX, it would fall back to the tree's
+# __pycache__, and the leg would run on possibly stale bytecode. A leg that cannot be
+# isolated is not run at all: PDCA-UNVERIFIABLE (77), no verdict either way.
+CACHES=()
+REVERTED=0
+EXCLUDES=(--exclude=tests/* --exclude=template/tests/*)
+restore() { git apply "${EXCLUDES[@]}" "$PATCH" 2>/dev/null || true; }
+on_exit() {
+  [ "$REVERTED" -eq 0 ] || restore
+  [ "${#CACHES[@]}" -eq 0 ] || rm -rf "${CACHES[@]}"
+}
+trap on_exit EXIT
+
+# Sets LEG_CACHE to a fresh empty directory, or exits 77 (top level only: never call it
+# from a subshell or an errexit-suppressed context).
+fresh_cache() {
+  local leg="$1" c
+  if ! c="$(mktemp -d)" || [ -z "$c" ] || [ ! -d "$c" ]; then
+    echo "PDCA-UNVERIFIABLE: could not allocate a fresh bytecode cache for the C4 $leg leg (mktemp -d failed — is TMPDIR='${TMPDIR:-}' missing, unwritable or full?), so the leg was NOT run: without its own cache it could import stale bytecode from the worktree and its verdict would mean nothing"
+    exit 77
+  fi
+  CACHES+=("$c")
+  LEG_CACHE="$c"
+}
+
 run_tests() {
-  local rc=0 t mod out sub_rc cache
+  local cache="$1" rc=0 t mod out sub_rc
   TESTS_RAN=0
   LOAD_FAILED=0
-  cache="$(mktemp -d)"
+  # Belt and braces: never run unisolated. Returns with TESTS_RAN=0, which both legs
+  # report as PDCA-UNVERIFIABLE (77) — no verdict.
+  [ -n "$cache" ] && [ -d "$cache" ] || return 2
   for t in "${TESTS[@]}"; do
     mod="tests.$(basename "$t" .py)"
     sub_rc=0
@@ -198,13 +228,13 @@ run_tests() {
     TESTS_RAN=$(( TESTS_RAN + $(_ran_from "$out") ))
     case "$out" in *"unittest.loader._FailedTest"*) LOAD_FAILED=1 ;; esac
   done
-  rm -rf "$cache"
   return "$rc"
 }
 
 echo "== C4 green leg: bundle test(s) with the fix applied: ${TESTS[*]}"
+fresh_cache green
 GREEN_RC=0
-run_tests || GREEN_RC=$?
+run_tests "$LEG_CACHE" || GREEN_RC=$?
 
 # "Nothing ran" is checked BEFORE the exit status, because the status does not settle it in
 # either direction: unittest exits 0 on a zero-case discovery run and non-zero on a named
@@ -222,14 +252,14 @@ fi
 
 # Red leg: revert only the production hunks; the tests stay in place. Restore on
 # every exit path so later gates always see base + full patch.
-EXCLUDES=(--exclude=tests/* --exclude=template/tests/*)
-restore() { git apply "${EXCLUDES[@]}" "$PATCH" 2>/dev/null || true; }
-trap restore EXIT
+# (restore/EXCLUDES are defined with the cache handling above; on_exit restores.)
+fresh_cache red
+REVERTED=1
 git apply -R "${EXCLUDES[@]}" "$PATCH"
 
 echo "== C4 red leg: bundle test(s) with the production change reverted"
 RED_RC=0
-run_tests || RED_RC=$?
+run_tests "$LEG_CACHE" || RED_RC=$?
 
 # The red leg's verdict comes from the status AND what ran:
 #

@@ -28,7 +28,15 @@ _GATE = Path(__file__).resolve().parents[1] / "engine" / "scripts" / "run-verify
 
 _BASE = "def f(a, b):\n    return a + b\n"
 _FIXED = "def f(a, b):\n    return a - b\n"  # same size: the revert keeps the file length
-_TEST = ("import unittest\nfrom mod import f\n\n\nclass T(unittest.TestCase):\n"
+# Before importing `mod`, the fixture's test pins mod.py's mtime to one fixed value on
+# BOTH legs. With the same size too, the two sources are indistinguishable to Python's
+# timestamp-checked .pyc: a gate whose legs shared one cache would have the red leg reuse
+# the green leg's bytecode of the FIX and report a false "C4 FAIL — still green". So this
+# deterministically checks the legs' caches are SEPARATE, not just apart from the tree's.
+_TEST = ("import os\nimport unittest\n\n"
+         "os.utime(os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, "
+         "'mod.py'), (1_000_000_000, 1_000_000_000))\n"
+         "from mod import f  # noqa: E402\n\n\nclass T(unittest.TestCase):\n"
          "    def test_f(self):\n        self.assertEqual(f(3, 1), 2)\n")
 
 
@@ -56,13 +64,14 @@ class C4BytecodeIsolation(unittest.TestCase):
         _git(self.wt, "add", "-A")
         (self.bundle / "patch.diff").write_text(_git(self.wt, "diff", "--cached"))
 
-    def _gate(self) -> subprocess.CompletedProcess:
+    def _gate(self, **extra_env: str) -> subprocess.CompletedProcess:
         # The gate runs `python3` from PATH when the cwd has no .venv: put this
         # interpreter's directory first so the bytecode tag below is the one it reads.
         env = {**os.environ, "PDCA_BUNDLE": str(self.bundle), "PDCA_WORKTREE": str(self.wt),
                "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}"}
         env.pop("PYTHONPYCACHEPREFIX", None)
         env.pop("PYTHONDONTWRITEBYTECODE", None)
+        env.update(extra_env)
         return subprocess.run(["bash", str(_GATE)], cwd=self.cwd, env=env,
                               capture_output=True, text=True, timeout=120)
 
@@ -86,6 +95,27 @@ class C4BytecodeIsolation(unittest.TestCase):
         self.assertIn("C4 PASS", run.stdout, run.stdout + run.stderr)
         self.assertEqual(sorted(p.relative_to(self.wt).as_posix()
                                 for p in self.wt.rglob("__pycache__")), [])
+
+    def test_the_two_legs_do_not_share_one_cache(self) -> None:
+        # Same size and (pinned) mtime on both legs: only separate caches keep the red leg
+        # from importing the green leg's compiled fix.
+        run = self._gate()
+        self.assertNotIn("still green WITHOUT the fix", run.stdout, run.stdout + run.stderr)
+        self.assertIn("C4 PASS", run.stdout, run.stdout + run.stderr)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_no_cache_means_no_leg_runs_and_no_verdict(self) -> None:
+        # mktemp -d cannot allocate under a missing TMPDIR. The gate must not fall back to
+        # the worktree's __pycache__ and judge on it: UNVERIFIABLE (77), and no test ran.
+        missing = self.cwd / "no-such-tmpdir"
+        run = self._gate(TMPDIR=str(missing))
+        self.assertEqual(run.returncode, 77, run.stdout + run.stderr)
+        self.assertIn("PDCA-UNVERIFIABLE", run.stdout, run.stdout + run.stderr)
+        self.assertIn("bytecode cache", run.stdout, run.stdout + run.stderr)
+        self.assertNotIn("PDCA-EVIDENCE", run.stdout, run.stdout + run.stderr)
+        self.assertNotRegex(run.stdout + run.stderr, r"(?m)^Ran \d+ tests?")
+        self.assertEqual((self.wt / "mod.py").read_text(), _FIXED)
+        self.assertFalse(missing.exists())
 
 
 if __name__ == "__main__":
