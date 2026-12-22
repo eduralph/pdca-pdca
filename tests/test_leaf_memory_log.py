@@ -27,8 +27,10 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -306,6 +308,92 @@ class HeartbeatHook(unittest.TestCase):
                 interval=1, telemetry=lambda pid: 1 / 0)
         self.assertEqual(rc, 0)
 
+
+def _stop(tel) -> None:
+    """Stop a telemetry's refusal watcher; tolerant of a tree without one, so that tree
+    fails on the assertion that matters rather than on a missing method."""
+    getattr(tel, "stop", lambda: None)()
+
+
+class RefusalWatcher(_FakeScope):
+    """Refused forks are recorded as they happen, not only at a heartbeat (#193): a leaf
+    whose fork storm hits the process limit and ends between samples — or before the
+    first — still has it named in its post-mortem."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.events = self.scope / "pids.events"
+        self.events.write_text("max 0\n", encoding="utf-8")
+        self.tel = leaves._MemoryTelemetry(
+            self.log, _BOUND, tasks="64", proc_root=self.proc, cgroup_root=self.sys)
+        self.addCleanup(_stop, self.tel)
+
+    def _wait_for(self, cond, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if cond():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_a_refusal_after_the_spawn_sample_and_before_any_tick_is_reported(self):
+        self.tel.tick(777)  # progress.py's spawn-time baseline: nothing refused yet
+        with open(self.events, "r+", encoding="utf-8") as fh:  # in place, like kernfs
+            fh.write("max 9\n")
+        self._wait_for(lambda: any(r.get("event") == "forks-refused"
+                                   for r in self._records()))
+        shutil.rmtree(self.scope)  # the leaf exited; --collect removed the scope
+        report = self.tel.post_mortem(-9)
+        self.assertIn("TasksMax=64) refused 9 fork(s)", report)
+        self.assertIn({"event": "forks-refused", "count": 9},
+                      [{k: r[k] for k in ("event", "count")} for r in self._records()
+                       if r.get("event") == "forks-refused"])
+
+    def test_the_watcher_ends_when_the_scope_is_removed(self):
+        self.tel.tick(777)
+        self.assertTrue(self._wait_for(lambda: self.tel._watcher is not None))
+        shutil.rmtree(self.scope)
+        self.assertTrue(self._wait_for(lambda: not self.tel._watcher.is_alive()),
+                        "the refusal watcher outlived its scope")
+
+    def test_the_watcher_ends_when_the_child_is_gone_before_any_scope(self):
+        tel = leaves._MemoryTelemetry(self.log, _BOUND, proc_root=self.proc,
+                                      cgroup_root=self.sys)
+        self.addCleanup(_stop, tel)
+        tel.tick(4242)  # no /proc entry: exited before it entered a scope
+        self.assertTrue(self._wait_for(lambda: not tel._watcher.is_alive()))
+
+
+def _real_scope_ok() -> bool:
+    if os.name != "posix" or not shutil.which("systemd-run"):
+        return False
+    try:
+        return subprocess.run(["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                               "--property", "TasksMax=4", "--", "true"],
+                              capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+@unittest.skipUnless(_real_scope_ok(), "needs a user systemd that accepts TasksMax")
+class RefusalWatcherOnARealScope(unittest.TestCase):
+    """The issue's case on a real scope: forks refused, and the leaf gone in under a
+    second — long before the first 15 s heartbeat, with the cgroup removed by
+    ``--collect`` before the post-mortem runs."""
+
+    def test_a_short_lived_scope_still_reports_its_refused_forks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tel = leaves._MemoryTelemetry(Path(tmp) / "m.jsonl", "unbounded", tasks="4")
+            self.addCleanup(_stop, tel)
+            proc = subprocess.Popen(
+                ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+                 "--property", "TasksMax=4", "--", "bash", "-c",
+                 "for i in 1 2 3 4 5 6 7 8; do sleep 0.3 & done 2>/dev/null; wait"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            tel.tick(proc.pid)  # the spawn-time call; no heartbeat tick follows
+            rc = proc.wait(timeout=30)
+            report = tel.post_mortem(rc or -9)
+        self.assertRegex(report, r"TasksMax=4\) refused [1-9]\d* fork")
 
 if __name__ == "__main__":
     unittest.main()
