@@ -173,24 +173,32 @@ _ran_from() {
     | awk '{ t += $1 } END { print t + 0 }'
 }
 
+# Each leg compiles into its own fresh, empty bytecode cache (#100). Both legs run in
+# the same worktree, and Python reuses a .pyc whose source has the same size and mtime
+# (whole seconds). A same-size revert (`a + b` -> `a - b`) written within the second
+# would make the red leg import the FIXED code: a false "still green without the fix".
+# With PYTHONPYCACHEPREFIX set, Python neither reads nor writes the tree's __pycache__,
+# so neither the other leg nor an earlier run in the worktree is visible.
 run_tests() {
-  local rc=0 t mod out sub_rc
+  local rc=0 t mod out sub_rc cache
   TESTS_RAN=0
   LOAD_FAILED=0
+  cache="$(mktemp -d)"
   for t in "${TESTS[@]}"; do
     mod="tests.$(basename "$t" .py)"
     sub_rc=0
     # Captured rather than streamed: the counts and the loader marker below are only
     # readable off the output. Echoed straight back so the gate log is unchanged.
     case "$t" in
-      template/tests/*) out="$( (cd template && PYTHONPATH=src "$PY" -m unittest "$mod") 2>&1 )" || sub_rc=$? ;;
-      tests/*)          out="$("$PY" -m unittest "$mod" 2>&1)" || sub_rc=$? ;;
+      template/tests/*) out="$( (cd template && PYTHONPATH=src PYTHONPYCACHEPREFIX="$cache" "$PY" -m unittest "$mod") 2>&1 )" || sub_rc=$? ;;
+      tests/*)          out="$(PYTHONPYCACHEPREFIX="$cache" "$PY" -m unittest "$mod" 2>&1)" || sub_rc=$? ;;
     esac
     printf '%s\n' "$out"
     [ "$sub_rc" -eq 0 ] || rc=1
     TESTS_RAN=$(( TESTS_RAN + $(_ran_from "$out") ))
     case "$out" in *"unittest.loader._FailedTest"*) LOAD_FAILED=1 ;; esac
   done
+  rm -rf "$cache"
   return "$rc"
 }
 

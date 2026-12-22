@@ -16,6 +16,13 @@ PY="$(pwd)/.venv/bin/python3"
 
 cd "$WT"
 
+# A fresh, empty bytecode cache for this run (#100): C4 has just reverted and re-applied
+# the production hunks in this tree, and a .pyc keyed on a same-size source written in
+# the same second would let the suite import the reverted code.
+PYTHONPYCACHEPREFIX="$(mktemp -d)"
+export PYTHONPYCACHEPREFIX
+trap 'rm -rf "$PYTHONPYCACHEPREFIX"' EXIT
+
 # Each suite runs to completion and reports (no `set -e` abort partway), so the
 # PDCA-EVIDENCE verdict at the bottom always describes BOTH.
 root_rc=0
