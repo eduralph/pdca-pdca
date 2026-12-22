@@ -5,6 +5,7 @@ import json
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -91,6 +92,40 @@ class UsageTest(unittest.TestCase):
         (self.d / usage.USAGE_LOG).symlink_to(target)
         self.assertIsNone(self.run_leaf(_leaf([CLAUDE_RESULT])))
         self.assertEqual(target.read_text(), "")
+
+
+    def test_an_argv_pinned_model_is_the_one_recorded(self):
+        # #181: the spawn runs the argv's model, not the leaf's `model` key, so the row
+        # must name it when the stream reports no per-model usage.
+        leaf = _leaf([{"type": "result", "usage": {"input_tokens": 1, "output_tokens": 2}}])
+        leaf.model = "configured-model"
+        leaf.argv = [*leaf.argv, "--model", "argv-model"]
+        self.assertIsNone(self.run_leaf(leaf))
+        [row] = self.rows()
+        self.assertEqual(row["model"], "argv-model")
+
+    def test_an_interrupted_attempt_keeps_its_row(self):
+        # #180: Ctrl-C during the run still records the usage reported so far.
+        def interrupted(*_a, on_event=None, **_kw):
+            on_event(CLAUDE_RESULT)
+            raise KeyboardInterrupt
+        with mock.patch.object(leaves.progress, "run_with_heartbeat", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_leaf(_leaf([]))
+        [row] = self.rows()
+        self.assertEqual((row["ok"], row["measured"]), (False, True))
+        self.assertEqual([row[k] for k in usage._FIELDS], [5, 105, 10, 22])
+
+    def test_an_interrupted_deferred_log_still_flushes_its_row(self):
+        def interrupted(*_a, **_kw):
+            raise KeyboardInterrupt
+        log = usage.Log(self.d, "build", deferred=True)
+        with mock.patch.object(leaves.progress, "run_with_heartbeat", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                leaves._invoke(_leaf([]), self.d, "task", stream_json=True, usage_log=log)
+        log.flush()
+        [row] = self.rows()
+        self.assertEqual((row["leaf"], row["ok"], row["measured"]), ("build", False, False))
 
 
 if __name__ == "__main__":

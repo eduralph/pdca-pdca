@@ -904,16 +904,25 @@ def _invoke(
             collector(ev)
             if on_event is not None:
                 on_event(ev)
-    with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
-        rc, output, produced = progress.run_with_heartbeat(
-            spawn, cwd=workdir, input_text=prompt, label=label, status=status,
-            stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
-            env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=observer,
-            on_spawn=started, pass_fds=fds)
+    # The model that ran, by the precedence the spawn used (an argv pin wins over the
+    # leaf's key, #181), for an attempt that reports no per-model usage of its own.
+    model = _effective_tier(leaf, profile)[0] if collector is not None else ""
+    try:
+        with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
+            rc, output, produced = progress.run_with_heartbeat(
+                spawn, cwd=workdir, input_text=prompt, label=label, status=status,
+                stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
+                env=run_env, telemetry=telemetry.tick if telemetry else None,
+                on_event=observer, on_spawn=started, pass_fds=fds)
+    except BaseException:
+        # An interrupted or failed run still owes its row (#180): the usage its stream
+        # reported so far, or "measured": false. Recording never masks the exception.
+        if collector is not None:
+            with contextlib.suppress(Exception):
+                usage_log.add(collector, family=leaf.family, model=model, ok=False)
+        raise
     if collector is not None:
-        model = leaf.model or (_argv_pinned(leaf.argv, profile.model_flag)
-                               if profile.model_flag else None)
-        usage_log.add(collector, family=leaf.family, model=model or "", ok=rc == 0)
+        usage_log.add(collector, family=leaf.family, model=model, ok=rc == 0)
     if rc != 0:
         if telemetry is not None:
             # The death explained next to the death reported: the post-mortem rides
@@ -2581,6 +2590,7 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
     except BaseException:
         with contextlib.suppress(Exception):  # an interrupt: cleaned up and named, goes on
             _after_sizer(d, label, launch, stopped=True)
+        usage_log.flush()  # the interrupted attempt's row (#180)
         raise
     _after_sizer(d, label, launch)
     usage_log.flush()
