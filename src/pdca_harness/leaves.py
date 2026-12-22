@@ -42,12 +42,14 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -531,6 +533,18 @@ def _scope_journal(unit: str, since: float) -> list[str]:
     return lines
 
 
+def _pids_max_events(text: str) -> int | None:
+    """The ``max`` count in a cgroup's ``pids.events`` text, or ``None`` if it has none."""
+    for line in text.splitlines():
+        key, _, val = line.partition(" ")
+        if key == "max":
+            try:
+                return int(val)
+            except ValueError:
+                return None
+    return None
+
+
 class _MemoryTelemetry:
     """One capped headless leaf's scope observer; ``tick`` is the heartbeat hook.
 
@@ -553,6 +567,12 @@ class _MemoryTelemetry:
         self.start = time.monotonic()
         self.wall_start = time.time()  # bounds the post-mortem's journal harvest
         self.last: dict | None = None
+        #: The most forks the scope's process limit refused, as the watcher saw it (#193).
+        self.refused = 0
+        self._refused_at = 0.0
+        self._logged_refused = False
+        self._stop = threading.Event()
+        self._watcher: threading.Thread | None = None
         self._append({"event": "spawn", "bound": bound})
 
     # -- the heartbeat hook ----------------------------------------------------------
@@ -563,7 +583,17 @@ class _MemoryTelemetry:
         its OWN (the scope): sampling the cgroup it shares with the harness would
         attribute the whole terminal session to the leaf, which is exactly the
         unattributable state #420 removed.
+
+        The first call (progress.py's spawn-time baseline) also starts the refusal
+        watcher (:meth:`_watch_refusals`).
         """
+        if self._watcher is None:
+            self._watcher = threading.Thread(target=self._watch_refusals, args=(pid,),
+                                             name="pdca-pids-watch", daemon=True)
+            try:
+                self._watcher.start()
+            except RuntimeError:  # no thread to spare: the heartbeat samples remain
+                pass
         try:
             return self._sample(pid)
         except Exception:  # noqa: BLE001 — the observer contract (progress.py `status`)
@@ -600,18 +630,68 @@ class _MemoryTelemetry:
         self._append(record)
         return f"mem {_fmt_bytes(mem)}/{self.bound} · {len(pids)} procs"
 
+    #: Seconds the refusal watcher waits for a change notification before it reads anyway.
+    _REFUSAL_POLL = 0.2
+
+    def _watch_refusals(self, pid: int) -> None:
+        """Record fork refusals the moment the kernel counts them (#193).
+
+        The heartbeat samples ``pids.events`` every ~15 s, and with ``--collect`` the scope's
+        cgroup is gone once its last process exits. A leaf whose fork storm hits the
+        process limit and ends between samples (or before the first) left no trace of it.
+        This thread finds the scope as soon as the child enters it, then blocks on
+        ``pids.events``: cgroup v2 raises POLLPRI on the file when the counter changes, so
+        the read happens while the refusing scope still exists. It also reads every
+        :data:`_REFUSAL_POLL` seconds in case no notification comes, and ends when the
+        cgroup is removed, the child is gone before it entered a scope, or :meth:`stop`.
+        Best effort: any error ends the watch and leaves the heartbeat samples as before.
+        """
+        try:
+            while self.cgroup is None:
+                if self._stop.is_set():
+                    return
+                self._discover(pid)  # raises once the child is gone: nothing to watch
+                if self.cgroup is None:
+                    # Tight at first: systemd-run enters the scope within milliseconds,
+                    # and a leaf may fork past its limit and exit soon after.
+                    early = time.monotonic() - self.start < 2.0
+                    self._stop.wait(0.005 if early else 0.05)
+            with open(self.cgroup / "pids.events", "rb", buffering=0) as fh:
+                poller = select.poll()
+                poller.register(fh, select.POLLPRI | select.POLLERR)
+                while True:
+                    fh.seek(0)
+                    n = _pids_max_events(fh.read().decode())  # ENODEV once removed
+                    if n is not None and n > self.refused:
+                        # Only the count: the attempt's owner writes the log line in
+                        # stop(), so a watcher stalled past it can never land a line
+                        # under the next attempt's spawn record.
+                        self.refused, self._refused_at = n, time.monotonic() - self.start
+                    if self._stop.is_set() or not os.path.exists(fh.name):
+                        return
+                    poller.poll(self._REFUSAL_POLL * 1000)
+        except Exception:  # noqa: BLE001 — the observer contract: never break the run
+            return
+
+    def stop(self) -> None:
+        """End the refusal watcher, letting a read in flight finish (bounded wait)."""
+        self._stop.set()
+        w = self._watcher
+        if w is not None and w.is_alive() and w is not threading.current_thread():
+            w.join(timeout=1.0)
+        if self.refused and not self._logged_refused:
+            self._logged_refused = True
+            self._append({"event": "forks-refused", "count": self.refused,
+                          "elapsed": round(self._refused_at, 1)})
+
     def _forks_refused(self) -> int | None:
         """How often the scope's ``TasksMax`` refused a fork (``pids.events`` ``max``),
         or ``None`` where the file is absent (#190). Read while the scope lives: with
         ``--collect`` it is gone by the time the post-mortem runs."""
         try:
-            for line in (self.cgroup / "pids.events").read_text().splitlines():
-                key, _, val = line.partition(" ")
-                if key == "max":
-                    return int(val)
-        except (OSError, ValueError, TypeError):
-            pass
-        return None
+            return _pids_max_events((self.cgroup / "pids.events").read_text())
+        except (OSError, TypeError):
+            return None
 
     def _discover(self, pid: int) -> None:
         """Find the child's scope cgroup — but only once it differs from our own.
@@ -669,6 +749,7 @@ class _MemoryTelemetry:
         #138/#279 capture into the bundle — the error log a human already opens on a
         failed leaf is where the explanation belongs, not a fourth file.
         """
+        self.stop()
         try:
             journal = _scope_journal(self.unit, self.wall_start)
             self._append({"event": "exit", "rc": rc, "journal": journal})
@@ -688,10 +769,12 @@ class _MemoryTelemetry:
             else:
                 lines.append("no sample captured (the leaf died before the first tick, "
                              "or it never entered a scope)")
-            if self.last is not None and self.last.get("forks_refused"):
+            # The watcher's count covers a storm that ended between samples (#193).
+            refused = max(self.refused, (self.last or {}).get("forks_refused") or 0)
+            if refused:
                 limit = f"the process bound (TasksMax={self.tasks})" if self.tasks \
                     else "the scope's process limit (systemd's default TasksMax)"
-                lines.append(f"{limit} refused {self.last['forks_refused']} fork(s): a "
+                lines.append(f"{limit} refused {refused} fork(s): a "
                              "fork storm was stopped inside the scope")
             lines += [f"  {ln}" for ln in journal]
             lines.append(f"samples: {self.log}")
@@ -998,6 +1081,11 @@ def _invoke(
             with contextlib.suppress(Exception):
                 usage_log.add(collector, family=leaf.family, model=model, ok=False)
         raise
+    finally:
+        # The refusal watcher ends with the attempt on every path (#193), even when a
+        # stray child keeps the scope alive past it.
+        if telemetry is not None:
+            telemetry.stop()
     if collector is not None:
         usage_log.add(collector, family=leaf.family, model=model, ok=rc == 0)
     if rc != 0:
