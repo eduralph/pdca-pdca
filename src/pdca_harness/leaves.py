@@ -192,7 +192,8 @@ def _mapped_argv(leaf: LeafConfig, profile: families.FamilyProfile,
     through the family profile. Explicit argv is the escape hatch and always wins:
     a flag already present in ``argv`` is never added twice."""
     extra: list[str] = []
-    if leaf.model and profile.model_flag and profile.model_flag not in argv:
+    # Either spelling pins it (`--model x` or `--model=x`), as `_argv_pinned` reads it.
+    if leaf.model and profile.model_flag and _argv_pinned(argv, profile.model_flag) is None:
         extra += [profile.model_flag, leaf.model]
     if leaf.effort and profile.effort_argv:
         rendered = [a.format(effort=leaf.effort) for a in profile.effort_argv]
@@ -904,16 +905,29 @@ def _invoke(
             collector(ev)
             if on_event is not None:
                 on_event(ev)
-    with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
-        rc, output, produced = progress.run_with_heartbeat(
-            spawn, cwd=workdir, input_text=prompt, label=label, status=status,
-            stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
-            env=run_env, telemetry=telemetry.tick if telemetry else None, on_event=observer,
-            on_spawn=started, pass_fds=fds)
+    # The model that ran, by the precedence the spawn used (an argv pin wins over the
+    # leaf's key, #181), for an attempt that reports no per-model usage of its own.
+    # Model only: the effort template is not rendered here, so a malformed one the spawn
+    # itself never renders cannot stop the leaf from starting.
+    pinned = (_argv_pinned(leaf.argv, profile.model_flag)
+              if collector is not None and profile.model_flag else None)
+    model = (leaf.model if pinned is None else pinned) or ""
+    try:
+        with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
+            rc, output, produced = progress.run_with_heartbeat(
+                spawn, cwd=workdir, input_text=prompt, label=label, status=status,
+                stream_json=use_stream, tee_stderr=True, stream_format=profile.stream_format,
+                env=run_env, telemetry=telemetry.tick if telemetry else None,
+                on_event=observer, on_spawn=started, pass_fds=fds)
+    except BaseException:
+        # An interrupted or failed run still owes its row (#180): the usage its stream
+        # reported so far, or "measured": false. Recording never masks the exception.
+        if collector is not None:
+            with contextlib.suppress(Exception):
+                usage_log.add(collector, family=leaf.family, model=model, ok=False)
+        raise
     if collector is not None:
-        model = leaf.model or (_argv_pinned(leaf.argv, profile.model_flag)
-                               if profile.model_flag else None)
-        usage_log.add(collector, family=leaf.family, model=model or "", ok=rc == 0)
+        usage_log.add(collector, family=leaf.family, model=model, ok=rc == 0)
     if rc != 0:
         if telemetry is not None:
             # The death explained next to the death reported: the post-mortem rides
@@ -2581,6 +2595,7 @@ def _sizer_pass(leaf: LeafConfig, d: Path, cfg: Config, label: str) -> dict | No
     except BaseException:
         with contextlib.suppress(Exception):  # an interrupt: cleaned up and named, goes on
             _after_sizer(d, label, launch, stopped=True)
+        usage_log.flush()  # the interrupted attempt's row (#180)
         raise
     _after_sizer(d, label, launch)
     usage_log.flush()
