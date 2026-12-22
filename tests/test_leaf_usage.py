@@ -104,6 +104,18 @@ class UsageTest(unittest.TestCase):
         [row] = self.rows()
         self.assertEqual(row["model"], "argv-model")
 
+    def test_a_joined_argv_pin_is_neither_overridden_nor_misnamed(self):
+        # `--model=argv-model` pins the model as `--model argv-model` does: the configured
+        # model is not appended after it, and the row names the one that ran.
+        leaf = _leaf([{"type": "result", "usage": {"input_tokens": 1, "output_tokens": 2}}])
+        leaf.model = "configured-model"
+        leaf.argv = [*leaf.argv, "--model=argv-model"]
+        profile = leaves.families.resolve("claude")
+        self.assertNotIn("--model", leaves._mapped_argv(leaf, profile, leaf.argv))
+        self.assertIsNone(self.run_leaf(leaf))
+        [row] = self.rows()
+        self.assertEqual(row["model"], "argv-model")
+
     def test_an_interrupted_attempt_keeps_its_row(self):
         # #180: Ctrl-C during the run still records the usage reported so far.
         def interrupted(*_a, on_event=None, **_kw):

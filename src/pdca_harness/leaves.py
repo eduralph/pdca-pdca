@@ -192,7 +192,8 @@ def _mapped_argv(leaf: LeafConfig, profile: families.FamilyProfile,
     through the family profile. Explicit argv is the escape hatch and always wins:
     a flag already present in ``argv`` is never added twice."""
     extra: list[str] = []
-    if leaf.model and profile.model_flag and profile.model_flag not in argv:
+    # Either spelling pins it (`--model x` or `--model=x`), as `_argv_pinned` reads it.
+    if leaf.model and profile.model_flag and _argv_pinned(argv, profile.model_flag) is None:
         extra += [profile.model_flag, leaf.model]
     if leaf.effort and profile.effort_argv:
         rendered = [a.format(effort=leaf.effort) for a in profile.effort_argv]
@@ -906,7 +907,11 @@ def _invoke(
                 on_event(ev)
     # The model that ran, by the precedence the spawn used (an argv pin wins over the
     # leaf's key, #181), for an attempt that reports no per-model usage of its own.
-    model = _effective_tier(leaf, profile)[0] if collector is not None else ""
+    # Model only: the effort template is not rendered here, so a malformed one the spawn
+    # itself never renders cannot stop the leaf from starting.
+    pinned = (_argv_pinned(leaf.argv, profile.model_flag)
+              if collector is not None and profile.model_flag else None)
+    model = (leaf.model if pinned is None else pinned) or ""
     try:
         with _exec_watched(argv, len(cap), on_spawn) as (spawn, fds, started):
             rc, output, produced = progress.run_with_heartbeat(
