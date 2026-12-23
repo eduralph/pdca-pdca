@@ -1,0 +1,17 @@
+Review #1253, which hides deferred gate findings from §6 while their gate passes cleanly and preserves them in the ledger for later rounds.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines a falsifiable visibility rule and distinguishes current gate evidence from consent to retire a ledger entry (`brief.md:5`, `brief.md:20`). |
+| C2 Reproduction (red pre-fix) | PASS | On the stashed base, the regression showed stale findings after a clean rerun and exact ticks wrongly retiring those entries on both iterate paths (`template/tests/test_deferred_gate_rows.py:220`, `template/tests/test_deferred_gate_rows.py:329`, `gate-logs/C4-verify.log:1173`). |
+| C3 Change | PASS | The patch stays within §6 visibility, tick retirement, and the published explanation, preserving the existing ledger format and sign-off boundary (`template/src/pdca_harness/assemble.py:698`, `template/src/pdca_harness/autoiterate.py:430`, `docs/07-crosscutting.md:520`). |
+| C4 Verification (red→green) | PASS | The same nine tests produced 46 subtest failures and eight errors with the patch stashed, then all passed after restoration. The frozen gate independently records the same outcomes (`template/tests/test_deferred_gate_rows.py:178`, `gate-logs/C4-verify.log:13`, `gate-logs/C4-verify.log:1171`). |
+| C5 Causal adequacy | PASS | Both production paths use the same exact-name decision, so duplicate rows, missing candidate gates, and ambiguous ticks preserve unresolved evidence. The test exercises assembly and the driver directly (`template/src/pdca_harness/assemble.py:743`, `template/src/pdca_harness/autoiterate.py:430`, `template/tests/test_deferred_gate_rows.py:216`, `gate-logs/C5-prod-path.log:10`). |
+| T1 Structure | PASS | One shared visibility rule keeps §6 and retirement aligned, and protection is resolved before the existing atomic ledger write (`template/src/pdca_harness/assemble.py:698`, `template/src/pdca_harness/autoiterate.py:296`, `template/src/pdca_harness/autoiterate.py:430`). |
+| T2 Shape | PASS | The guide and architecture describe when a finding returns. Independent docs lint, the 80-page render and link audit, and the base link and ADR scanners passed, consistent with the frozen docs logs (`docs/07-crosscutting.md:520`, `docs/design/architecture/08-crosscutting-concepts.md:85`, `gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | The 148 auto-iterate and nine sign-off tests passed locally. The frozen full-suite log records 62 root tests including update compatibility and 4,207 driver tests with five skips (`gate-logs/T3-suite.log:77`, `gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3895`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and receive their substantive audit at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the Plan's by-path prior-art result for the affected assembly and retirement files — the supplied target has one synthetic commit and the review bundle lacks the closed/rejected PR file lists, so Check cannot independently rule out a previous fix or rejection (`brief.md:37`, `docs/05-check.md:1221`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm that a current clean pass is sufficient at sign-off without acknowledging the earlier red — the finding stays in the ledger and returns if the gate is red when a later round assembles §6 (`docs/07-crosscutting.md:520`, `template/tests/test_deferred_gate_rows.py:325`). |
+
+<!-- pdca:leaf-complete -->

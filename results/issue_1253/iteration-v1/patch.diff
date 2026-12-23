@@ -1,0 +1,645 @@
+diff --git a/docs/05-check.md b/docs/05-check.md
+index 0e168a6..7a28eb2 100644
+--- a/docs/05-check.md
++++ b/docs/05-check.md
+@@ -583,7 +583,9 @@ Three properties every row has, learned from rows that lacked them:
+   Check, a gating row that fails with a real exit code is re-run once with the
+   same command, environment and timeout. Fail then pass records `pass` with
+   `flaky = true` and lands in §6 as a human item naming both outcomes, so you
+-  still see the red sample before accepting. Fail then fail records `fail` with
++  see the red sample before accepting that round. If an auto-iterate round
++  deferred it, a later round where that gate passes cleanly no longer lists it.
++  Fail then fail records `fail` with
+   the second run's evidence. If the second run gives no clean answer (timeout,
+   unverifiable, deferred, or the command could not start), the first `fail`
+   stands. The row's `attempts` lists both outcomes and its log holds both runs.
+diff --git a/docs/07-crosscutting.md b/docs/07-crosscutting.md
+index 27f8763..8e15aa3 100644
+--- a/docs/07-crosscutting.md
++++ b/docs/07-crosscutting.md
+@@ -516,6 +516,15 @@ checkbox a reviewer quoted in §5 is not yours, for a tick here or for an
+ accept. If the ledger file exists but can't be read, §6 says so as its own
+ `- [ ]` item, and an accept is refused until you clear it.
+ 
++A deferred row about a gate — its `FLAKY` row, or its `FAILED (gating)` row —
++is not listed in §6 while that gate passes cleanly: every row this round's
++`check-gates.json` holds for it is `pass`, and none needed a confirm re-run. It
++stays in the ledger all the same, and comes back to §6 in any later round where
++that gate is not clean, or no longer exists under that name. A row §6 didn't
++list can't be ticked, so no tick retires it either, not even one with the same
++text in an older SUMMARY. If the gate record can't be read at the iterate, no
++tick retires anything that round, since what was hidden can't be known.
++
+ **Exactly two things stop the loop while there's still implementation work:**
+ 
+ - **The size backstop** — the early stop. At Check the driver measures what the
+@@ -534,7 +543,8 @@ accept. If the ledger file exists but can't be read, §6 says so as its own
+   holds when the backstop is off or hasn't fired.
+ 
+ There's no third, softer budget. Either way the bundle halts at
+-`AWAITING_SIGNOFF` for you, with every deferred finding in §6 — never dropped.
++`AWAITING_SIGNOFF` for you, with every deferred finding still in the ledger —
++never dropped — and in §6, except a gate row whose gate now passes cleanly.
+ 
+ Three guarantees hold by construction, worth knowing before you flip it on:
+ 
+diff --git a/docs/design/architecture/08-crosscutting-concepts.md b/docs/design/architecture/08-crosscutting-concepts.md
+index 6a903e0..3e18c76 100644
+--- a/docs/design/architecture/08-crosscutting-concepts.md
++++ b/docs/design/architecture/08-crosscutting-concepts.md
+@@ -82,8 +82,9 @@ The spec has the full account:
+ §6 NEEDS-HUMAN lists what only a person can clear; §9 records the decision. `accept` is refused
+ while any §6 row is open (ADR-0004). A plan-advisory finding the human ticked stays cleared
+ across an iterate-do, and a sign-off reason is kept on one line so pasted text cannot pass
+-for a §6 list (#603, #604). **[OPEN]** roughly 30% of §6 rows are items no leaf can ever
+-clear (risk R2); the evidence contract in step 1 addresses it (#712).
++for a §6 list (#603, #604). A deferred gate row is not listed while that gate passes
++cleanly; it stays in the ledger (#1253). **[OPEN]** roughly 30% of §6 rows are items no leaf
++can ever clear (risk R2); the evidence contract in step 1 addresses it (#712).
+ 
+ ## 8.5 Decorrelation
+ 
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 1593f0f..7bfbcb4 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -432,7 +432,9 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
+     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
+     # cannot fix an intermittent environment; NOT no_verdict, because both samples are
+-    # verdicts on this round's tree, so auto-iterate may defer it (#409).
++    # verdicts on this round's tree, so auto-iterate may defer it (#409). A deferred copy
++    # stays in the ledger, but a later round in which that gate passes cleanly settles it in
++    # §6 (`settled_deferred`, #1253).
+     items += [NeedsHumanItem(t, HUMAN) for t in _flaky_items(gates_json)]
+     items += _failed_gating_items(gates_json)
+     build_notes = d / "build-notes.md"
+@@ -599,7 +601,7 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     needs_human = [it.text for it in collect_needs_human(d, cfg)]
+     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
+     # the ledger once its round's SUMMARY is archived.
+-    needs_human += _deferred_needs_human(d, needs_human)
++    needs_human += _deferred_needs_human(d, needs_human, gates)
+ 
+     advisory_block = "\n".join(
+         f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"
+@@ -668,8 +670,9 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     (d / "SUMMARY.md").write_text(out, encoding="utf-8")
+ 
+ 
+-def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
+-    """The deferred-findings ledger's entries not already among this Check's §6 items (#409).
++def _deferred_needs_human(d: Path, fresh: list[str], gates: dict | None = None) -> list[str]:
++    """The deferred-findings ledger's entries not already among this Check's §6 items (#409),
++    less the gate rows this round's gates settle (:func:`settled_deferred`, #1253).
+ 
+     Deduplicated on the normalised text, so a finding the reviewer raised again this round
+     renders once. Never deduplicated fuzzily: a near-twin of a fresh finding is a different
+@@ -678,6 +681,11 @@ def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
+     with — were the two to differ, a re-raised finding would render twice, and a tick on it
+     would match two rows and retire nothing.
+ 
++    ``gates`` is this round's ``check-gates.json`` as ``assemble_summary`` parsed it. Left out
++    (a direct call), it is read from the bundle; a record that is missing or cannot be read then
++    settles nothing, so every entry is listed — the fail-closed direction for what §6 shows.
++    A hidden entry is not removed from the ledger: only a human tick does that.
++
+     A ledger that exists but cannot be read becomes one fixed §6 row
+     (``autoiterate.UNREADABLE_LEDGER_ITEM``), which blocks accept until the human clears it.
+     Local import: ``autoiterate`` imports this module at its top level.
+@@ -688,9 +696,18 @@ def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
+         ledger = autoiterate.deferred(d)
+     except autoiterate.DeferredLedgerUnreadable:
+         return [autoiterate.UNREADABLE_LEDGER_ITEM]
++    if not ledger:
++        return []
++    try:
++        if gates is None:
++            gates = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
++        hidden = settled_deferred(ledger, gates)
++    except (OSError, ValueError):
++        hidden = []
+     # A plan-advisory finding the human cleared (#603) is not brought back by its ledger copy
+     # either: plan findings are HUMAN, so an auto-iterate round may have deferred one.
+-    seen = {autoiterate._norm(t) for t in fresh} | plan_advisory_cleared(d)
++    seen = ({autoiterate._norm(t) for t in fresh} | plan_advisory_cleared(d)
++            | {autoiterate._norm(t) for t in hidden})
+     out: list[str] = []
+     for text in ledger:
+         key = autoiterate._norm(text)
+@@ -700,6 +717,61 @@ def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
+     return out
+ 
+ 
++# What a gate's own §6 row says after its ``check``: ``_flaky_items``, ``_failed_gating_items``
++# and ``_unverifiable_items`` (the last only in ledgers written before #409) each open
++# ``f"{check} <form> — "``.
++_GATE_ROW_FORMS = ("FLAKY", "FAILED (gating)", "unverifiable")
++
++
++def settled_deferred(ledger: list[str], gates: dict) -> list[str]:
++    """The ledger entries §6 does not list this round: gate rows whose gate passes cleanly now.
++
++    THE one rule (#1253) for which deferred entries are hidden. ``_deferred_needs_human`` uses
++    it for what §6 shows, and ``driver._retire_cleared_deferrals`` for what a tick may NOT
++    retire (``autoiterate.retire_cleared``'s ``hidden``) — two readings that disagree is what
++    #335 was. An entry is hidden when it opens with ``<check> <form> — `` for a ``check`` this
++    record holds (compared as ``autoiterate._norm`` spells them) and EVERY row of EVERY such
++    ``check`` is clean: ``result`` ``pass`` and not ``flaky``. EVERY row, because ``check`` is
++    not unique (two gates may share a tier and label); every such ``check``, because one
++    gate's label may contain another's name and a form word. No such row — a gate renamed or
++    removed — and the entry is listed. The text's author is not told apart: the ledger holds
++    plain text, so an advisory bullet that repeats a gate row's opening is treated as one.
++
++    Raises ``ValueError`` when ``gates`` has no ``rows`` list: what is hidden cannot be known
++    then, and a caller must not read that as "nothing is hidden" (at the iterate it means no
++    tick counts). Local import: ``autoiterate`` imports this module at its top level.
++    """
++    from . import autoiterate
++
++    rows = gates.get("rows") if isinstance(gates, dict) else None
++    if not isinstance(rows, list):
++        raise ValueError("check-gates.json has no `rows` list")
++    by_check: dict[str, list[dict]] = {}
++    for r in rows:
++        if isinstance(r, dict) and isinstance(r.get("check"), str):
++            key = autoiterate._norm(r["check"])
++            if key:
++                by_check.setdefault(key, []).append(r)
++
++    def opens_as_gate_row(entry: str, check: str) -> bool:
++        for form in _GATE_ROW_FORMS:
++            head = autoiterate._norm(f"{check} {form} —")
++            if entry == head or entry.startswith(head + " "):
++                return True
++        return False
++
++    def clean(r: dict) -> bool:
++        return r.get("result") == "pass" and not r.get("flaky")
++
++    hidden = []
++    for text in ledger:
++        entry = autoiterate._norm(text)
++        named = [check for check in by_check if opens_as_gate_row(entry, check)]
++        if named and all(clean(r) for check in named for r in by_check[check]):
++            hidden.append(text)
++    return hidden
++
++
+ def _plan_advisory_act_lines(d: Path) -> list[str]:
+     """§10 line for the plan-advisory benefit record (#301): benefit telemetry is process
+     signal — exactly what Act reviews to judge whether plan reviews pay off over cycles."""
+@@ -781,7 +853,9 @@ def _flaky_items(gates: dict) -> list[str]:
+     ``gates._run_one`` re-runs a failed gating row once at Check; a fail→pass records
+     ``pass`` so one transient red no longer parks the bundle. A pass that needed a second
+     sample is still not a clean green: lifting it here makes C6 hold accept until the human
+-    has read the red sample (its output is in ``gate-logs/<rule_id>.log``)."""
++    has read the red sample (its output is in ``gate-logs/<rule_id>.log``). That holds while
++    the row is this round's own, or while its gate is not clean: a copy an auto-iterate round
++    deferred is not listed once that gate passes cleanly (:func:`settled_deferred`, #1253)."""
+     out = []
+     for r in gates["rows"]:
+         if not r.get("flaky"):
+diff --git a/template/src/pdca_harness/autoiterate.py b/template/src/pdca_harness/autoiterate.py
+index e86f06f..b63f6c5 100644
+--- a/template/src/pdca_harness/autoiterate.py
++++ b/template/src/pdca_harness/autoiterate.py
+@@ -16,7 +16,9 @@ IMPL or HUMAN from exactly that source.
+ So: when a bundle reaches ``AWAITING_SIGNOFF`` with at least one IMPL item, the driver writes
+ an ``iterate-do`` decision and re-drives Do. HUMAN items beside the IMPL ones do NOT veto that
+ rebuild (#409): they are **deferred** — held in :data:`DEFERRED_FILE` and merged back into §6
+-at handover, so each one still reaches the human under the C6 accept-guard. The veto was what
++at handover, so each one still reaches the human under the C6 accept-guard — all but a gate's
++own row whose gate passes cleanly at handover, which §6 does not list while it does and which
++stays in the ledger (``assemble.settled_deferred``, #1253). The veto was what
+ stopped the loop in practice: auto-iterate fired on 31 of 230 eligible-checked attempts
+ (13.5%), because one situational HUMAN row beside any number of build defects declined the
+ round. A set with NO implementation work — an empty §6, or HUMAN items only — still halts at
+@@ -348,7 +350,8 @@ def defer(d: Path, items: list[NeedsHumanItem]) -> list[str]:
+     return ledger
+ 
+ 
+-def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list[str]:
++def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str],
++                   hidden: Iterable[str] = ()) -> list[str]:
+     """Drop the ledger entries the human positively TICKED in §6; return what remains.
+ 
+     Called at an iterate transition, before ``driver._archive_iteration`` moves the ticked
+@@ -390,6 +393,13 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
+     Not the flat ``any(_same_finding(entry, o) for o in still_open)``: that protects an
+     exactly-ticked entry behind its open near-twin and re-creates the unclearable pair.
+ 
++    ``hidden`` names the ledger entries §6 did not list (``assemble.settled_deferred``, #1253:
++    a gate row whose gate passes cleanly). A tick cannot be consent for a row that was not
++    shown, so a hidden entry is treated exactly like a ``fresh`` row: a tick equal to it, or an
++    edit that could be of it, counts as a hit on it, and a hit on it retires nothing — alone,
++    or beside a hit on a listed entry. It stays in the ledger. Empty by default, so a caller
++    that passes none retires as before.
++
+     An unreadable ledger is left untouched (never rewritten from a partial read); §6 already
+     carries :data:`UNREADABLE_LEDGER_ITEM` for it.
+     """
+@@ -400,6 +410,9 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
+     if not ledger:
+         return ledger
+     norm = [_norm(t) for t in ledger]
++    # Entries §6 did not list: a hit on one is never retired, as a hit on a fresh row isn't.
++    hidden_keys = {_norm(t) for t in hidden}
++    unlisted = {i for i, t in enumerate(norm) if t in hidden_keys}
+     # Every row assembly rendered, the ledger's entries first — so an index below
+     # len(ledger) is an entry, and only an entry is ever retired. A fresh finding the ledger
+     # already holds rendered once, as that entry (`assemble._deferred_needs_human`).
+@@ -422,7 +435,8 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
+     for row in ticked:
+         exact = [i for i, t in enumerate(rnorm) if t == row]
+         hits = exact or [i for i, t in enumerate(rendered) if _same_finding(t, row)]
+-        if len(hits) == 1 and hits[0] < len(ledger) and hits[0] not in protected:
++        if (len(hits) == 1 and hits[0] < len(ledger) and hits[0] not in protected
++                and hits[0] not in unlisted):
+             retire.add(hits[0])
+     if not retire:
+         return ledger
+diff --git a/template/src/pdca_harness/driver.py b/template/src/pdca_harness/driver.py
+index 74e2ce5..2322b9b 100644
+--- a/template/src/pdca_harness/driver.py
++++ b/template/src/pdca_harness/driver.py
+@@ -368,12 +368,21 @@ def _retire_cleared_deferrals(d: Path, cfg: Config) -> None:
+     round. Best-effort like the carry-forward: a failure here must not break the transition,
+     and it fails in the safe direction — the entry stays in the ledger, visible, rather than
+     being dropped.
++
++    A deferred gate row whose gate passes cleanly was not listed in §6, so no tick may retire
++    it (#1253). Which entries those are is decided by ``assemble.settled_deferred`` — the rule
++    assembly hid them with — on ``check-gates.json`` as it is NOW, so a gate re-run since
++    assembly counts. A record that cannot be read, or has no ``rows``, raises below: what was
++    hidden cannot be known, so nothing is retired and the iterate goes on.
+     """
+     try:
+-        if not autoiterate.deferred(d):
++        ledger = autoiterate.deferred(d)
++        if not ledger:
+             return                    # nothing deferred, so nothing to retire
+         fresh = [item.text for item in assemble.collect_needs_human(d, cfg)]
+-        autoiterate.retire_cleared(d, d / "SUMMARY.md", fresh=fresh)
++        gates_json = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
++        hidden = assemble.settled_deferred(ledger, gates_json)
++        autoiterate.retire_cleared(d, d / "SUMMARY.md", fresh=fresh, hidden=hidden)
+     except autoiterate.DeferredLedgerUnreadable:
+         return                        # left as it is: §6 already carries a row for it
+     except Exception as exc:  # noqa: BLE001 — never break the iterate on a ledger write
+diff --git a/template/tests/test_deferred_gate_rows.py b/template/tests/test_deferred_gate_rows.py
+new file mode 100644
+index 0000000..1815090
+--- /dev/null
++++ b/template/tests/test_deferred_gate_rows.py
+@@ -0,0 +1,350 @@
++"""A deferred gate row is settled in §6 by a clean pass of that gate (#1253; stdlib unittest).
++
++An auto-iterate round defers a gate's own §6 row — its ``FLAKY`` row, its ``FAILED (gating)``
++row, or (in ledgers written before #409) its ``unverifiable`` row — to
++``deferred-findings.json``. When this round's ``check-gates.json`` holds rows with that exact
++``check`` and every one of them is a clean ``pass`` (not ``flaky``), §6 does not list the
++entry. It stays in the ledger, it returns to §6 when the gate is not clean again, and since §6
++did not show it, no tick at an iterate retires it. When the gate record cannot be read at the
++iterate, no tick counts at all.
++
++Driven through the production beats: ``assemble.assemble_summary`` for §6,
++``signoff.record`` + ``driver.advance`` for the iterate. The gate record starts as a real gate
++run (``gates.run_gates``) and only its rows are rewritten per case.
++
++New symbols are reached as module attributes, never imported at module top: with the
++production change reverted, an import error would read as "the module never loaded", not as
++the red leg.
++"""
++
++from __future__ import annotations
++
++import io
++import json
++import shutil
++import tempfile
++import unittest
++from contextlib import redirect_stderr, redirect_stdout
++from pathlib import Path
++
++from pdca_harness import assemble, driver, gates, signoff, state
++from pdca_harness.config import Config, LeafConfig
++
++_GATE = {"id": "C4", "tier": "C4", "label": "verify", "scope": "bundle", "gating": True,
++         "cmd": "true"}
++_CHECK = "C4 verify"
++_LEDGER = "deferred-findings.json"
++_CLEAN_REVIEW = "All advisory items PASS.\n"
++
++FLAKY = ("C4 verify FLAKY — first run fail, confirm re-run pass (attempts: fail → pass); "
++         "recorded pass. Confirm the red sample was environmental, not the patch — run-verify")
++FAILED = "C4 verify FAILED (gating) — engine/scripts/run-verify.sh"
++UNVERIFIABLE = "C4 verify unverifiable — no production file in the patch"
++GATE_ENTRIES = (FLAKY, FAILED, UNVERIFIABLE)
++# A finding that is not a gate row: never hidden.
++C5 = "C5 Causal adequacy — guards the symptom, not the cause"
++
++
++def _config(root: Path) -> Config:
++    return Config(
++        root=root,
++        bundle_root=root / "results",
++        process_dir=root / "process",
++        templates_dir=root / "templates",
++        default_branch="main",
++        tracker_system="github",
++        tracker_url="",
++        issue_id_example="#1",
++        builder=LeafConfig(mode="stub", family="claude"),
++        reviewer=LeafConfig(mode="stub", family="codex"),
++    )
++
++
++def _section6(d: Path) -> str:
++    """The §6 body assembly wrote, between its heading and the next section."""
++    text = (d / "SUMMARY.md").read_text(encoding="utf-8")
++    body = text.rsplit("## 6. NEEDS-HUMAN", 1)[1].split("\n## ", 1)[0]
++    return body.split("\n", 1)[1]
++
++
++class _Base(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.cfg = _config(self.tmp)
++        self.n = 0
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def _bundle(self, ledger: list[str] | None, rows=lambda base: [base]) -> Path:
++        """A bundle at AWAITING_SIGNOFF: a real gate run whose rows ``rows(base)`` rewrites,
++        the given ledger (None: no ledger file), a clean review, then a real assembly."""
++        self.n += 1
++        d = self.cfg.bundle(f"G{self.n}")
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text("- **Slug:** g\n", encoding="utf-8")
++        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
++        self.cfg.gates_checks = [_GATE]
++        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            gates.run_gates(d, self.cfg)
++        (d / "check-review.md").write_text(_CLEAN_REVIEW, encoding="utf-8")
++        self._set_rows(d, rows)
++        if ledger is not None:
++            self._write_ledger(d, ledger)
++        assemble.assemble_summary(d, self.cfg)
++        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
++        return d
++
++    def _base_row(self, d: Path) -> dict:
++        if not hasattr(self, "_base_cache"):
++            self._base_cache = {}
++        if d not in self._base_cache:
++            rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
++            (row,) = [r for r in rec["rows"] if r.get("rule_id") == _GATE["id"]]
++            self.assertEqual(row["check"], _CHECK, "precondition: the gate's check label")
++            self.assertEqual(row["result"], "pass")
++            self._base_cache[d] = dict(row)
++        return dict(self._base_cache[d])
++
++    def _set_rows(self, d: Path, rows) -> None:
++        """Replace the configured gate's row with ``rows(base)``; the record's other rows (the
++        5/5/1 cells no gate ran, ``result`` ``none``) stay as the gate run wrote them."""
++        base = self._base_row(d)
++        rec = json.loads((d / "check-gates.json").read_text(encoding="utf-8"))
++        rec["rows"] = ([r for r in rec["rows"] if r.get("check") != _CHECK
++                        and r.get("rule_id") != _GATE["id"]] + rows(base))
++        (d / "check-gates.json").write_text(json.dumps(rec), encoding="utf-8")
++
++    @staticmethod
++    def _write_ledger(d: Path, entries: list[str]) -> None:
++        (d / _LEDGER).write_text(json.dumps({"items": entries}), encoding="utf-8")
++
++    @staticmethod
++    def _ledger(d: Path) -> list[str]:
++        return json.loads((d / _LEDGER).read_text(encoding="utf-8"))["items"]
++
++
++def _row(base: dict, **kw) -> dict:
++    out = dict(base, **kw)
++    return {k: v for k, v in out.items() if v is not _DROP}
++
++
++_DROP = object()
++
++
++class SettledInSection6(_Base):
++    """(a) and (d): what §6 lists, through ``assemble.assemble_summary``."""
++
++    def test_a_clean_pass_hides_every_gate_row_form(self) -> None:
++        clean_shapes = {
++            "one pass row": lambda b: [b],
++            "two pass rows sharing the check": lambda b: [b, _row(b, rule_id="C4b")],
++            "flaky explicitly false": lambda b: [_row(b, flaky=False)],
++        }
++        for entry in GATE_ENTRIES:
++            for name, rows in clean_shapes.items():
++                with self.subTest(entry=entry[:28], rows=name):
++                    d = self._bundle([entry, C5], rows)
++                    six = _section6(d)
++                    self.assertNotIn(entry, six, "a settled gate row is still in §6")
++                    self.assertIn(f"- [ ] {C5}", six, "a non-gate entry must stay listed")
++
++    def test_a_gate_that_is_not_clean_or_absent_keeps_the_row(self) -> None:
++        shown_shapes = {
++            "fail": lambda b: [_row(b, result="fail")],
++            "unverifiable": lambda b: [_row(b, result="unverifiable")],
++            "pending": lambda b: [_row(b, result="pending")],
++            "deferred": lambda b: [_row(b, result="deferred")],
++            "none": lambda b: [_row(b, result="none")],
++            "pass + flaky": lambda b: [_row(b, flaky=True, attempts=["fail", "pass"])],
++            "one of two rows fails": lambda b: [b, _row(b, rule_id="C4b", result="fail")],
++            "no row with that check (renamed)": lambda b: [_row(b, check="C4 verify-all")],
++            "the gate removed": lambda b: [],
++        }
++        for entry in GATE_ENTRIES:
++            for name, rows in shown_shapes.items():
++                with self.subTest(entry=entry[:28], rows=name):
++                    d = self._bundle([entry], rows)
++                    self.assertEqual(_section6(d).count(f"- [ ] {entry}\n"), 1,
++                                     "an unsettled gate row must be listed exactly once")
++
++    def test_a_row_without_a_result_settles_nothing(self) -> None:
++        # Assembly itself cannot render a row with no `result` (§5 reads it), so this case is
++        # pinned on the one rule both readers use.
++        base = {"check": _CHECK, "result": "pass", "path_line": "", "oracle": "x"}
++        rec = {"rows": [_row(base, result=_DROP)]}
++        self.assertEqual(assemble.settled_deferred([FLAKY], rec), [])
++        self.assertEqual(assemble.settled_deferred([FLAKY], {"rows": [base]}), [FLAKY])
++
++    def test_an_entry_that_could_name_two_gates_needs_both_clean(self) -> None:
++        other = "C4 verify FLAKY — retry"            # a check that contains another's name
++        entry = f"{other} FLAKY — first run fail, confirm re-run pass; recorded pass"
++        cases = {
++            "both clean": (lambda b: [b, _row(b, check=other, rule_id="X")], False),
++            "the longer one fails": (lambda b: [b, _row(b, check=other, rule_id="X",
++                                                       result="fail")], True),
++            "the shorter one fails": (lambda b: [_row(b, result="fail"),
++                                                 _row(b, check=other, rule_id="X")], True),
++        }
++        for name, (rows, shown) in cases.items():
++            with self.subTest(case=name):
++                d = self._bundle([entry], rows)
++                self.assertEqual(f"- [ ] {entry}" in _section6(d), shown)
++
++    def test_the_author_of_the_text_is_not_told_apart(self) -> None:
++        bullet = "C4 verify FLAKY — the adversary thinks this gate is flaky on CI"
++        d = self._bundle([bullet])
++        self.assertNotIn(bullet, _section6(d))
++
++    def test_this_rounds_own_row_with_the_same_text_is_listed_once(self) -> None:
++        rows = lambda b: [_row(b, flaky=True, attempts=["fail", "pass"])]   # noqa: E731
++        probe = self._bundle(None, rows)
++        rec = json.loads((probe / "check-gates.json").read_text(encoding="utf-8"))
++        (own,) = assemble._flaky_items(rec)
++        d = self._bundle([own], rows)
++        self.assertEqual(_section6(d).count(f"- [ ] {own}\n"), 1)
++
++    def test_every_entry_hidden_leaves_the_none_line(self) -> None:
++        d = self._bundle([FLAKY, FAILED])
++        bare = self._bundle(None)
++        self.assertEqual(_section6(d), _section6(bare))
++        self.assertTrue(_section6(d).startswith("- (none"), _section6(d))
++
++    def test_d_section6_is_unchanged_without_a_settled_gate_row(self) -> None:
++        """(d) — §6 is exactly the rendering of this round's items plus every ledger entry,
++        as before #1253, whenever no gate row is settled."""
++        cases = {
++            "no ledger": (None, lambda b: [b]),
++            "ledger with no gate row": ([C5, "T5 Judgment — the retry loop hides a failure"],
++                                        lambda b: [b]),
++            "gate row whose gate is red": ([FAILED, C5], lambda b: [_row(b, result="fail")]),
++        }
++        for name, (ledger, rows) in cases.items():
++            with self.subTest(case=name):
++                d = self._bundle(ledger, rows)
++                fresh = [it.text for it in assemble.collect_needs_human(d, self.cfg)]
++                expected = fresh + [t for t in ledger or [] if t not in fresh]
++                self.assertEqual(_section6(d).rstrip("\n"),
++                                 assemble._needs_human_block(expected))
++
++
++class HidingKeepsTheLedger(_Base):
++    """(b): hiding is a view — the ledger file is untouched and a later red brings it back."""
++
++    def test_hidden_then_shown_again_when_the_gate_goes_red(self) -> None:
++        d = self._bundle([FLAKY, C5])
++        before = (d / _LEDGER).read_bytes()
++        self.assertNotIn(FLAKY, _section6(d))
++        assemble.assemble_summary(d, self.cfg)                  # a second assembly, still clean
++        self.assertEqual((d / _LEDGER).read_bytes(), before)
++        self._set_rows(d, lambda b: [_row(b, result="fail")])   # a later round: gate not clean
++        assemble.assemble_summary(d, self.cfg)
++        self.assertIn(f"- [ ] {FLAKY}", _section6(d))
++        self.assertEqual((d / _LEDGER).read_bytes(), before)
++
++
++class NoTickRetiresAHiddenEntry(_Base):
++    """(c): at an iterate a hidden entry is never retired; a visible one still is."""
++
++    VISIBLE = "T5 Judgment — the retry loop swallows the first failure and reports the last one"
++
++    def _iterate(self, d: Path, action: str, edit) -> None:
++        summ = d / "SUMMARY.md"
++        summ.write_text(edit(summ.read_text(encoding="utf-8")), encoding="utf-8")
++        signoff.record(summ, action=action, by="human", date="2026-12-23")
++        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            driver.advance(d, self.cfg)
++        self.assertTrue((d / "iteration-v1").is_dir(), "the iterate must complete")
++
++    @staticmethod
++    def _add_ticks(*rows: str):
++        """Add ticked rows at the top of §6 — as a SUMMARY an older harness assembled (where
++        the row was visible) would carry them."""
++        def edit(text: str) -> str:
++            head = "## 6. NEEDS-HUMAN — items the human must clear before sign-off\n"
++            self_rows = "".join(f"- [x] {r}\n" for r in rows)
++            return text.replace(head, head + self_rows, 1)
++        return edit
++
++    @classmethod
++    def _tick_edited(cls, row: str, edited: str):
++        """Tick ``row`` as ``edited``: in place where §6 lists it, else as an added row."""
++        def edit(text: str) -> str:
++            if f"- [ ] {row}\n" in text:
++                return text.replace(f"- [ ] {row}\n", f"- [x] {edited}\n", 1)
++            return cls._add_ticks(edited)(text)
++        return edit
++
++    @staticmethod
++    def _tick(row: str):
++        return lambda text: text.replace(f"- [ ] {row}", f"- [x] {row}", 1)
++
++    def test_a_word_for_word_tick_on_a_hidden_entry_retires_nothing(self) -> None:
++        for action in ("iterate-do", "iterate-plan"):
++            for entry in GATE_ENTRIES:
++                with self.subTest(action=action, entry=entry[:28]):
++                    d = self._bundle([entry, self.VISIBLE])
++                    self.assertNotIn(entry, _section6(d), "precondition: hidden")
++                    self._iterate(d, action, self._add_ticks(entry))
++                    self.assertEqual(self._ledger(d), [entry, self.VISIBLE])
++
++    def test_an_edited_tick_that_resembles_a_hidden_entry_retires_nothing(self) -> None:
++        # Alone: the hidden entry is its only possible match.
++        for action in ("iterate-do", "iterate-plan"):
++            with self.subTest(action=action, case="hidden only"):
++                d = self._bundle([FLAKY, self.VISIBLE])
++                self._iterate(d, action,
++                              self._tick_edited(FLAKY, f"{FLAKY} (env, checked the log)"))
++                self.assertEqual(self._ledger(d), [FLAKY, self.VISIBLE])
++        # Beside a visible entry it could equally be an edit of: still nothing.
++        tail = "first run fail, confirm re-run pass; recorded pass"
++        hidden = f"C4 verify FLAKY — {tail}"
++        visible = tail                             # an advisory bullet, not a gate row
++        for action in ("iterate-do", "iterate-plan"):
++            with self.subTest(action=action, case="hidden and visible"):
++                d = self._bundle([hidden, visible])
++                self.assertIn(f"- [ ] {visible}", _section6(d), "precondition: visible")
++                self._iterate(d, action, self._tick_edited(hidden, f"{hidden} (env)"))
++                self.assertEqual(self._ledger(d), [hidden, visible])
++
++    def test_a_tick_on_another_row_retires_that_row_only(self) -> None:
++        for action in ("iterate-do", "iterate-plan"):
++            with self.subTest(action=action):
++                d = self._bundle([FLAKY, self.VISIBLE])
++                self._iterate(d, action, self._tick(self.VISIBLE))
++                self.assertEqual(self._ledger(d), [FLAKY])
++
++    def test_hidden_is_decided_from_the_gate_record_at_the_iterate(self) -> None:
++        """Shown and ticked at assembly, the gate re-run clean before the iterate: hidden now,
++        so the tick is not consent for it."""
++        for action in ("iterate-do", "iterate-plan"):
++            with self.subTest(action=action):
++                d = self._bundle([FAILED, self.VISIBLE], lambda b: [_row(b, result="fail")])
++                self.assertIn(f"- [ ] {FAILED}", _section6(d), "precondition: shown")
++                self._set_rows(d, lambda b: [b])                # re-run, now clean
++                # The human ticks both red rows: the entry and this round's own fresh one
++                # (left open, that fresh row would protect the entry on its own).
++                self._iterate(d, action, lambda t: t.replace(
++                    "- [ ] C4 verify FAILED (gating) — ", "- [x] C4 verify FAILED (gating) — "))
++                self.assertEqual(self._ledger(d), [FAILED, self.VISIBLE])
++
++    def test_an_unreadable_gate_record_retires_nothing(self) -> None:
++        breakers = {
++            "not json": lambda d: (d / "check-gates.json").write_text("{ nope",
++                                                                     encoding="utf-8"),
++            "no rows": lambda d: (d / "check-gates.json").write_text(
++                json.dumps({"overall": "pass"}), encoding="utf-8"),
++        }
++        for action in ("iterate-do", "iterate-plan"):
++            for name, brk in breakers.items():
++                with self.subTest(action=action, record=name):
++                    d = self._bundle([FLAKY, self.VISIBLE])
++                    before = (d / _LEDGER).read_bytes()
++                    brk(d)
++                    self._iterate(d, action, lambda t: self._add_ticks(FLAKY)(
++                        self._tick(self.VISIBLE)(t)))
++                    self.assertEqual((d / _LEDGER).read_bytes(), before)
++
++
++if __name__ == "__main__":
++    unittest.main()

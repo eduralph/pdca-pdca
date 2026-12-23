@@ -1,0 +1,20 @@
+# Plan cases — deferred-gate-row-settled-by-a-clean-pass
+
+Inputs: only `brief.md` is in the bundle. There is no `notes.json`, no `sources/` and no `dependency-state.json`, so I could not check the thread-framing lens. The code claims below are grounded on `$PDCA_TARGET` at `3047b92` (the brief's `main @ 3047b92` resolves).
+
+**Dimensions I enumerated:**
+- **Ledger entry form:** FLAKY, FAILED (gating), or legacy unverifiable; an entry that could name two gates; an advisory twin of a row; an entry that is not a gate entry at all.
+- **Rows for that `check` this round:** none; one; several. Results seen: pass, pass with `flaky`, fail, unverifiable, pending, deferred, none, or no `result`. Stub rows (`gates.py:2075`) and close-disposition `none` rows (`gates.py:504-511`) carry different labels, so they fall under "no such row → shown".
+- **`check-gates.json` state:** at assembly; at the iterate; rewritten between the two; missing or unreadable.
+- **Ledger:** absent; empty; gate rows only; mixed; unreadable.
+- **Transition that reads ticks:** iterate-do; iterate-plan; settle re-assembly (`driver.py:251`); accept.
+- **Tick shape:** exact; edited; on another row; on an advisory twin.
+
+**The default rule is stated:** *"Fail-closed rule for anything not listed: the entry is shown as its own open row, and no tick retires an entry unless today's rules already do."* Almost every cell is named in **Cases**. The two below are left unsaid, and the default rule does not settle either of them.
+
+- NEEDS-HUMAN — **A gate re-run after assembly, before accept, is unsaid; the brief decides it only for the iterate.** The brief says: *"The gate was re-run between assembly and the iterate → hidden is decided from `check-gates.json` as it is at the iterate."* `pdca gates <id>` (`cli.py:1231-1275`) rewrites `check-gates.json` through `gates.run_gates` and does not re-assemble SUMMARY. Re-assembly happens only on the settled-round path (`driver.py:241-251`), and only when `pending` rows were owed. `flow.accept_blockers` (`flow.py:269-292`) adds the ledger-unreadable row and the settle blockers, nothing that reads a gate's current result. So the sequence is: an entry is hidden at assembly → a later `pdca gates` turns that gate red → nothing in §6 shows it → accept goes through. The "shown" default cannot apply, because the SUMMARY already exists and nothing re-decides it. The same gap exists today for a fresh FAILED row, so this may be "keep today's behaviour". The brief should say that by name, or add an accept-time leg. Otherwise Do invents one, or the Check reviewer raises it as a missed cell.
+- NEEDS-HUMAN — **Whether SUMMARY leaves any trace of a hidden entry is unsaid.** Leg (d) holds §6 byte-identical only *"with no ledger, or with a ledger holding no gate row"*. The Invariant says *"nothing a human has not cleared leaves the ledger"*, so a hidden entry is still pending. Yet the brief does not say whether §6 (or §5 or §9) shows a count or a note such as "N deferred gate row(s) not listed while their gate passes cleanly". It also does not say what §6 looks like when every ledger entry is hidden and there are no fresh rows. `assemble.py:602` is the only place the ledger reaches SUMMARY, so whatever Do picks is new rendering. A note line would be a second visible surface, and `test_signoff_verbatim.py` must stay green. Silence means a human cannot see that a red run is still recorded. The brief should pick one: "no trace, by the #642 ruling", or a named note with its exact wording.
+
+I found nothing else. For check-gates.json missing or unreadable at the iterate, `driver._retire_cleared_deferrals` (`driver.py:372-381`) already reads it through `assemble.collect_needs_human` (`assemble.py:395`) and swallows any failure. That matches the brief's "nothing breaks". Exact-versus-normalised matching of the `check` label, and malformed rows, both fall to the "shown" default. The other gate-row texts (`pending` at `assemble.py:430`, `unverifiable` at `:425`) are `no_verdict` and never deferred (`autoiterate.py:325`), except in ledgers written before #409, which the brief covers.
+
+<!-- pdca:leaf-complete -->
