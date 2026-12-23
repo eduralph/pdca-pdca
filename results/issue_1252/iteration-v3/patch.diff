@@ -1,0 +1,398 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index 5790e1f..5c8cb57 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -297,7 +297,9 @@ skips the full Check (no reviewer spent adjudicating a patch already stated to
+ be unverifiable) and parks at sign-off, **resumable**: install the dependency
+ and answer `iterate-do`. Refuted or unresolvable ⇒ the full Check runs
+ unchanged with the refutation recorded into §6 — a self-report can never skip
+-review on its own say-so. Wyrd's Act log shows the pattern in use: when one
++review on its own say-so. A line that names no dependency, or says `none` or
++`n/a`, declares nothing: it adds no §6 item and halts nothing.
++Wyrd's Act log shows the pattern in use: when one
+ security advisory in a dependency turned the base's `cargo deny` wall red for
+ every bundle at once, the planners and builders settled on one standing doctor
+ row id for it, so a bundle held on it names the same cause every time
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 831211b..4257742 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -15,7 +15,7 @@ from collections.abc import Callable
+ from pathlib import Path
+ from typing import NamedTuple
+ 
+-from . import brief, doctor, size_signal, state
++from . import brief, doctor, size_signal, split, state
+ from .config import Config
+ from .gates import PENDING, canonical_elements, pending_item
+ 
+@@ -1067,6 +1067,90 @@ def _table_header(lines: list[str], i: int) -> list[str]:
+             for c in lines[i].strip().strip("|").split("|")]
+ 
+ 
++# How a marker line names a dependency (#1252): in one of four forms right after the words
++# `external dependency`. The first is a separator, then a value; `_DEP_FORMS_RE` holds the rest.
++_DEP_WORDS_RE = re.compile(r"external dependency[*_`]*", re.IGNORECASE)
++_DEP_SEPARATOR_RE = re.compile(r"\s*[:—–-]+")
++_SPACED_DASH = r"\s+[—–-]+(?=\s|$)"
++_DEP_FORMS_RE = re.compile(rf"""
++      \s*\((?P<inside>[^)]*)                              # a parenthesis
++    | \s+(?P<ticks>`+)(?P<code>.*?)(?:(?P=ticks)|$)       # a code span
++    | \s+(?P<word>[^\s(]*[^\s(:])(?=\s*(?:\(|$)|{_SPACED_DASH})   # ONE bare word, not `word:`
++    """, re.VERBOSE)
++# No name at all: empty, `none` or `n/a`, with or without a final period.
++_NO_NAME_RE = re.compile(r"[\s*`]*(?:(?:none|n/a)[\s*`]*)?(?:\.[\s*`]*)?", re.IGNORECASE)
++# Emphasis is a pair of `*` or `_` runs around text, innermost pair first: the `_` in `n_one`
++# or `none_` is part of the name.
++_EMPHASIS_RE = re.compile(r"(.*)(?<![\w*])([*_]{1,3})(?=\S)(.*?\S)\2(?![\w*])")
++# The two kinds of Markdown heading (`_heading_at`): `# …`, where `#1234` is an issue reference,
++# and an underlined paragraph. A line of a paragraph starts with a word, maybe behind some
++# punctuation; a list item, quote, table row, HTML tag, link definition or rule does not.
++_ATX_HEADING_RE = re.compile(r" {0,3}#{1,6}(?:\s|$)")
++_PARAGRAPH_RE = re.compile(r"( {0,3})(?!\d+[.)](?:\s|$))(?:[^\w\s\[<>|]|_)*[^\W_]")
++_UNDERLINE_RE = re.compile(r"( {0,3})(?:=+|-+)\s*")
++
++
++def _heading_at(lines: list[tuple[str, bool]], at: int) -> bool:
++    """Whether a Markdown heading starts at ``lines[at]``, the first non-blank line below a
++    marker: ``# …``, or a paragraph with a row of ``=`` or ``-`` under it.
++
++    ``lines`` is the text below the marker as ``split._unfenced`` yields it, and fenced text is
++    no heading. (A commented-out heading needs no check: the line that opens the comment comes
++    first.) Underlined text is a heading only after a blank line; right below the marker it is
++    the rest of the marker's own paragraph, so it can be the value. A row of dashes further
++    left than the text is no underline: it ends the list item the text is in, and is a rule.
++    """
++    line, fenced = lines[at]
++    if fenced:
++        return False
++    if _ATX_HEADING_RE.match(line):
++        return True
++    text = _PARAGRAPH_RE.match(line)
++    if text and at > 0:
++        for line, fenced in lines[at + 1:]:
++            if fenced or not _PARAGRAPH_RE.match(line):
++                underline = _UNDERLINE_RE.fullmatch(line)
++                return bool(underline) and len(underline[1]) >= len(text[1])
++    return False
++
++
++def _value_may_follow(below: list[tuple[str, bool]]) -> bool:
++    """Whether the value of a marker that ends in its separator, or the proposed ``toml``
++    block, may stand ``below`` it: there is a next non-blank line, and it is neither a heading
++    nor another ``NEEDS-HUMAN`` line, whatever markup leads that one."""
++    for at, (line, _fenced) in enumerate(below):
++        if line.strip():
++            return not (re.match(r"[\W\d_]*needs-human", line, re.IGNORECASE)
++                        or _heading_at(below, at))
++    return False
++
++
++def _names_external_dep(line: str, below: list[tuple[str, bool]]) -> bool:
++    """Whether marker ``line`` names a dependency after any occurrence of the words (#1252).
++
++    ``below`` is the rest of build-notes, as ``split._unfenced`` yields it: the value of a
++    line that ends in its separator may stand there.
++    """
++    while pair := _EMPHASIS_RE.match(line):
++        line = pair[1] + pair[3] + line[pair.end():]
++    for words in _DEP_WORDS_RE.finditer(line):
++        rest = line[words.end():]
++        if separator := _DEP_SEPARATOR_RE.match(rest):
++            # The name is the value up to its first spaced dash; a dash that comes before any
++            # text (`: — protoc`) is still part of the separator.
++            parts = re.split(_SPACED_DASH, rest[separator.end():])
++            name = next((part for part in parts if re.search(r"[^\s*_`]", part)), None)
++            if name is None:
++                return _value_may_follow(below)
++        elif form := _DEP_FORMS_RE.match(rest):
++            name = form[form.lastgroup]
++        else:
++            continue
++        if not _NO_NAME_RE.fullmatch(name):
++            return True
++    return False
++
++
+ def _declared_external_deps(build_notes_text: str) -> list[str]:
+     """Builder-declared external dependencies (#250) → §6 items.
+ 
+@@ -1076,14 +1160,24 @@ def _declared_external_deps(build_notes_text: str) -> list[str]:
+     reach the human. The builder marks each with a line
+     ``NEEDS-HUMAN external dependency: <dep> — <what it blocks>`` (see agents/builder.md);
+     this lifts them into §6 deterministically, independent of the reviewer and the gate set.
+-    Match is bullet- and case-insensitive; the remainder after the marker becomes the item.
++    Case, a leading ``-`` or ``*`` bullet and emphasis do not matter; the remainder after the
++    marker becomes the item.
++
++    A marker line counts only when it NAMES a dependency (#1252). Right after some occurrence
++    of the words ``external dependency`` stands a separator and a value, a parenthesis, a code
++    span, or one bare word that ends the line or comes before a spaced dash or a ``(``.
++    ``none`` and ``n/a`` name nothing, and neither does prose, such as a sentence that wraps
++    just before the marker's words. A line that ends in its separator counts when its value
++    may stand on the next non-blank line: not when there is none, or it is a heading or
++    another ``NEEDS-HUMAN`` line. A line that can be read either way counts: a false item
++    costs the human one tick, a dropped declaration hides a gap.
+     """
+     items: list[str] = []
+     seen: set[str] = set()
+-    for line in build_notes_text.splitlines():
+-        s = line.strip().lstrip("-*").strip()
+-        low = s.lower()
+-        if low.startswith("needs-human") and "external dependency" in low:
++    lines = list(split._unfenced(build_notes_text))
++    for i, (line, _fenced) in enumerate(lines):
++        s = line.strip().lstrip("-*_ \t").strip()
++        if s.lower().startswith("needs-human") and _names_external_dep(line, lines[i + 1:]):
+             item = s[len("needs-human"):].lstrip(" —:-").strip()
+             if item and item.lower() not in seen:
+                 seen.add(item.lower())
+diff --git a/template/tests/test_dependency_marker_prose.py b/template/tests/test_dependency_marker_prose.py
+new file mode 100644
+index 0000000..1b689ef
+--- /dev/null
++++ b/template/tests/test_dependency_marker_prose.py
+@@ -0,0 +1,243 @@
++"""A build-notes line declares an external dependency only when it names one (#1252).
++
++`assemble._declared_external_deps` took every line that starts `NEEDS-HUMAN` and holds the
++words "external dependency" anywhere. So a sentence that wraps just before them ("…there is
++no" / "NEEDS-HUMAN external dependency.") became an open §6 item, and so did `…: none`. The
++Do-exit halt reads the same parser (`dependency_halt.declared_dependencies`) and saw the same
++false declarations.
++
++A line is now an item only when a name stands right after the words: a separator and a value,
++a parenthesis, a code span, or one bare word. The tests hold both directions: prose and "none"
++declare nothing, and a dependency that is named is never dropped. The second matters more: a
++false item costs the human one tick, a dropped declaration hides a gap.
++"""
++
++from __future__ import annotations
++
++import shutil
++import tempfile
++import unittest
++from pathlib import Path
++
++from pdca_harness import assemble, dependency_halt, gates, signoff
++from pdca_harness.config import Config, LeafConfig
++
++M = "NEEDS-HUMAN external dependency"
++DECLARED = f"{M}: protoc — cannot compile the stubs"
++
++# Not an item: nothing but prose after the words.
++PROSE = [
++    f"{M}.",
++    f"**{M}.**",
++    M,
++    f"{M}. The off-Check run needs a cluster.",
++    f"{M}** here. The code encodes that routing.",
++    f"{M} remains: `cargo-machete` was the only tool gap.",
++    "NEEDS-HUMAN item by design. No external dependency was missing: `python3.13` was.",
++]
++
++# Not an item: the name says there is none.
++NONE = [
++    f"{M}: none",
++    f"{M}: None.",
++    f"{M} — none",
++    f"{M}: n/a",
++    f"{M}: none — every tool was present",
++    f"{M} (none)",
++    f"{M} none",
++    # Emphasis and whitespace of any kind around the name do not make it one.
++    f"**{M}:** none",
++    f"_{M}: none_",
++    f"{M}: `none`.",
++    f"{M} (\tNONE.\t)",
++    f"{M}: none —",  # wrapped right after the dash
++]
++
++# The line ends in its separator: an item only if the value may stand below it.
++EMPTY = [f"{M}:", f"**{M}:**", f"{M} —"]
++
++NOTHING_BELOW = {
++    "last line": "",
++    "blank lines only": "\n   \n",
++    "another marker": "NEEDS-HUMAN item by design.\n",
++    "a bulleted, bold marker": "\n- **NEEDS-HUMAN** something else\n",
++    "a heading": "## Next section\n",
++    "a heading without text": "\n##\n",
++    "an underlined heading": "\nNext section\n------------\n",
++    "an underlined heading with a dash in it": "\nStep 2 — verify\n---------------\n",
++    "a heading with an indented underline": "\nNext section\n   ------------\n",
++    "a heading underlined with =": "\nStep 2 — verify\n===\n",
++    "an underlined heading of two lines": "\nWhat the next section\nis about\n---\n",
++}
++
++VALUE_BELOW = {
++    "the value": "protoc — cannot compile the stubs\n",
++    "the value after a blank line": "\nprotoc — cannot compile the stubs\n\n---\n",
++    "the proposed block": '\n```toml\n[[doctor.checks]]\nid = "protoc"\n```\n',
++    "an issue reference": "#1234 blocks the stubs\n",
++    "indented code": "\n    # apt install protobuf-compiler\n",
++    # Text right below the marker is the marker's own paragraph, so it is no other heading.
++    "the value above a rule": "protoc — cannot compile the stubs\n---\n",
++    "a bare name above a rule": "protoc\n---\n",
++    "a list above a rule": "\n- protoc\n---\n",
++    "the value above a YAML block": "\nprotoc, configured by\n```yaml\n---\n",
++    "a commented-out heading": "\n<!--\n## Next section\n-->\nprotoc — missing\n",
++}
++
++# An item: (line, the dependency it names).
++NAMED = [
++    (DECLARED, "protoc"),
++    (f"- {DECLARED}", "protoc"),
++    (f"* {DECLARED}", "protoc"),
++    (DECLARED.lower(), "protoc"),
++    (DECLARED.upper(), "PROTOC"),
++    (f"{M}: protoc", "protoc"),
++    (f"**{M}:** qemu — no image to boot", "qemu"),
++    (f"{M} — protoc (not installed)", "protoc"),
++    ("NEEDS-HUMAN — external dependency — protoc", "protoc"),
++    (f"{M} -- protoc", "protoc"),
++    (f"{M} (protoc): no compiler", "protoc"),
++    (f"{M} (protoc)", "protoc"),
++    (f"{M} (protoc) blocks the stubs", "protoc"),
++    (f"{M} `protoc` — no compiler", "protoc"),
++    (f"{M} protoc", "protoc"),
++    (f"{M} protoc — not installed", "protoc"),
++    (f"{M} protoc (not installed)", "protoc"),
++    (f"{M}. A real external dependency: protoc — missing", "protoc"),
++    (f"{M}: none of the runners has KVM — the VM test is skipped", "KVM"),
++    (f"{M} **protoc** — no compiler", "protoc"),
++    (f"{M} ``protoc`` — no compiler", "protoc"),
++    # A `_` that is part of a name is not emphasis: none of these says `none`.
++    (f"{M}: n_one — needed for verification", "n_one"),
++    (f"{M} (n_one)", "n_one"),
++    (f"{M} `n_one`", "n_one"),
++    (f"{M} n_one", "n_one"),
++    (f"{M}: none_ — needed for verification", "none_"),
++    # Only a BARE word that ends in a colon is prose (`remains: …`).
++    (f"{M} (sdk:)", "sdk:"),
++    (f"{M} `sdk:`", "sdk:"),
++    # The parenthesis or code span may wrap and close on the next line.
++    (f"{M} (the protoc", "protoc"),
++    (f"{M} `protoc 3.21", "protoc"),
++]
++
++
++def _stub_config(root: Path) -> Config:
++    return Config(
++        root=root,
++        bundle_root=root / "results",
++        process_dir=root / "process",
++        templates_dir=root / "templates",
++        default_branch="main",
++        tracker_system="github",
++        tracker_url="",
++        issue_id_example="#1",
++        builder=LeafConfig(mode="stub", family="claude"),
++        reviewer=LeafConfig(mode="stub", family="codex"),
++    )
++
++
++class NotAnItem(unittest.TestCase):
++    """A line that names no dependency declares nothing, to either reader."""
++
++    def _assert_declares_nothing(self, notes: str) -> None:
++        self.assertEqual(assemble._declared_external_deps(notes), [])
++        self.assertEqual(dependency_halt.declared_dependencies(notes), [])
++
++    def test_prose_after_the_words(self) -> None:
++        for line in PROSE:
++            with self.subTest(line=line):
++                self._assert_declares_nothing(f"The build is done. There is no\n{line}\n")
++
++    def test_a_name_that_says_none(self) -> None:
++        for line in NONE:
++            with self.subTest(line=line):
++                self._assert_declares_nothing(f"{line}\n")
++
++    def test_a_separator_with_nothing_below(self) -> None:
++        for line in EMPTY:
++            for what, below in NOTHING_BELOW.items():
++                with self.subTest(line=line, below=what):
++                    self._assert_declares_nothing(f"Notes.\n{line}\n{below}")
++
++
++class StillAnItem(unittest.TestCase):
++    """A dependency that is named is never dropped, by either reader."""
++
++    def _assert_declares(self, notes: str, dependency: str) -> None:
++        for found in (assemble._declared_external_deps(notes),
++                      dependency_halt.declared_dependencies(notes)):
++            self.assertEqual(len(found), 1, found)
++            # `assertIn`: how the name is cut out of the line is not this test's business.
++            self.assertIn(dependency, found[0])
++
++    def _assert_waits_for_its_value(self, notes: str) -> None:
++        """An item with today's text and no name: that is not read from the next line."""
++        self.assertEqual(assemble._declared_external_deps(notes), ["external dependency:"])
++        self.assertEqual(dependency_halt.declared_dependencies(notes), [])
++
++    def test_a_named_dependency(self) -> None:
++        for line, dependency in NAMED:
++            with self.subTest(line=line):
++                self._assert_declares(f"Rationale.\n{line}\n", dependency)
++
++    def test_a_bulleted_bold_marker(self) -> None:
++        # Not read at all before #1252: a bullet in front of `**`, or `__`, hid the marker.
++        for line in (f"- **{M}:** qemu — no image to boot",
++                     f"* **{M}: qemu** — no image to boot",
++                     f"__{M}:__ qemu — no image to boot"):
++            with self.subTest(line=line):
++                self._assert_declares(f"{line}\n", "qemu")
++
++    def test_a_separator_with_the_value_below(self) -> None:
++        for what, below in VALUE_BELOW.items():
++            with self.subTest(below=what):
++                self._assert_waits_for_its_value(f"{M}:\n{below}")
++
++    def test_a_row_of_dashes_further_left_than_the_text_is_a_rule(self) -> None:
++        # It ends the list item the text is in, so that text can be the value.
++        self._assert_waits_for_its_value(
++            f"- {M}:\n\n  protoc — cannot compile the stubs\n---\n")
++        notes = f"- {M}:\n\n  Next section\n  ------------\n"
++        self.assertEqual(assemble._declared_external_deps(notes), [])
++
++    def test_a_comment_in_the_markers_own_code_fence_is_no_heading(self) -> None:
++        self._assert_waits_for_its_value(
++            f"```toml\n{M}:\n# protoc is not installed here\n[[doctor.checks]]\n```\n")
++        # Closed before the marker, the fence says nothing about the lines below it.
++        notes = f"```toml\n[[doctor.checks]]\n```\n{M}:\n# Next section\n"
++        self.assertEqual(assemble._declared_external_deps(notes), [])
++
++
++class Section6(unittest.TestCase):
++    """Through `assemble_summary`, §6 lists the declared dependency and nothing else."""
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.cfg = _stub_config(self.tmp)
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    def test_only_the_declaration_reaches_section6(self) -> None:
++        # Every gate passes and the review is clean, so §6 is fed by build-notes.md alone.
++        d = self.cfg.bundle("PROSE")
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text("- **Slug:** prose\n", encoding="utf-8")
++        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
++        # Each empty marker stands before another marker, and one more is the last line.
++        (d / "build-notes.md").write_text(
++            "\n".join(["The build is done. There is no", *PROSE, *NONE, *EMPTY, DECLARED,
++                       EMPTY[0]]) + "\n", encoding="utf-8")
++        self.cfg.gates_checks = [{"id": "C4", "tier": "C4", "label": "verify",
++                                  "scope": "bundle", "gating": True, "cmd": "true"}]
++        gates.run_gates(d, self.cfg)
++        (d / "check-review.md").write_text("All advisory items PASS.\n", encoding="utf-8")
++
++        assemble.assemble_summary(d, self.cfg)
++        self.assertEqual(signoff.open_needs_human(d / "SUMMARY.md"),
++                         ["- [ ] external dependency: protoc — cannot compile the stubs"])
++
++
++if __name__ == "__main__":
++    unittest.main()

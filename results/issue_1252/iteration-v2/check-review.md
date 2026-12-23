@@ -1,0 +1,25 @@
+Review of the fix that keeps prose, “none,” and empty markers without a continuation out of §6 and Do-exit while preserving real dependency declarations.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines which inputs should reach both consumers, the §6 outcome, and the tolerated ambiguity (`brief.md:5`, `brief.md:19`, `brief.md:50`). |
+| C2 Reproduction (red pre-fix) | PASS | With the fix stashed, the new tests failed on the false prose and “none” declarations and on the extra §6 rows (`template/tests/test_dependency_marker_prose.py:130`, `template/tests/test_dependency_marker_prose.py:196`). |
+| C3 Change | PASS | The patch stays within declaration recognition, regression coverage, and the corresponding Do guide clarification (`template/src/pdca_harness/assemble.py:1136`, `docs/04-do.md:300`). |
+| C4 Verification (red→green) | PASS | The independent replay matched the frozen gate’s 49 pre-fix failures, then passed all 8 new tests and the 88 existing tests in the three named suites (`gate-logs/C4-verify.log:14`, `gate-logs/C4-verify.log:930`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Preserve literal names such as `n_one`, reject whitespace-padded `none`, and reject empty markers before unambiguous Setext headings — local production probes showed a hidden dependency and two ways to open a spurious §6 item (`template/src/pdca_harness/assemble.py:1124`, `template/src/pdca_harness/assemble.py:1130`, `template/src/pdca_harness/assemble.py:1101`). |
+| T1 Structure | PASS | §6 and Do-exit still share the same deterministic declaration decision (`template/src/pdca_harness/assemble.py:441`, `template/src/pdca_harness/dependency_halt.py:87`). |
+| T2 Shape | PASS | Docs lint, the 80-page site render and link audit, and the remaining docs CI checks passed locally, consistent with the two frozen docs logs (`gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | Local offline discovery completed 4,191 tests with 35 skips and no failures. The frozen run completed 4,191 with 5 skips and passed the root render/update tests, whose local replay exited 77 because Python lacked Copier and the snapshot lacked release tags (`gate-logs/T3-suite.log:77`, `gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3894`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and the substantive audit runs at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm prior-art coverage for the changed Do guide and new test path — Plan records a path-based merged and closed/rejected review for the parser and halt, while the supplied one-commit snapshot cannot establish coverage of the other files (`brief.md:57`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Confirm the accepted treatment of ambiguous markers is suitable for sign-off after the parser preserves legitimate names — missed declarations hide verification gaps and false declarations add open §6 items (`brief.md:50`, `docs/04-do.md:289`). |
+
+Production probes on the restored patch
+
+- `NEEDS-HUMAN external dependency: n_one — needed for verification` and the code-span form containing `n_one` each returned `[]` from both declaration readers. The colon form also yielded no open §6 item through `assemble_summary`. Stripping internal underscores turns the literal name into the sentinel `none` (`template/src/pdca_harness/assemble.py:1124`, `template/src/pdca_harness/dependency_halt.py:87`).
+- With literal tabs on both sides of `NONE.` inside the parentheses, `NEEDS-HUMAN external dependency (\tNONE.\t)` reached both declaration readers and produced an open §6 item. The normalization leaves the tabs in the candidate (`template/src/pdca_harness/assemble.py:1130`).
+- For `NEEDS-HUMAN external dependency:\n\nStep 2 — verify\n---------------`, the site’s Markdown parser identified a level-two heading and `assemble_summary` still emitted `- [ ] external dependency:`. The blank line separates the marker from the heading. The regression tests cover a dash in a title underlined with `=` and a dependency value above a rule, leaving the hyphen-underlined heading after a blank line uncovered (`template/src/pdca_harness/assemble.py:1101`, `template/tests/test_dependency_marker_prose.py:56`).
+
+The C5 import scanner’s frozen output identifies one added test that imports the production package. A local AST check confirmed the imports, and the red/green replay exercised both declaration readers and assembly (`gate-logs/C5-prod-path.log:10`, `template/tests/test_dependency_marker_prose.py:22`, `template/tests/test_dependency_marker_prose.py:211`). The prior-round `sdk:` declarations and the `#1234` continuation passed the direct production replay. Plan records that the rejected #642 attempt required explanatory text after the dash separator. The dash-separated name without explanation returned `protoc` locally (`brief.md:57`, `template/tests/test_dependency_marker_prose.py:87`).
+
+<!-- pdca:leaf-complete -->
