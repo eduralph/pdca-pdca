@@ -1,0 +1,19 @@
+Review #1006: prevent confined Claude Check leaves from inheriting operator `allowRead` exceptions that overlap either channel of the harness’s read-deny policy.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines the seed-level boundary for both Check spawn sites, including what must be dropped, what must still be carried, and what must appear on stderr (`brief.md:9`, `docs/05-check.md:1101`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, the production seed carried the forbidden exceptions in all 52 relevant subtests, 26 per spawn site. The safe-allow and wildcard-coverage controls passed (`template/tests/test_operator_allow_read_carry.py:115`, `review-red.log:1002`). |
+| C3 Change | PASS | The change stays within the shared Claude seed’s operator-exception decision, its regression coverage, and the user-facing policy description (`template/src/pdca_harness/leaf_confine.py:880`, `docs/05-check.md:1101`). |
+| C4 Verification (red→green) | PASS | After restoring the patch, all seven new tests and the existing operator-deny regression passed locally. The frozen gate also records seven executed tests on each leg and 52 pre-fix assertion failures (`template/tests/test_driver_slice.py:2446`, `review-green.log:11`, `gate-logs/C4-verify.log:955`). |
+| C5 Causal adequacy | PASS | The shared comparison covers the missing deny channel. The production-seed tests distinguish a general policy fix from a one-path fix and cover line breaks, resolved rule paths, and an allow clear of both channels (`template/src/pdca_harness/leaf_confine.py:861`, `template/tests/test_operator_allow_read_carry.py:125`, `gate-logs/C5-prod-path.log:10`). |
+| T1 Structure | PASS | The policy decision lives with the existing confinement code, and the new regression is discovered by the repository’s offline test suite with its production imports resolving from the target source tree (`template/src/pdca_harness/leaf_confine.py:843`, `template/tests/test_operator_allow_read_carry.py:27`). |
+| T2 Shape | PASS | Local docs lint, the 80-page render and internal-link audit, and the base workflow’s relative-link and ADR checks passed. Both frozen docs gates agree on lint and rendering (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:16`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | The local targeted run reported OK for 116 tests with six skips. The frozen gate records 62 root tests, including update compatibility, and 4,190 offline driver tests with five skips (`gate-logs/T3-suite.log:74`, `gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3894`). |
+| T4 Contribution | N/A | Contribution artifacts are drafted after Check. The gate deferred by design and runs the substantive audit at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the affected-path prior-art search is complete before sign-off — Plan records a merged and closed-PR search for the policy code, but the supplied single-commit target and bundle cannot establish full merged and rejected-PR coverage for the changed paths (`brief.md:37`, `docs/05-check.md:1218`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the observed seed behavior is sufficient for sign-off — both real spawn paths produced the expected policy in the offline test, which observes the JSON at CLI launch without exercising live vendor enforcement (`template/tests/test_operator_allow_read_carry.py:74`, `docs/05-check.md:1101`). |
+
+The disposable target matched the supplied patch and was restored after the red leg. Full render/update-compatibility results come from the frozen runtime log because the target lacks the release tags required by that suite (`tests/test_update_compat.py:243`). The targeted local run skipped cases requiring `bashwalker` and opt-in live Claude cases.
+
+<!-- pdca:leaf-complete -->

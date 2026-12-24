@@ -1,0 +1,17 @@
+Fix false external-dependency rows in §6 and false declarations at Do exit while preserving named dependencies and intentional empty markers.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines which single-line declarations count, sets the expected results for both readers and §6, and explicitly preserves empty markers (`brief.md:5`, `brief.md:19`, `brief.md:27`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production patch stashed, the new test reproduced false rows for prose and `none`, including at the §6 entry point, with 25 assertion failures (`template/tests/test_dependency_marker_prose.py:147`, `template/tests/test_dependency_marker_prose.py:202`, `gate-logs/C4-verify.log:479`). |
+| C3 Change | PASS | The change stays within the approved single-line scope, including the widened prefix, and leaves Do-exit name extraction in its existing caller (`template/src/pdca_harness/assemble.py:1129`, `template/src/pdca_harness/dependency_halt.py:87`). |
+| C4 Verification (red→green) | PASS | On the supplied target, stashing the production change yielded 25 assertion failures and restoring it passed all seven tests, matching the frozen C4 run (`template/tests/test_dependency_marker_prose.py:202`, `gate-logs/C4-verify.log:480`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Preserve literal names in the code-span form. I ran both readers with `` NEEDS-HUMAN external dependency `external dependency scanner CLI` `` and both returned `[]`, hiding a valid declaration from §6 and Do exit (`brief.md:23`, `template/src/pdca_harness/assemble.py:1092`, `template/src/pdca_harness/dependency_halt.py:87`). |
+| T1 Structure | PASS | Both consumers still share one deterministic classification, with no neighboring-line lookup or runtime capability guard (`template/src/pdca_harness/assemble.py:441`, `template/src/pdca_harness/assemble.py:1129`, `template/src/pdca_harness/dependency_halt.py:87`). |
+| T2 Shape | PASS | The Do guide explains the prose and placeholder rule. Local lint, the 80-page render and internal-link audit, and the remaining docs CI checkers passed, consistent with both frozen docs logs (`docs/04-do.md:300`, `gate-logs/T2-docs.log:16`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | The production import scan and all 95 focused tests passed locally. The frozen T3 log shows 62 root tests passed, including prior-release updates, and 4,190 driver tests ran with five skips. The target copy has no release tags for an equivalent local T3 run (`template/tests/test_dependency_marker_prose.py:21`, `gate-logs/C5-prod-path.log:10`, `gate-logs/T3-suite.log:77`, `gate-logs/T3-suite.log:3894`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The gate deferred the audit and runs it at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Decide whether the brief's affected-path search is sufficient for sign-off. It records merged, closed and rejected work, while the local path query found only the synthetic base commit and the supplied copy has no remote (`brief.md:61`, `template/agents/reviewer.md.jinja:156`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether operators can accept the remaining §6 review cost of retaining empty and ambiguous markers to make omissions less likely (`brief.md:27`, `brief.md:54`, `brief.md:56`). |
+
+<!-- pdca:leaf-complete -->

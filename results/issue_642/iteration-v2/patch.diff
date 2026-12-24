@@ -1,0 +1,1216 @@
+diff --git a/docs/07-crosscutting.md b/docs/07-crosscutting.md
+index 27f8763..fe8ac8e 100644
+--- a/docs/07-crosscutting.md
++++ b/docs/07-crosscutting.md
+@@ -502,6 +502,21 @@ advisory reviewer from a different vendor than the builder (under
+ every Check makes that choice again, and §6 shows the note only for a round
+ that wrote it.
+ 
++A deferred finding comes back into §6 word for word, with two exceptions.
++**A gate that has passed since isn't asked about again.** A deferred row saying
++that a gate failed, needed a second run to pass (`FLAKY`), or couldn't run is
++left out of §6 while this round's `check-gates.json` has a row for exactly that
++check and every such row is a clean pass. It stays in the ledger, so it's back
++as soon as a round finds that gate anything but clean. **One question asked in
++several wordings is one row.** A reviewer rarely words its verdict on a cell the
++same way twice, so deferred findings that open with the same 5/5/1 label
++(`T5 Judgment — …`) are a single `- [ ]` row, together with the HUMAN findings
++this round raised under that label. The row opens with the first wording, then
++says `raised N×` and quotes every other wording in full: this round's first,
++then the ledger's, oldest first. A finding under eight words keeps its own row.
++So does this round's IMPL item, `Validation` row or no-verdict row under that
++label, which is why a tick on one of those never clears a deferred question.
++
+ The ledger is only emptied by you. If you tick a deferred finding in §6 and
+ then choose `iterate-do` or `iterate-plan` for some other reason, that entry
+ leaves the ledger before the attempt is archived; an entry you left unticked
+@@ -516,6 +531,14 @@ checkbox a reviewer quoted in §5 is not yours, for a tick here or for an
+ accept. If the ledger file exists but can't be read, §6 says so as its own
+ `- [ ]` item, and an accept is refused until you clear it.
+ 
++A tick on a grouped row clears **every** wording it quotes, even where two
++rounds or two reviewers raised different concerns under one label. If you don't
++mean all of them, leave the row open. You can add a note to a grouped row you
++tick, but keep its `raised N×`: without it the driver reads the line as one
++finding, not as the group. And if §6 has two rows with the same words — this
++round's IMPL item and a deferred finding — tick both: one tick doesn't say which
++of them you meant, so it doesn't clear the deferred one.
++
+ **Exactly two things stop the loop while there's still implementation work:**
+ 
+ - **The size backstop** — the early stop. At Check the driver measures what the
+diff --git a/template/src/pdca_harness/assemble.py b/template/src/pdca_harness/assemble.py
+index 831211b..a23d3aa 100644
+--- a/template/src/pdca_harness/assemble.py
++++ b/template/src/pdca_harness/assemble.py
+@@ -15,9 +15,9 @@ from collections.abc import Callable
+ from pathlib import Path
+ from typing import NamedTuple
+ 
+-from . import brief, doctor, size_signal, state
++from . import brief, doctor, signoff, size_signal, state
+ from .config import Config
+-from .gates import PENDING, canonical_elements, pending_item
++from .gates import PENDING, _gates_record, canonical_elements, pending_item
+ 
+ # The two kinds of §6 item (issue #264).
+ #   IMPL  — an implementation defect the BUILDER can fix by iterating Do.
+@@ -432,7 +432,8 @@ def collect_needs_human(d: Path, cfg: Config) -> list[NeedsHumanItem]:
+     # `pass` + `flaky`: it counts as the pass it recorded, but the red sample is not
+     # dropped — the human acknowledges it. HUMAN whatever its element, because a rebuild
+     # cannot fix an intermittent environment; NOT no_verdict, because both samples are
+-    # verdicts on this round's tree, so auto-iterate may defer it (#409).
++    # verdicts on this round's tree, so auto-iterate may defer it (#409). Deferred, it is
++    # asked again only until that gate passes cleanly in a later round (#642, `section6`).
+     items += [NeedsHumanItem(t, HUMAN) for t in _flaky_items(gates_json)]
+     items += _failed_gating_items(gates_json)
+     build_notes = d / "build-notes.md"
+@@ -523,7 +524,8 @@ def plan_advisory_cleared(d: Path) -> set[str]:
+     return {_norm_text(t) for t in _read_plan_advisory_cleared(d)}
+ 
+ 
+-def carry_plan_advisory_ticks(d: Path, summary_path: Path) -> list[str]:
++def carry_plan_advisory_ticks(d: Path, summary_path: Path,
++                              grouped: frozenset[str]) -> list[str]:
+     """Record the plan-advisory findings the human ticked in ``summary_path``'s §6 (#603).
+ 
+     Called at an iterate-do, before ``driver._archive_iteration`` moves the SUMMARY away:
+@@ -532,14 +534,18 @@ def carry_plan_advisory_ticks(d: Path, summary_path: Path) -> list[str]:
+ 
+     Only a positive tick counts, read with ``signoff.cleared_needs_human`` (strict: the §6
+     ``assemble`` wrote, never a block a leaf quoted into §5). A tick must equal a plan
+-    finding's text exactly; an edited row clears nothing. A text that also still stands as
+-    an open row (the same text raised by another source) is not recorded: fail closed.
++    finding's text exactly; an edited row clears nothing. A finding §6 shows inside a grouped
++    row (:func:`section6`) has no row of its own to equal, so ``grouped`` names every finding
++    of the ticked grouped rows (``autoiterate.grouped_ticks``): the tick cleared this finding
++    with the rest of its row (#642). A text that also still stands as an open row (the same
++    text raised by another source) is not recorded: fail closed.
+     The record accumulates, so a finding stays cleared across every later iterate-do until
+     the plan-advisory evidence is replaced. Returns the full record.
+     """
+-    from . import autoiterate, signoff
++    from . import autoiterate
+ 
+     ticked = {autoiterate._row_text(line) for line in signoff.cleared_needs_human(summary_path)}
++    ticked |= grouped
+     still_open = {autoiterate._row_text(line) for line in signoff.open_needs_human(summary_path)}
+     record = _read_plan_advisory_cleared(d)
+     seen = {_norm_text(t) for t in record}
+@@ -596,10 +602,9 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     # declared dependency with no registered doctor row (#263) — all become `- [ ]` items
+     # the C6 guard makes the human clear before accept. `collect_needs_human` is the single
+     # source (it also tags each item IMPL/HUMAN for the auto-iterate decision, #264).
+-    needs_human = [it.text for it in collect_needs_human(d, cfg)]
+     # …plus every HUMAN finding an auto-iterate round deferred (#409), which lives only in
+-    # the ledger once its round's SUMMARY is archived.
+-    needs_human += _deferred_needs_human(d, needs_human)
++    # the ledger once its round's SUMMARY is archived (`section6`).
++    needs_human = [row.text for row in section6(d, collect_needs_human(d, cfg)).rows]
+ 
+     advisory_block = "\n".join(
+         f"\n### Advisory — {p.stem.removeprefix('check-advisory-')}\n\n{t.strip()}"
+@@ -668,17 +673,111 @@ def assemble_summary(d: Path, cfg: Config) -> None:
+     (d / "SUMMARY.md").write_text(out, encoding="utf-8")
+ 
+ 
+-def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
+-    """The deferred-findings ledger's entries not already among this Check's §6 items (#409).
++# What assembly writes after a gate row's exact `check`. One spelling for the three writers
++# (`_flaky_items`, `_failed_gating_items`, `_unverifiable_items`) and for `_gate_rows_of`,
++# which recognises a deferred copy of such a row.
++_FLAKY_FORM = " FLAKY — "
++_FAILED_FORM = " FAILED (gating) — "
++_UNVERIFIABLE_FORM = " unverifiable — "
++_GATE_ROW_FORMS = (_FLAKY_FORM, _FAILED_FORM, _UNVERIFIABLE_FORM)
++
++# A finding shorter than this many words, label included, is never grouped. Act counts a
++# recurring §6 signal by a row's first eight words (`act._norm`), and a grouped row opens with
++# its first wording: from eight words on, the row keeps the key that wording had on its own.
++_GROUP_MIN_WORDS = 8
+ 
+-    Deduplicated on the normalised text, so a finding the reviewer raised again this round
+-    renders once. Never deduplicated fuzzily: a near-twin of a fresh finding is a different
+-    finding until the human says otherwise, and hiding it behind its neighbour would drop it.
+-    The normalisation is ``autoiterate._norm``, the one ``retire_cleared`` rebuilds this list
+-    with — were the two to differ, a re-raised finding would render twice, and a tick on it
+-    would match two rows and retire nothing.
+ 
+-    A ledger that exists but cannot be read becomes one fixed §6 row
++class Section6Row(NamedTuple):
++    """One §6 row as assembly renders it, and what it stands for (#642)."""
++
++    text: str
++    # Every finding the row shows, as normalised text, in the order shown: one, or for a
++    # grouped row each of its wordings.
++    findings: tuple[str, ...]
++    # The findings among them a tick on the row retires from the deferred ledger. Empty when
++    # the row is this round's own and nothing else.
++    entries: frozenset[str] = frozenset()
++
++    @property
++    def grouped(self) -> bool:
++        """Does the row show several wordings of one question (:func:`_grouped_row`)?"""
++        return len(self.findings) > 1
++
++    @property
++    def raised(self) -> str:
++        """How a grouped row states its number of wordings. An edited line is read as this row
++        only while the count is still in it (``autoiterate._read_ticks``)."""
++        return f"(raised {len(self.findings)}×"
++
++
++class Section6(NamedTuple):
++    """§6 as this round renders it, with the ledger it was read from (#642)."""
++
++    rows: list[Section6Row]
++    ledger: list[str]     # as read, oldest first; empty when it is absent or unreadable
++
++
++def _gate_rows_of(text: str, gate_rows: list[dict]) -> list[dict]:
++    """The rows of this round's matrix that ``text`` is a §6 gate row of: it opens with the
++    row's exact ``check`` and one of :data:`_GATE_ROW_FORMS`. ``check`` is not unique — two
++    gates may share a tier and a label — so there can be several."""
++    return [r for r in gate_rows
++            if text.startswith(tuple(r["check"] + form for form in _GATE_ROW_FORMS))]
++
++
++def _group_label(text: str, gate_rows: list[dict]) -> str:
++    """The canonical 5/5/1 label ``text`` is grouped under, or ``""`` when it stays its own
++    row: it does not open with a label and `` — ``, it is under :data:`_GROUP_MIN_WORDS`
++    words, or it is a gate's row, whose ``check`` may itself open with a label."""
++    key = _norm_text(text)
++    if len(key.split()) < _GROUP_MIN_WORDS or _gate_rows_of(text, gate_rows):
++        return ""
++    return next((label for label in _CANONICAL_LABELS if key.startswith(f"{label} — ")), "")
++
++
++def _grouped_row(members: list[Section6Row]) -> Section6Row:
++    """One row for ``members``, the rows of one question: it opens exactly as the first one,
++    then gives the count, then every other wording in full, each once. Only a line break is
++    replaced, by a space, so the row stays one physical line."""
++    wordings: dict[str, str] = {}
++    for member in members:
++        wordings.setdefault(member.findings[0],
++                            signoff._LINE_BREAKS_RE.sub(" ", member.text))
++    row = Section6Row("", tuple(wordings), frozenset().union(*(m.entries for m in members)))
++    first, *others = wordings.values()
++    also = "; ".join(f'"{wording}"' for wording in others)
++    return row._replace(text=f"{first} {row.raised}; also: {also})")
++
++
++def section6(d: Path, fresh: list[NeedsHumanItem]) -> Section6:
++    """This round's §6 items (``fresh``, from :func:`collect_needs_human`) and the deferred
++    ledger's entries (#409), read together into the rows §6 shows (#642).
++
++    The ONE reading of the ledger: :func:`assemble_summary` renders these rows, and
++    ``autoiterate`` maps the human's ticks back through the same rows. Two readings is what
++    #335 was. An entry is shown as its own open row, after this round's, oldest first and with
++    its text unchanged. The exceptions, and there are no others:
++
++    * **A settled gate row is not shown.** This round's ``check-gates.json`` has a row with
++      the entry's exact ``check``, and every such row is a ``pass`` that is not ``flaky``. The
++      entry stays in the ledger, so it shows again if that gate is not clean in a later round.
++    * **An entry with the same text as a deferrable row of this round** (normalised,
++      ``autoiterate.deferrable``) is that row: shown once, and a tick on the row retires it.
++      An IMPL or STANDING row with that text is another question — work for the builder, the
++      row every Check raises — so the entry keeps its own row beside it, and a tick on the
++      other row cannot clear it.
++    * **An entry with the same text as a ``no_verdict`` row of this round** is a copy an older
++      harness deferred of a sentence the harness writes about the Check's own run, such as a
++      gate that still cannot run. Shown once, as this round's row; a tick there leaves the
++      entry in the ledger, for a round that no longer raises it.
++    * **A plan-advisory finding the human cleared** (#603) is not brought back by its copy.
++    * **Entries of one 5/5/1 label** (:func:`_group_label`) are one row, together with this
++      round's deferrable rows of that label: this round's wordings first, then the ledger's,
++      oldest first (:func:`_grouped_row`). Grouped by the label of a fixed table, never by
++      similar text — a near-twin of a finding is a different finding until the human says
++      otherwise — and every wording is in the row, since a tick on it clears them all.
++
++    A ledger that exists but cannot be read adds one fixed row
+     (``autoiterate.UNREADABLE_LEDGER_ITEM``), which blocks accept until the human clears it.
+     Local import: ``autoiterate`` imports this module at its top level.
+     """
+@@ -687,17 +786,48 @@ def _deferred_needs_human(d: Path, fresh: list[str]) -> list[str]:
+     try:
+         ledger = autoiterate.deferred(d)
+     except autoiterate.DeferredLedgerUnreadable:
+-        return [autoiterate.UNREADABLE_LEDGER_ITEM]
+-    # A plan-advisory finding the human cleared (#603) is not brought back by its ledger copy
+-    # either: plan findings are HUMAN, so an auto-iterate round may have deferred one.
+-    seen = {autoiterate._norm(t) for t in fresh} | plan_advisory_cleared(d)
+-    out: list[str] = []
++        texts = [*(it.text for it in fresh), autoiterate.UNREADABLE_LEDGER_ITEM]
++        return Section6([Section6Row(text, (_norm_text(text),)) for text in texts], [])
++    gate_rows = (_gates_record(d) or {}).get("rows") or []
++
++    def settled(text: str) -> bool:
++        rows = _gate_rows_of(text, gate_rows)
++        return bool(rows) and all(r.get("result") == "pass" and not r.get("flaky") for r in rows)
++
++    entries: dict[str, str] = {}      # normalised → as written, each text once, oldest first
+     for text in ledger:
+-        key = autoiterate._norm(text)
+-        if key and key not in seen:
+-            seen.add(key)
+-            out.append(text)
+-    return out
++        if _norm_text(text) and not settled(text):
++            entries.setdefault(_norm_text(text), text)
++
++    # Every finding as a row of its own, beside the label it may be grouped under. Of this
++    # round's, only a deferrable one has a label, and only its row can stand for an entry.
++    found: list[tuple[str, Section6Row]] = []
++    shown = plan_advisory_cleared(d)      # the entries that need no row of their own
++    for item in fresh:
++        key, label = _norm_text(item.text), _group_label(item.text, gate_rows)
++        if autoiterate.deferrable([item]):
++            found.append((label, Section6Row(item.text, (key,), frozenset({key} & entries.keys()))))
++            shown.add(key)
++        else:
++            found.append(("", Section6Row(item.text, (key,))))
++            # No sentence of the harness's own opens with a 5/5/1 label: such a no-verdict row
++            # does not cover an entry.
++            if item.no_verdict and not label:
++                shown.add(key)
++    found += [(_group_label(text, gate_rows), Section6Row(text, (key,), frozenset({key})))
++              for key, text in entries.items() if key not in shown]
++
++    groups: dict[str, list[Section6Row]] = {}
++    for label, row in found:
++        groups.setdefault(label, []).append(row)
++    rows: list[Section6Row] = []
++    for label, row in found:
++        members = groups[label] if label else [row]
++        if len({m.findings for m in members}) == 1 or not any(m.entries for m in members):
++            rows.append(row)      # one wording, or this round's alone: as it always rendered
++        elif row is members[0]:
++            rows.append(_grouped_row(members))
++    return Section6(rows, ledger)
+ 
+ 
+ def _plan_advisory_act_lines(d: Path) -> list[str]:
+@@ -747,7 +877,7 @@ def _unverifiable_items(gates: dict) -> list[str]:
+     evidence (:func:`_gate_lines`) with its reason, so what is owed at publish is still read.
+     """
+     return [
+-        f"{r['check']} unverifiable — {r['path_line'] or r['oracle'] or 'no reason given'}"
++        f"{r['check']}{_UNVERIFIABLE_FORM}{r['path_line'] or r['oracle'] or 'no reason given'}"
+         for r in gates["rows"]
+         if r.get("result") == "unverifiable"
+     ]
+@@ -795,7 +925,7 @@ def _flaky_items(gates: dict) -> list[str]:
+             runs = "attempts not recorded"
+         where = f" (both runs in {r['log']})" if r.get("log") else ""
+         out.append(
+-            f"{r['check']} FLAKY — {runs}; recorded {r.get('result')}{where}. "
++            f"{r['check']}{_FLAKY_FORM}{runs}; recorded {r.get('result')}{where}. "
+             "Confirm the red sample was environmental, not the patch — "
+             f"{r['path_line'] or r['oracle'] or 'no evidence line'}")
+     return out
+@@ -816,7 +946,7 @@ def _failed_gating_items(gates: dict) -> list[NeedsHumanItem]:
+     """
+     return [
+         NeedsHumanItem(
+-            f"{r['check']} FAILED (gating) — {r['path_line'] or r['oracle'] or 'no reason given'}",
++            f"{r['check']}{_FAILED_FORM}{r['path_line'] or r['oracle'] or 'no reason given'}",
+             IMPL if r.get("element") in _GATE_ELEMENTS else HUMAN,
+         )
+         for r in gates["rows"]
+@@ -1067,6 +1197,16 @@ def _table_header(lines: list[str], i: int) -> list[str]:
+             for c in lines[i].strip().strip("|").split("|")]
+ 
+ 
++# What a declared dependency (#250) must say after the marker (#642). Lenient about how the
++# words are set off — emphasis, a note in brackets — because a declaration read as prose never
++# reaches the human. A hyphen counts only as a dash, not inside a word ("dependency-free").
++_DECLARED_DEP_RE = re.compile(r"""
++    external\ dependency [\s*_`"')]* (?: \([^)]*\) [\s*_`"']* )?
++    (?: [:—–] | \B- | -\B )                             # a separator, and after it
++    (?! [\s*_`.:—–-]* (?: none [\s*_`.]* )? $ )         # something other than a bare `none`
++    """, re.IGNORECASE | re.VERBOSE)
++
++
+ def _declared_external_deps(build_notes_text: str) -> list[str]:
+     """Builder-declared external dependencies (#250) → §6 items.
+ 
+@@ -1077,13 +1217,19 @@ def _declared_external_deps(build_notes_text: str) -> list[str]:
+     ``NEEDS-HUMAN external dependency: <dep> — <what it blocks>`` (see agents/builder.md);
+     this lifts them into §6 deterministically, independent of the reviewer and the gate set.
+     Match is bullet- and case-insensitive; the remainder after the marker becomes the item.
++
++    The words alone declare nothing (#642, :data:`_DECLARED_DEP_RE`): a separator and a
++    dependency must follow them. A sentence that wraps just before the marker ("…there is no /
++    NEEDS-HUMAN external dependency.") puts them at the start of a line too, and ``…: none``,
++    or nothing after the separator, names no dependency. Only a bare ``none`` is read as such:
++    with more after it, the line is still an item. ``dependency_halt.declared_dependencies``
++    reads this same parser, so a line that declares nothing does not halt Do either.
+     """
+     items: list[str] = []
+     seen: set[str] = set()
+     for line in build_notes_text.splitlines():
+         s = line.strip().lstrip("-*").strip()
+-        low = s.lower()
+-        if low.startswith("needs-human") and "external dependency" in low:
++        if s.lower().startswith("needs-human") and _DECLARED_DEP_RE.search(s):
+             item = s[len("needs-human"):].lstrip(" —:-").strip()
+             if item and item.lower() not in seen:
+                 seen.add(item.lower())
+diff --git a/template/src/pdca_harness/autoiterate.py b/template/src/pdca_harness/autoiterate.py
+index e86f06f..3364fc2 100644
+--- a/template/src/pdca_harness/autoiterate.py
++++ b/template/src/pdca_harness/autoiterate.py
+@@ -16,7 +16,8 @@ IMPL or HUMAN from exactly that source.
+ So: when a bundle reaches ``AWAITING_SIGNOFF`` with at least one IMPL item, the driver writes
+ an ``iterate-do`` decision and re-drives Do. HUMAN items beside the IMPL ones do NOT veto that
+ rebuild (#409): they are **deferred** — held in :data:`DEFERRED_FILE` and merged back into §6
+-at handover, so each one still reaches the human under the C6 accept-guard. The veto was what
++at handover, so each one still reaches the human under the C6 accept-guard — except a gate's
++row while that gate passes cleanly (``assemble.section6``, #642). The veto was what
+ stopped the loop in practice: auto-iterate fired on 31 of 230 eligible-checked attempts
+ (13.5%), because one situational HUMAN row beside any number of build defects declined the
+ round. A set with NO implementation work — an empty §6, or HUMAN items only — still halts at
+@@ -67,7 +68,8 @@ from collections.abc import Iterable
+ from pathlib import Path
+ 
+ from . import signoff, size_signal
+-from .assemble import FINDING_LABELS, HUMAN, IMPL, NeedsHumanItem
++from .assemble import (FINDING_LABELS, HUMAN, IMPL, NeedsHumanItem, Section6, Section6Row,
++                       section6)
+ from .leaves import SIGNOFF_DECISION
+ 
+ BUDGET_FILE = "auto-iterate.json"
+@@ -75,7 +77,7 @@ BUDGET_FILE = "auto-iterate.json"
+ # The HUMAN findings a round iterated PAST (#409). An `iterate-do` archives SUMMARY.md and
+ # check-review.md and the rebuild assembles a fresh §6, so a HUMAN finding raised in an early
+ # round exists nowhere afterwards unless a later reviewer happens to raise it again. Each one
+-# is recorded here and merged back into §6 at every assembly (`assemble.assemble_summary`).
++# is recorded here and merged back into §6 at every assembly (`assemble.section6`).
+ # Like BUDGET_FILE it is deliberately NOT in `state.DOWNSTREAM_OF_BRIEF`, so the archive
+ # step leaves it in place and it accumulates across rebuilds; it IS in
+ # `state.CYCLE_EVIDENCE_ONLY`, since a bundle cannot hold one without having run a cycle.
+@@ -348,14 +350,53 @@ def defer(d: Path, items: list[NeedsHumanItem]) -> list[str]:
+     return ledger
+ 
+ 
+-def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list[str]:
++def retire_cleared(d: Path, summary_path: Path, *,
++                   fresh: Iterable[NeedsHumanItem | str]) -> list[str]:
+     """Drop the ledger entries the human positively TICKED in §6; return what remains.
+ 
+     Called at an iterate transition, before ``driver._archive_iteration`` moves the ticked
+     SUMMARY away. Without it an entry the human adjudicated re-enters §6 unticked at the next
+     assembly and blocks accept again — every round, with no way to clear it.
+ 
+-    Only a tick retires, read POSITIVELY from ``- [x]`` rows: absence is not consent (an
++    ``fresh`` is this Check's own findings, as ``assemble.collect_needs_human`` produced them:
++    with the ledger they rebuild the rows assembly rendered, and :func:`_read_ticks` maps the
++    ticks onto those. A bare string is a HUMAN finding; the driver passes the items, since a
++    row's kind decides whether it can stand for an entry at all.
++
++    An unreadable ledger is left untouched (never rewritten from a partial read); §6 already
++    carries :data:`UNREADABLE_LEDGER_ITEM` for it.
++    """
++    view = _view(d, fresh)
++    retire, _grouped = _read_ticks(view, summary_path)
++    if not retire:
++        return view.ledger
++    kept = [t for t in view.ledger if _norm(t) not in retire]
++    _write_ledger(d, kept)
++    return kept
++
++
++def grouped_ticks(d: Path, summary_path: Path, *,
++                  fresh: Iterable[NeedsHumanItem | str]) -> frozenset[str]:
++    """Every finding, as normalised text, of the grouped rows the human ticked (#642).
++
++    The ledger is not the only record a tick on a grouped row clears: this round's plan-advisory
++    findings of that label are in the row too, and they have a record of their own
++    (``assemble.carry_plan_advisory_ticks``). Read BEFORE :func:`retire_cleared` rewrites the
++    ledger, which changes the rows a tick is read against."""
++    return _read_ticks(_view(d, fresh), summary_path)[1]
++
++
++def _view(d: Path, fresh: Iterable[NeedsHumanItem | str]) -> Section6:
++    """§6 as assembly rendered it from the ledger and this round's findings."""
++    return section6(d, [it if isinstance(it, NeedsHumanItem) else NeedsHumanItem(it, HUMAN)
++                        for it in fresh])
++
++
++def _read_ticks(view: Section6, summary_path: Path) -> tuple[frozenset[str], frozenset[str]]:
++    """What the ticks in ``summary_path``'s §6 clear, as normalised texts: the ledger entries
++    to retire, and the findings of every ticked grouped row.
++
++    Only a tick clears, read POSITIVELY from ``- [x]`` rows: absence is not consent (an
+     edited row is neither open under its old text nor ticked). Ticks and open rows are both
+     read from the §6 ``assemble`` wrote — the LAST §6 heading, never a §6 block a leaf quoted
+     into §5 (``signoff._needs_human_section``) — and the two readers take OPPOSITE
+@@ -366,69 +407,72 @@ def retire_cleared(d: Path, summary_path: Path, *, fresh: Iterable[str]) -> list
+     * open rows come from :func:`signoff.open_needs_human` — lenient, no §6 heading scans
+       the whole document, which finds more open rows and so protects more.
+ 
+-    A tick belongs to ONE row assembly rendered, or to none. The ledger's entries are some of
+-    those rows; ``fresh`` is the rest — this Check's own findings, as
+-    ``assemble.collect_needs_human`` produced them. A tick EQUAL to a rendered row is that
+-    row's clearance: a ledger entry's, which retires it, or a fresh finding's, which retires
+-    nothing. Only a tick equal to no rendered row is an edit, and only an edit is matched
+-    with :func:`_same_finding` — against every rendered row, fresh ones included. To a text
+-    matcher a one-word edit and a different finding look the same ("the fix does not cover
+-    the retry path" / "…the CLI path"), so a tick on a fresh finding, as rendered or edited,
+-    must never be read as an edit of a deferred one whose own row the human deleted. More
+-    than one hit fails closed, and so does a hit on a fresh row.
+-
+-    A still-open row protects entries by the SAME relation, assigned exact-first over the same
+-    rendered rows, in two tiers (#335):
+-
+-    * an open row verbatim-equal to a rendered row IS that row. It protects that entry when
+-      the row is a ledger entry, and nothing when it is a fresh finding — so no still-open
+-      near-twin, deferred or fresh, can shield its exactly-ticked neighbour, and a
+-      near-identical pair stays drainable one tick at a time;
+-    * any other open row — one the human edited — protects EVERY entry it matches: fail
+-      closed, a lingering finding is visible, a lost one is unrecoverable.
+-
+-    Not the flat ``any(_same_finding(entry, o) for o in still_open)``: that protects an
+-    exactly-ticked entry behind its open near-twin and re-creates the unclearable pair.
+-
+-    An unreadable ledger is left untouched (never rewritten from a partial read); §6 already
+-    carries :data:`UNREADABLE_LEDGER_ITEM` for it.
++    A tick belongs to ONE row assembly rendered, or to none, and clears what that row stands
++    for: nothing for a finding only this round raised, its entry for a deferred finding, every
++    finding it shows for a grouped row. The rows are ``view.rows``, the reading §6 was rendered
++    from (``assemble.section6``), and a line is matched to them exact-first:
++
++    * A line EQUAL to a rendered row is that row. Where two rows have the same text but do
++      not stand for the same thing — an IMPL finding worded like a deferred one — a tick does
++      not say which of them it is on, so neither is cleared until both are ticked.
++    * A line equal to an entry's own text, where no row has that text, is that entry's row in
++      a §6 an older harness rendered, one row per entry. It stands for that entry alone.
++    * Any other line is an EDIT, and only an edit is matched with :func:`_same_finding` —
++      against every rendered row, fresh ones included. To a text matcher a one-word edit and
++      a different finding look the same ("the fix does not cover the retry path" / "…the CLI
++      path"), so a tick on a fresh finding, as rendered or edited, must never be read as an
++      edit of a deferred one whose own row the human deleted. A tick that matches more than
++      one row clears nothing. A line without a grouped row's count (``Section6Row.raised``)
++      is not that row: it is matched with each finding of the group by itself, so it clears
++      only the one it shows.
++
++    An entry no row stands for, such as a gate row this round settled, is no candidate for an
++    edit: only a line equal to its own text retires it.
++
++    A still-open row protects what it stands for by the SAME relation, exact-first (#335). A
++    line equal to a row protects that row and nothing else — so no still-open near-twin,
++    deferred or fresh, can shield its exactly-ticked neighbour, and a near-identical pair stays
++    drainable one tick at a time. An edited one protects EVERY row it matches: fail closed, a
++    lingering finding is visible, a lost one is unrecoverable. Not the flat
++    ``any(_same_finding(entry, o) for o in still_open)``: that protects an exactly-ticked entry
++    behind its open near-twin and re-creates the unclearable pair.
+     """
+-    try:
+-        ledger = deferred(d)
+-    except DeferredLedgerUnreadable:
+-        return []
+-    if not ledger:
+-        return ledger
+-    norm = [_norm(t) for t in ledger]
+-    # Every row assembly rendered, the ledger's entries first — so an index below
+-    # len(ledger) is an entry, and only an entry is ever retired. A fresh finding the ledger
+-    # already holds rendered once, as that entry (`assemble._deferred_needs_human`).
+-    rendered, rnorm = list(ledger), list(norm)
+-    for text in fresh:
+-        key = _norm(text)
+-        if key and key not in rnorm:
+-            rendered.append(text)
+-            rnorm.append(key)
++    ledger = {_norm(t) for t in view.ledger} - {""}
++
++    def equal(line: str) -> list[Section6Row]:
++        rows = [row for row in view.rows if _norm(row.text) == line]
++        if not rows and line in ledger:
++            rows = [Section6Row(line, (line,), frozenset({line}))]
++        return rows
++
++    def edited(line: str) -> list[Section6Row]:
++        rows: list[Section6Row] = []
++        for row in view.rows:
++            if row.grouped and row.raised not in line:
++                rows += [Section6Row(one, (one,), row.entries & {one}) for one in row.findings]
++            else:
++                rows.append(row)
++        return [row for row in rows if _same_finding(row.text, line)]
++
+     still_open = [_row_text(line) for line in signoff.open_needs_human(summary_path)]
+     ticked = [_row_text(line) for line in signoff.cleared_needs_human(summary_path)]
+-
+-    protected: set[int] = set()
+-    for o in still_open:
+-        owned = [i for i, t in enumerate(rnorm) if t == o]
+-        protected.update([i for i in owned if i < len(ledger)] if owned else
+-                         [i for i, t in enumerate(ledger) if _same_finding(t, o)])
+-
+-    retire: set[int] = set()
+-    for row in ticked:
+-        exact = [i for i, t in enumerate(rnorm) if t == row]
+-        hits = exact or [i for i, t in enumerate(rendered) if _same_finding(t, row)]
+-        if len(hits) == 1 and hits[0] < len(ledger) and hits[0] not in protected:
+-            retire.add(hits[0])
+-    if not retire:
+-        return ledger
+-    kept = [t for i, t in enumerate(ledger) if i not in retire]
+-    _write_ledger(d, kept)
+-    return kept
++    kept = [row for line in still_open for row in equal(line) or edited(line)]
++    cleared: list[Section6Row] = []
++    for line in ticked:
++        rows = equal(line)
++        if rows:
++            ambiguous = (len({row.entries for row in rows}) > 1
++                         and ticked.count(line) < len(rows))
++        else:
++            rows = edited(line)
++            ambiguous = len(rows) != 1
++        if not ambiguous:
++            cleared += rows
++    retire = ({entry for row in cleared for entry in row.entries}
++              - {entry for row in kept for entry in row.entries})
++    grouped = ({one for row in cleared if row.grouped for one in row.findings}
++               - {one for row in kept for one in row.findings})
++    return frozenset(retire), frozenset(grouped)
+ 
+ 
+ def rationale(items: list[NeedsHumanItem], *, attempt: int) -> str:
+diff --git a/template/src/pdca_harness/driver.py b/template/src/pdca_harness/driver.py
+index 74e2ce5..16e5612 100644
+--- a/template/src/pdca_harness/driver.py
++++ b/template/src/pdca_harness/driver.py
+@@ -137,8 +137,9 @@ def advance(d: Path, cfg: Config) -> None:
+         n = _next_iteration_no(d)
+         _say(f"→ {d.name}: iterate-to-Do — archiving the attempt to iteration-v{n}/, rebuilding…")
+         _carry_forward_into_brief(d, n)  # fold prior insight into the surviving brief
+-        _retire_cleared_deferrals(d, cfg)  # read the human's §6 ticks before SUMMARY moves
+-        _carry_plan_advisory_ticks(d)      # …and the plan-advisory ones, which stay (#603)
++        # Read the human's §6 ticks before SUMMARY moves…
++        grouped = _retire_cleared_deferrals(d, cfg)
++        _carry_plan_advisory_ticks(d, grouped)  # …on plan-advisory findings too, which stay (#603)
+         _archive_iteration(d, n, include_brief=False)  # rebuild against the annotated brief
+     elif s == state.ITERATE_PLAN:
+         n = _next_iteration_no(d)
+@@ -355,34 +356,44 @@ def _size_backstop(d: Path, cfg: Config) -> None:
+              "Raising a §6 NEEDS-HUMAN item; auto-iterate will decline.")
+ 
+ 
+-def _retire_cleared_deferrals(d: Path, cfg: Config) -> None:
++def _retire_cleared_deferrals(d: Path, cfg: Config) -> frozenset[str]:
+     """Retire the deferred findings (#409) the human ticked in this SUMMARY's §6 (#335).
+ 
+     Runs at the iterate transition, after the carry-forward and before
+     :func:`_archive_iteration` moves ``SUMMARY.md`` — the last moment the ticks are at the
+     top level, and the Check artifacts with them. Those give the rest of what §6 rendered:
+     this Check's own findings, from the single source assembly rendered them from
+-    (``assemble.collect_needs_human``). A tick on one of them clears that finding, never a
+-    deferred one (``autoiterate.retire_cleared``). Without this step a finding the human
++    (``assemble.collect_needs_human``) — the items, not their texts, because only a deferrable
++    row can stand for a deferred finding (#642): a tick on any other row of this round clears
++    that row alone (``autoiterate.retire_cleared``). Without this step a finding the human
+     adjudicated returns to §6 unticked at the next assembly and blocks accept again, every
+     round. Best-effort like the carry-forward: a failure here must not break the transition,
+     and it fails in the safe direction — the entry stays in the ledger, visible, rather than
+     being dropped.
++
++    Returns the findings of every grouped row the human ticked, for
++    :func:`_carry_plan_advisory_ticks`: a plan-advisory finding shown inside such a row is
++    cleared by the same tick, and only this reading of the ledger, taken before the retired
++    entries leave it, can tell. Empty when nothing is deferred or this step failed.
+     """
+     try:
+         if not autoiterate.deferred(d):
+-            return                    # nothing deferred, so nothing to retire
+-        fresh = [item.text for item in assemble.collect_needs_human(d, cfg)]
++            return frozenset()        # nothing deferred, so nothing to retire
++        fresh = assemble.collect_needs_human(d, cfg)
++        grouped = autoiterate.grouped_ticks(d, d / "SUMMARY.md", fresh=fresh)
+         autoiterate.retire_cleared(d, d / "SUMMARY.md", fresh=fresh)
++        return grouped
+     except autoiterate.DeferredLedgerUnreadable:
+-        return                        # left as it is: §6 already carries a row for it
++        return frozenset()            # left as it is: §6 already carries a row for it
+     except Exception as exc:  # noqa: BLE001 — never break the iterate on a ledger write
+         _say(f"⚠ {d.name}: could not retire cleared deferred findings "
+              f"({type(exc).__name__}: {exc}); they stay in {autoiterate.DEFERRED_FILE}")
++        return frozenset()
+ 
+ 
+-def _carry_plan_advisory_ticks(d: Path) -> None:
+-    """Record the plan-advisory findings the human ticked in this SUMMARY's §6 (#603).
++def _carry_plan_advisory_ticks(d: Path, grouped: frozenset[str]) -> None:
++    """Record the plan-advisory findings the human ticked in this SUMMARY's §6 (#603),
++    including those a ticked grouped row shows (``grouped``, #642).
+ 
+     Iterate-do only: it keeps the ``plan-advisory-*`` artifacts, so their findings would
+     re-enter §6 unticked at the next assembly. Iterate-plan archives them (and this record,
+@@ -392,7 +403,7 @@ def _carry_plan_advisory_ticks(d: Path) -> None:
+     the safe direction.
+     """
+     try:
+-        assemble.carry_plan_advisory_ticks(d, d / "SUMMARY.md")
++        assemble.carry_plan_advisory_ticks(d, d / "SUMMARY.md", grouped)
+     except Exception as exc:  # noqa: BLE001 — never break the iterate on this record
+         _say(f"⚠ {d.name}: could not record cleared plan-advisory findings "
+              f"({type(exc).__name__}: {exc}); they return to §6 open")
+diff --git a/template/tests/test_autoiterate.py b/template/tests/test_autoiterate.py
+index 266c1e6..b3c7417 100644
+--- a/template/tests/test_autoiterate.py
++++ b/template/tests/test_autoiterate.py
+@@ -2430,7 +2430,7 @@ class PlanAdvisoryTickSurvivesIterateDo(_Base):
+         self._assert_cleared(d, self.TICKED)
+         self._assert_open(d, self.OPEN)
+         # Even a ledger that still holds it (written again by a round after the tick) must
+-        # not bring it back through `_deferred_needs_human`.
++        # not bring it back through `assemble.section6`.
+         _write_ledger(d, [self.TICKED])
+         assemble.assemble_summary(d, self.cfg)
+         self._assert_cleared(d, self.TICKED)
+diff --git a/template/tests/test_deferred_rows_section6.py b/template/tests/test_deferred_rows_section6.py
+new file mode 100644
+index 0000000..1808fa5
+--- /dev/null
++++ b/template/tests/test_deferred_rows_section6.py
+@@ -0,0 +1,539 @@
++"""What the deferred-findings ledger puts into §6, and what a tick on it clears (#642).
++
++A HUMAN finding an auto-iterate round deferred (`deferred-findings.json`, #409) came back into
++every later §6 as it was written. Three faults followed, one class each below:
++
++1. a gate's row (`<check> FLAKY — …`, `… FAILED (gating) — …`, `… unverifiable — …`) came back
++   although that gate passes cleanly this round;
++2. a prose line that merely opens with `NEEDS-HUMAN external dependency` became an item;
++3. one 5/5/1 question the reviewer worded differently each round became one row per wording.
++
++`TicksOnGroupedRows` and `RowsThatNeverJoin` then pin what one tick is consent for: what its
++own checkbox shows, and nothing else.
++
++Driven through the production entry points: `assemble.assemble_summary` renders §6 from a bundle
++that holds a ledger, `signoff.record` + `driver.advance` is the iterate that reads the human's
++ticks back, `flow.accept_blockers` is C6, and `dependency_halt.declared_dependencies` is the Do
++halt's reading of the same marker. Only pre-existing API is called, so without the fix the file
++loads and fails on the behaviour.
++
++Run from ``template/``: ``PYTHONPATH=src python3 -m unittest tests.test_deferred_rows_section6``
++"""
++
++from __future__ import annotations
++
++import io
++import json
++import shutil
++import tempfile
++import unittest
++from contextlib import redirect_stderr, redirect_stdout
++from pathlib import Path
++
++from pdca_harness import act, assemble, autoiterate, dependency_halt, driver, flow, signoff, state
++from pdca_harness.config import Config, LeafConfig
++
++_LEDGER = "deferred-findings.json"
++_V = "Validation — fitness-to-purpose"
++_FITNESS = "fitness is the human's call"
++
++# The rows assembly writes for the check `C4 x` as `_gate` below records it.
++FLAKY = ("C4 x FLAKY — first run fail, confirm re-run pass (attempts: fail → pass); "
++         "recorded pass. Confirm the red sample was environmental, not the patch — o")
++FAILED = "C4 x FAILED (gating) — o"
++UNVERIFIABLE = "C4 x unverifiable — o"      # deferred only by a harness older than #409
++GATE_ROWS = [FLAKY, FAILED, UNVERIFIABLE]
++
++# One T5 question as three rounds worded it. NOW is this round's.
++T5_A = "T5 Judgment — confirm the merged and closed prior art by hand"
++T5_B = "T5 Judgment — no reviewer can search the tracker from this clone"
++T5_NOW = "T5 Judgment — there is no remote here, so look the issue up yourself"
++C1_A = "C1 Spec — the brief never says which config file wins at runtime"
++C1_B = "C1 Spec — two config files are named and neither is given precedence"
++BARE = "the patch leaves the old parser reachable from the CLI entry point"
++
++
++def _gate(check: str, result: str = "pass", **extra) -> dict:
++    return {"check": check, "result": result, "path_line": "", "oracle": "o",
++            "gating": True, **extra}
++
++
++def _review(*rows: str, validation: str = _FITNESS) -> str:
++    """The reviewer's verdict table: ``rows``, then the Validation row every review carries.
++    A finding given as `<label> — <basis>` is put into the table as a NEEDS-HUMAN verdict. The
++    PASS row makes it the mandated table (two 5/5/1 rows or more): only there is the
++    Validation row the STANDING one."""
++    cells = ["| C3 Change | PASS | ok |"]
++    cells += [row if row.startswith("|") else
++              "| {} | NEEDS-HUMAN | {} |".format(*row.split(" — ", 1)) for row in rows]
++    cells.append(f"| {_V} | NEEDS-HUMAN | {validation} |")
++    return "# Review\n\n| Item | Verdict | Basis |\n|---|---|---|\n" + "\n".join(cells) + "\n"
++
++
++def _impl(finding: str) -> str:
++    """The same finding as a table row the reviewer tagged as work for the builder."""
++    label, basis = finding.split(" — ", 1)
++    return f"| {label} | NEEDS-HUMAN [impl] | {basis} |"
++
++
++def _bullets(*findings: str) -> str:
++    return "# Advisory\n\n" + "".join(f"- NEEDS-HUMAN — {f}\n" for f in findings)
++
++
++class _Bundle(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.cfg = Config(
++            root=self.tmp, bundle_root=self.tmp / "results", process_dir=self.tmp / "process",
++            templates_dir=self.tmp / "templates", default_branch="main",
++            tracker_system="github", tracker_url="", issue_id_example="#1",
++            builder=LeafConfig(mode="stub", family="claude"),
++            reviewer=LeafConfig(mode="stub", family="codex"),
++            auto_iterate=True, max_auto_iters=3)
++        self.n = 0
++
++    def tearDown(self) -> None:
++        shutil.rmtree(self.tmp, ignore_errors=True)
++
++    # --- the beats -----------------------------------------------------------------------
++    def bundle(self, ledger: list[str] | None, **check) -> Path:
++        """A bundle awaiting sign-off whose earlier rounds deferred ``ledger``."""
++        self.n += 1
++        d = self.cfg.bundle(f"D{self.n}")
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text("- **Slug:** deferred-rows\n", encoding="utf-8")
++        if ledger is not None:
++            (d / _LEDGER).write_text(json.dumps({"items": ledger}), encoding="utf-8")
++        self.check_round(d, **check)
++        return d
++
++    def check_round(self, d: Path, *, gates: list[dict] | None = None,
++                    review: str | None = None, leaves: dict[str, str] | None = None) -> None:
++        """One Do + Check round's artifacts, then the real assembly. ``leaves`` maps a file
++        name to what that advisory leaf wrote."""
++        rows = [_gate("C2 other")] if gates is None else gates
++        overall = "pass" if all(r["result"] == "pass" for r in rows) else "fail"
++        (d / "patch.diff").write_text("--- a\n+++ b\n", encoding="utf-8")
++        (d / "check-gates.json").write_text(json.dumps({"overall": overall, "rows": rows}),
++                                            encoding="utf-8")
++        (d / "check-review.md").write_text(review or _review(), encoding="utf-8")
++        for name, text in (leaves or {}).items():
++            (d / name).write_text(text, encoding="utf-8")
++        assemble.assemble_summary(d, self.cfg)
++        self.assertEqual(state.state(d), state.AWAITING_SIGNOFF)
++
++    def sign_off(self, d: Path, action: str) -> None:
++        """The human signs off and the driver archives the attempt."""
++        signoff.record(d / "SUMMARY.md", action=action, by="human", date="2026-10-10")
++        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            driver.advance(d, self.cfg)
++        self.assertFalse((d / "SUMMARY.md").exists(), "precondition: the iterate ran")
++
++    def iterate(self, d: Path, action: str = "iterate-do") -> list[str]:
++        """:meth:`sign_off`, then what the ledger still holds."""
++        self.sign_off(d, action)
++        return json.loads((d / _LEDGER).read_text(encoding="utf-8"))["items"]
++
++    # --- §6 as the human reads and marks it ------------------------------------------------
++    def rows(self, d: Path) -> list[str]:
++        """The text of every checkbox row of the §6 assembly wrote, all of them open."""
++        section = (d / "SUMMARY.md").read_text(encoding="utf-8").rsplit("## 6. NEEDS-HUMAN", 1)[1]
++        rows = [ln for ln in section.split("\n## ", 1)[0].splitlines() if ln.startswith("- [")]
++        self.assertTrue(all(r.startswith("- [ ] ") for r in rows), "assembly ticks nothing")
++        return [r[len("- [ ] "):] for r in rows]
++
++    def the_row(self, d: Path, *wordings: str) -> str:
++        """The ONE row that shows every one of ``wordings`` — and no other row shows any."""
++        hits = [r for r in self.rows(d) if any(w in r for w in wordings)]
++        self.assertEqual(len(hits), 1, f"one question must be one row: {hits}")
++        for w in wordings:
++            self.assertIn(w, hits[0], "every wording must be in the row in full")
++        return hits[0]
++
++    def mark(self, d: Path, row: str, *lines: str) -> None:
++        """Replace one open ``row`` with the ``lines`` the human left in its place."""
++        summary = d / "SUMMARY.md"
++        text = summary.read_text(encoding="utf-8")
++        self.assertIn(f"- [ ] {row}\n", text, "precondition: the row is open in §6")
++        summary.write_text(text.replace(f"- [ ] {row}\n", "".join(f"{ln}\n" for ln in lines), 1),
++                           encoding="utf-8")
++
++    def tick(self, d: Path, row: str, as_: str | None = None) -> None:
++        self.mark(d, row, f"- [x] {as_ or row}")
++
++
++class GateRowsSettledThisRound(_Bundle):
++    """(a), (b): a deferred gate row is not asked again while that gate passes cleanly."""
++
++    def test_a_clean_pass_hides_all_three_forms(self) -> None:
++        for name, gates in {"one row": [_gate("C4 x")],
++                            "two gates share the check, both clean": [_gate("C4 x")] * 2}.items():
++            with self.subTest(name):
++                d = self.bundle([*GATE_ROWS, T5_A], gates=gates)
++                self.assertEqual(self.rows(d), [f"{_V} — {_FITNESS}", T5_A])
++
++    def test_a_clean_pass_settles_the_gates_own_row_and_nothing_said_about_it(self) -> None:
++        """A finding that merely opens with the gate's name is a question like any other. A
++        gate may be named after a 5/5/1 cell, and then every verdict on that cell does."""
++        about = "C4 x passes, but nothing in it ever runs the new flag"
++        verdict = "C4 Verification (red→green) — the red leg fails for another reason"
++        d = self.bundle([about, verdict],
++                        gates=[_gate("C4 x"), _gate("C4 Verification (red→green)")])
++        self.assertEqual(self.rows(d), [f"{_V} — {_FITNESS}", about, verdict])
++
++    def test_any_other_state_of_that_gate_shows_each_of_them_once(self) -> None:
++        cases = {
++            "pass, but flaky": [_gate("C4 x", flaky=True, attempts=["fail", "pass"])],
++            "fail": [_gate("C4 x", "fail")],
++            "unverifiable": [_gate("C4 x", "unverifiable")],
++            "pending": [_gate("C4 x", "pending")],
++            "deferred": [_gate("C4 x", "deferred")],
++            "none": [_gate("C4 x", "none")],
++            "no row with exactly that check": [_gate("C4 y"), _gate("C4 x y"), _gate("c4 x")],
++            "one of two gates sharing the check fails": [_gate("C4 x"), _gate("C4 x", "fail")],
++            "one of two gates sharing the check is flaky": [
++                _gate("C4 x", flaky=True, attempts=["fail", "pass"]), _gate("C4 x")],
++        }
++        for name, gates in cases.items():
++            with self.subTest(name):
++                rows = self.rows(self.bundle(GATE_ROWS, gates=gates))
++                # Once, even where this round's own row for that gate says the same.
++                self.assertEqual([rows.count(text) for text in GATE_ROWS], [1, 1, 1], rows)
++
++    def test_a_hidden_row_stays_in_the_ledger_and_shows_when_the_gate_is_unclean(self) -> None:
++        d = self.bundle([FLAKY, T5_A], gates=[_gate("C4 x")])
++        self.assertEqual((d / _LEDGER).read_text(encoding="utf-8"),
++                         json.dumps({"items": [FLAKY, T5_A]}), "assembly must not rewrite it")
++        self.assertNotIn(FLAKY, self.rows(d))
++        # Neither its absence from §6 nor an edited tick that resembles it retires it.
++        self.tick(d, T5_A, f"{FLAKY} (seen, environmental)")
++        self.assertEqual(self.iterate(d), [FLAKY, T5_A])
++        self.check_round(d, gates=[_gate("C4 x", "fail")])
++        self.assertIn(FLAKY, self.rows(d))
++
++    def test_a_gate_row_is_never_grouped(self) -> None:
++        """Not even when the gate's `check` is a 5/5/1 label, or opens with one."""
++        for check in ("C4 Verification (red→green)", "T5 Judgment — the repo's own lint"):
++            with self.subTest(check):
++                first, second = (f"{check} FLAKY — first run fail, confirm re-run pass — {w}"
++                                 for w in ("a", "b"))
++                d = self.bundle([first, T5_A, second, T5_B], gates=[_gate(check, "fail")])
++                rows = self.rows(d)
++                self.assertEqual((rows.count(first), rows.count(second)), (1, 1), rows)
++                self.the_row(d, T5_A, T5_B)
++
++    def test_a_tick_on_a_gate_that_still_cannot_run_is_about_this_round(self) -> None:
++        """A ledger from before #409 holds the row this round's gate writes again. It is asked
++        once, as this round's no-verdict row, whose tick cannot clear a deferred question."""
++        d = self.bundle([UNVERIFIABLE], gates=[_gate("C4 x", "unverifiable")])
++        self.assertEqual(self.rows(d).count(UNVERIFIABLE), 1)
++        self.tick(d, UNVERIFIABLE)
++        self.assertEqual(self.iterate(d), [UNVERIFIABLE])
++
++
++class DeclaredDependencyParser(unittest.TestCase):
++    """(c): the words alone, `none`, and an empty remainder declare no dependency."""
++
++    NOTHING = [
++        "NEEDS-HUMAN external dependency.",
++        "all tools were here. No\nNEEDS-HUMAN external dependency.",
++        "the build needed nothing new, so there is no\nNEEDS-HUMAN external dependency to raise",
++        "this was an\nNEEDS-HUMAN external dependency-free build",
++        "NEEDS-HUMAN external dependency: none",
++        "NEEDS-HUMAN external dependency: none.",
++        "- needs-human EXTERNAL DEPENDENCY: None",
++        "* NEEDS-HUMAN external dependency — NONE.",
++        "**NEEDS-HUMAN external dependency:** `none`.",
++        "NEEDS-HUMAN external dependency:",
++        "- NEEDS-HUMAN external dependency:   ",
++        "NEEDS-HUMAN external dependency —",
++        "**NEEDS-HUMAN external dependency:**",
++    ]
++    DECLARED = {
++        "NEEDS-HUMAN external dependency: protoc — blocks the proto build": "protoc",
++        "- NEEDS-HUMAN external dependency: docker — the gates need a daemon": "docker",
++        "* needs-human External Dependency: etcd — no live cluster": "etcd",
++        "NEEDS-HUMAN EXTERNAL DEPENDENCY: TIKV — the split-brain leg": "TIKV",
++        # Not the documented form to the letter, and items before: still read, not dropped.
++        "NEEDS-HUMAN external dependency - protoc": "protoc",
++        "**NEEDS-HUMAN external dependency:** protoc — blocks the build": "protoc",
++        "**NEEDS-HUMAN** external dependency: protoc — blocks the build": "protoc",
++        "NEEDS-HUMAN undeclared external dependency: protoc — blocks the build": "protoc",
++        "NEEDS-HUMAN external dependency (not in the brief): protoc — no build": "protoc",
++        "NEEDS-HUMAN external dependency (protoc) — blocks the build": "protoc",
++        # Only a bare `none` declares nothing.
++        "NEEDS-HUMAN external dependency: nonesuch — blocks the build": "nonesuch",
++        "NEEDS-HUMAN external dependency: none of the brokers — no topic": "none of the brokers",
++    }
++
++    def test_what_declares_nothing(self) -> None:
++        for notes in self.NOTHING:
++            with self.subTest(notes=notes):
++                self.assertEqual(assemble._declared_external_deps(notes), [])
++                self.assertEqual(dependency_halt.declared_dependencies(notes), [],
++                                 "the Do halt reads the same marker")
++
++    def test_what_still_declares_one(self) -> None:
++        for notes, dep in self.DECLARED.items():
++            with self.subTest(notes=notes):
++                (item,) = assemble._declared_external_deps(notes)
++                self.assertIn(notes.split(" — ")[0].rsplit(" ", 1)[1], item)
++                self.assertTrue(notes.endswith(item), "the item is the marker's remainder")
++                self.assertIn(dep, dependency_halt.declared_dependencies(notes)[0])
++
++
++class OneQuestionOneRow(_Bundle):
++    """(d): the wordings of one 5/5/1 question are one row, on one physical line."""
++
++    def test_the_ledgers_wordings_join_this_rounds_row(self) -> None:
++        d = self.bundle([T5_A, C1_A, T5_B], review=_review(T5_NOW))
++        row = self.the_row(d, T5_NOW, T5_A, T5_B)
++        # It opens as the first wording's own row would, then the count, then the others:
++        # this round's first, then the ledger's, oldest first.
++        self.assertTrue(row.startswith(f"{T5_NOW} "), row)
++        order = [row.index(part) for part in (T5_NOW, "raised 3×", T5_A, T5_B)]
++        self.assertEqual(order, sorted(order), row)
++        self.assertEqual(act._norm(row), act._norm(T5_NOW), "Act counts it under its old key")
++        self.assertIn(C1_A, self.rows(d), "a single deferred finding renders as it always did")
++        # C6 holds accept on the grouped row like on any other.
++        self.assertIn(f"- [ ] {row}", flow.accept_blockers(d))
++
++    def test_entries_alone_open_with_the_oldest_and_each_label_has_its_own_row(self) -> None:
++        d = self.bundle([T5_A, C1_A, BARE, T5_B, C1_B])
++        t5, c1 = self.the_row(d, T5_A, T5_B), self.the_row(d, C1_A, C1_B)
++        for row, oldest in ((t5, T5_A), (c1, C1_A)):
++            self.assertTrue(row.startswith(f"{oldest} "), row)
++            self.assertIn("raised 2×", row)
++            self.assertEqual(act._norm(row), act._norm(oldest))
++        # Each group stands where its oldest entry stood.
++        self.assertEqual(self.rows(d), [f"{_V} — {_FITNESS}", t5, c1, BARE])
++
++    def test_the_ledger_an_auto_iterate_round_wrote(self) -> None:
++        """End to end: the round defers its wording itself, and both of the next round's join
++        it. Which reviewer wrote one is not told apart: one is an advisory leaf's."""
++        d = self.bundle(None, review=_review("C4 Verification (red→green) — off by one", T5_A))
++        with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
++            self.assertTrue(flow._maybe_auto_iterate(self.cfg, d, by="", today="2026-10-10",
++                                                     apply_now=False))
++            driver.advance(d, self.cfg)
++        self.check_round(d, review=_review(T5_NOW),
++                         leaves={"check-advisory-adversary.md": _bullets(T5_B)})
++        row = self.the_row(d, T5_NOW, T5_B, T5_A)
++        order = [row.index(part) for part in (T5_NOW, "raised 3×", T5_B, T5_A)]
++        self.assertEqual(order, sorted(order), row)
++
++    def test_a_wording_under_eight_words_keeps_its_own_row(self) -> None:
++        seven = "T5 Judgment — check the prior art"
++        eight = "T5 Judgment — check the prior art again"
++        self.assertEqual((len(seven.split()), len(eight.split())), (7, 8), "precondition")
++        d = self.bundle([seven, T5_A, eight], review=_review("T5 Judgment — see the tracker"))
++        rows = self.rows(d)
++        self.assertIn(seven, rows)
++        self.assertIn("T5 Judgment — see the tracker", rows)
++        (row,) = [r for r in rows if T5_A in r]
++        self.assertIn(f'"{eight}"', row)
++        # At exactly eight words the count comes after the words Act keys on.
++        row = self.the_row(self.bundle([eight, T5_A]), eight, T5_A)
++        self.assertEqual(act._norm(row), act._norm(eight))
++
++    def test_one_wording_is_shown_once_and_has_no_count(self) -> None:
++        for name, ledger, review in (
++                ("one entry, not raised this round", [T5_A], None),
++                ("raised again this round, word for word", [T5_A], _review(T5_A)),
++                ("differing only in case and spacing", [T5_A, "  ".join(T5_A.upper().split())],
++                 None)):
++            with self.subTest(name):
++                rows = [r for r in self.rows(self.bundle(ledger, review=review))
++                        if r.casefold().startswith("t5 judgment")]
++                self.assertEqual(rows, [T5_A])
++
++    def test_a_row_is_one_physical_line_and_changes_no_wording(self) -> None:
++        broken = "T5 Judgment — prior  art\ncannot be checked\u2028in this clone at all"
++        d = self.bundle([T5_A, broken])
++        row = self.the_row(d, T5_A, "prior  art cannot be checked in this clone at all")
++        self.tick(d, row)
++        self.assertEqual(self.iterate(d), [])
++
++    def test_an_entry_without_a_plain_label_keeps_its_own_row(self) -> None:
++        placeholder = (f"{assemble._LEAF_STATUS_LABEL[assemble.LEAF_STATUS_HUMAN]} — "
++                       "T5 Judgment — the advisory leaf never closed its report at all")
++        lookalike = "T5 Judgment: the prior art is for a person to look up here"
++        ledger = [BARE, placeholder, lookalike, T5_A]
++        self.assertEqual(self.rows(self.bundle(ledger))[1:], ledger)
++
++
++class RowsThatNeverJoin(_Bundle):
++    """This round's IMPL, STANDING or no-verdict row of a label is another question than the
++    deferred ones of that label: it stays its own row, and a tick on it clears none of them."""
++
++    V_A = f"{_V} — nobody has said who is going to use the new flag"
++    V_B = f"{_V} — the flag may have no user at all in this project"
++
++    def kinds(self, impl: str, standing: str, note: str):
++        """``(name, how a round raises it, the row it renders)`` for each kind that never joins."""
++        note_file = {"check-advisory-decorrelation.md": _bullets(note)}
++        yield "IMPL", {"review": _review(_impl(impl))}, impl
++        yield "STANDING", {"review": _review(validation=standing.split(" — ", 2)[2])}, standing
++        yield "no_verdict", {"leaves": note_file}, note
++
++    def test_it_stays_its_own_row_and_its_tick_clears_no_deferred_question(self) -> None:
++        standing = f"{_V} — whether this is worth shipping is for the human to say"
++        for name, check, own in self.kinds(T5_NOW, standing, T5_NOW):
++            ledger = [self.V_A, self.V_B] if name == "STANDING" else [T5_A, T5_B]
++            with self.subTest(kind=name):
++                d = self.bundle(ledger, **check)
++                self.assertEqual(self.rows(d).count(own), 1, self.rows(d))
++                grouped = self.the_row(d, *ledger)
++                self.assertNotIn(own, grouped)
++                self.assertIn("raised 2×", grouped)
++                self.tick(d, own)
++                self.assertEqual(self.iterate(d), ledger)
++
++    def test_word_for_word_the_same_it_still_clears_nothing_but_itself(self) -> None:
++        """The two rows then read the same, so one tick does not say which of them it is on:
++        the deferred question is cleared once both are ticked, and not before."""
++        for name, check, text in self.kinds(T5_A, self.V_A, T5_A):
++            for left, expected in {("- [x] ", "- [ ] "): [text],     # one ticked, one open
++                                   ("- [x] ",): [text],              # one ticked, one deleted
++                                   ("- [x] ", "- [x] "): []}.items():
++                with self.subTest(kind=name, rows=left):
++                    d = self.bundle([text], **check)
++                    self.assertEqual(self.rows(d).count(text), 2, self.rows(d))
++                    self.mark(d, text)
++                    self.mark(d, text, *(box + text for box in left))
++                    self.assertEqual(self.iterate(d), expected)
++                    # The next round no longer raises it itself; the question is still open.
++                    (d / "check-advisory-decorrelation.md").unlink(missing_ok=True)
++                    self.check_round(d)
++                    self.assertEqual([r for r in self.rows(d) if r == text], expected)
++
++
++class TicksOnGroupedRows(_Bundle):
++    """(e): a tick on a grouped row retires every entry in it; an open one retires none."""
++
++    def grouped(self, ledger: list[str], *wordings: str, **check) -> tuple[Path, str]:
++        d = self.bundle(ledger, **check)
++        return d, self.the_row(d, *wordings)
++
++    def test_a_ticked_row_retires_every_entry_in_it_and_no_other(self) -> None:
++        for name, note in (("as rendered", ""), ("with a note", " — accepted, out of scope")):
++            for action in ("iterate-do", "iterate-plan"):
++                with self.subTest(name, action=action):
++                    d, row = self.grouped([T5_A, C1_A, T5_B], T5_A, T5_B, T5_NOW,
++                                          review=_review(T5_NOW))
++                    self.tick(d, row, row + note)
++                    self.assertEqual(self.iterate(d, action), [C1_A])
++
++    def test_an_open_row_retires_none_of_them_and_is_asked_again(self) -> None:
++        for name, note in (("as rendered", ""), ("with a note", " (owner: plan)")):
++            with self.subTest(name):
++                d, row = self.grouped([T5_A, C1_A, T5_B], T5_A, T5_B)
++                self.mark(d, row, f"- [ ] {row}{note}")
++                self.tick(d, C1_A)
++                self.assertEqual(self.iterate(d), [T5_A, T5_B])
++                self.check_round(d)
++                self.the_row(d, T5_A, T5_B)
++
++    def test_a_wording_kept_open_on_a_line_of_its_own_is_not_retired(self) -> None:
++        for name, note in (("as the driver worded it", ""), ("with a note", " (owner: plan)")):
++            with self.subTest(name):
++                d, row = self.grouped([T5_A, T5_B], T5_A, T5_B)
++                self.mark(d, row, f"- [x] {row}", f"- [ ] {T5_B}{note}")
++                self.assertEqual(self.iterate(d), [T5_B])
++
++    def test_an_edited_tick_that_could_be_another_row_retires_nothing(self) -> None:
++        """The grouped row and this round's IMPL row of the label open alike. With a note added,
++        the ticked line could be an edit of either, so it is read as neither — whichever of the
++        two §6 lists first. Control: the same tick, with no IMPL row it could be."""
++        like_a = "T5 Judgment — confirm the merged and closed prior art by a tracker search"
++        like_now = "T5 Judgment — there is no remote here, so look the issue up in the tracker"
++        for name, wordings, review, impl_row, raised_by in (
++                ("the IMPL row is listed first", (T5_A, T5_B), _review(),
++                 like_a, {"review": _review(_impl(like_a))}),
++                ("the grouped row is listed first", (T5_NOW, T5_A, T5_B), _review(T5_NOW),
++                 like_now, {"leaves": {"check-advisory-adversary.md":
++                                       f"- NEEDS-HUMAN [impl] — {like_now}\n"}})):
++            for round_, expected in (({"review": review, **raised_by}, [T5_A, T5_B]),
++                                     ({"review": review}, [])):
++                with self.subTest(name, expected=expected):
++                    d, row = self.grouped([T5_A, T5_B], *wordings, **round_)
++                    self.assertEqual(impl_row in self.rows(d), bool(expected), "precondition")
++                    noted = f"{row} — accepted"
++                    self.assertTrue(autoiterate._same_finding(impl_row, noted), "precondition")
++                    self.tick(d, row, noted)
++                    self.assertEqual(self.iterate(d), expected)
++
++    def test_a_line_that_shows_one_wording_clears_only_that_one(self) -> None:
++        """One row per entry is what an older harness rendered. The human may also cut a grouped
++        row down to one wording. Either way the ticked line shows one question, not the group."""
++        for name, lines in {
++            "the entry's own text": [f"- [x] {T5_A}", f"- [ ] {T5_B}"],
++            "with a note, the other row deleted": [f"- [x] {T5_A} (checked, none found)"],
++            "with a note, the other row open with one": [f"- [x] {T5_A} (checked)",
++                                                         f"- [ ] {T5_B} (owner: plan)"],
++        }.items():
++            with self.subTest(name):
++                d, row = self.grouped([T5_A, C1_A, T5_B], T5_A, T5_B)
++                self.mark(d, row, *lines)
++                self.assertEqual(self.iterate(d), [C1_A, T5_B])
++
++    def test_an_older_summarys_gate_row_ticked_as_it_stands_still_retires(self) -> None:
++        d = self.bundle([FLAKY, T5_A], gates=[_gate("C4 x")])
++        self.mark(d, T5_A, f"- [ ] {T5_A}", f"- [x] {FLAKY}")
++        self.assertEqual(self.iterate(d), [T5_A])
++
++    def test_a_plan_finding_in_a_ticked_row_does_not_reopen(self) -> None:
++        """An iterate-do keeps the plan advisory, so its findings have a record of their own
++        (#603). A tick on the row that shows one clears it like the entries beside it; a finding
++        the human left open, in the row or on a line of its own, stays open. One with a row of
++        its own is cleared by an exact tick and by no other, as before."""
++        plan = {"plan-advisory-x.md":
++                _bullets(C1_B, BARE) + f"\n{assemble.LEAF_COMPLETE_TRAILER}\n"}
++        for raised, ledger in (("this round only", [C1_A]), ("deferred before too", [C1_B, C1_A])):
++            for name, lines, still_open in (
++                    ("ticked", ["- [x] ROW"], []),
++                    ("ticked, with a note", ["- [x] ROW — accepted"], []),
++                    ("ticked, and kept open on its own line",
++                     ["- [x] ROW", f"- [ ] {C1_B} (owner: plan)"], [C1_B]),
++                    ("left open", ["- [ ] ROW"], [C1_A, C1_B])):
++                with self.subTest(name, raised=raised):
++                    d, row = self.grouped(ledger, C1_A, C1_B, leaves=plan)
++                    self.mark(d, row, *(ln.replace("ROW", row) for ln in lines))
++                    self.tick(d, BARE, f"{BARE} (see the brief)")
++                    self.assertEqual(self.iterate(d), [e for e in ledger if e in still_open])
++                    self.assertTrue((d / "plan-advisory-x.md").exists(), "precondition")
++                    self.check_round(d)
++                    rows = "\n".join(self.rows(d))
++                    self.assertEqual([w for w in (C1_A, C1_B) if w in rows], still_open)
++                    self.assertIn(BARE, rows, "an edited tick does not clear it")
++
++
++class WhatStaysAsItWas(_Bundle):
++    """(f): without a readable ledger to add to it, §6 is this round's rows, one each."""
++
++    REVIEW = _review(T5_NOW, T5_A, C1_A)       # two wordings of one label, both of this round
++
++    def test_with_no_ledger_section6_is_byte_identical(self) -> None:
++        gates = [_gate("C4 x", flaky=True, attempts=["fail", "pass"]), _gate("C4 y", "fail"),
++                 _gate("C4 z", "unverifiable")]
++        d = self.bundle(None, gates=gates, review=self.REVIEW)
++        section = (d / "SUMMARY.md").read_text(encoding="utf-8").rsplit("## 6. ", 1)[1]
++        self.assertEqual(
++            section.split("\n## 7.", 1)[0],
++            "NEEDS-HUMAN — items the human must clear before sign-off\n"
++            f"- [ ] {T5_NOW}\n- [ ] {T5_A}\n- [ ] {C1_A}\n- [ ] {_V} — {_FITNESS}\n"
++            f"- [ ] C4 z unverifiable — o\n- [ ] {FLAKY}\n- [ ] C4 y FAILED (gating) — o\n")
++
++    def test_an_unreadable_ledger_adds_one_fixed_row_and_is_not_rewritten(self) -> None:
++        d = self.bundle(None, review=self.REVIEW)
++        before = self.rows(d)
++        (d / _LEDGER).write_text("{not json", encoding="utf-8")
++        assemble.assemble_summary(d, self.cfg)
++        self.assertEqual(self.rows(d), [*before, autoiterate.UNREADABLE_LEDGER_ITEM])
++        self.tick(d, T5_A)
++        self.sign_off(d, "iterate-do")
++        self.assertEqual((d / _LEDGER).read_text(encoding="utf-8"), "{not json")
++
++
++if __name__ == "__main__":
++    unittest.main()

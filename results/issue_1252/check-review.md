@@ -1,0 +1,17 @@
+Fix #1252 so prose and explicit no-dependency markers stay out of Summary §6 and Do-exit adjudication, while named dependencies and deliberately empty markers remain visible.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines four declaration forms, the intended prefix expansion, and the accepted empty-marker behavior, with outcomes for both readers and Summary §6 (`brief.md:5`, `brief.md:19`, `brief.md:56`). |
+| C2 Reproduction (red pre-fix) | PASS | With the production patch stashed, the eight-test suite reported 50 assertion failures, including bogus `none` declarations from both readers and extra rows in §6 (`template/tests/test_dependency_marker_prose.py:193`, `template/tests/test_dependency_marker_prose.py:271`, `gate-logs/C4-verify.log:824`). |
+| C3 Change | PASS | The change stays within the approved single-line classification and prefix scope, and §6 and Do exit share the same declaration decision (`template/src/pdca_harness/assemble.py:441`, `template/src/pdca_harness/assemble.py:1126`, `template/src/pdca_harness/dependency_halt.py:87`). |
+| C4 Verification (red→green) | PASS | After restoring the patch, all 96 tests across the new regression suite and three required companion suites passed locally. The frozen C4 log independently records the eight tests passing with the fix (`template/tests/test_dependency_marker_prose.py:255`, `gate-logs/C4-verify.log:14`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Preserve `NEEDS-HUMAN external dependency: none --- debug adapter — unavailable on CI` as a named declaration. The brief excludes `---` from its reason separators, yet both readers returned `[]` and the §6 test with this declaration produced zero rows, hiding the gap (`brief.md:21`, `template/src/pdca_harness/assemble.py:1075`, `template/tests/test_dependency_marker_prose.py:271`). |
+| T1 Structure | PASS | Both consumers use the same deterministic classifier, and the regression exercises both production entry points plus Summary assembly (`template/src/pdca_harness/dependency_halt.py:87`, `template/tests/test_dependency_marker_prose.py:183`, `template/tests/test_dependency_marker_prose.py:268`). |
+| T2 Shape | PASS | Local docs lint, the 80-page render and internal-link audit, the relative-link and ADR checks, and their tests passed. Both frozen docs gates also show clean renders (`docs/04-do.md:300`, `gate-logs/T2-docs.log:15`, `gate-logs/host-ci-docs.log:14`). |
+| T3 Runtime | PASS | The frozen run records 62 successful root tests and a successful 4,198-test driver run with five skips. The four parser-related suites also passed locally (`gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3894`). |
+| T4 Contribution | N/A | Check deferred the contribution audit because the PR description had yet to be drafted. The required substantive audit runs at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the recorded prior-art dispositions still cover the reviewed base — the brief records the by-path merged and closed/rejected search, and the disposable target has one synthetic commit and no remote for independent history verification (`brief.md:61`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether retaining blank or ambiguous declarations is an acceptable sign-off cost for keeping real dependency gaps visible to both §6 and Do exit (`brief.md:54`, `brief.md:56`, `template/src/pdca_harness/assemble.py:1119`). |
+
+<!-- pdca:leaf-complete -->
