@@ -1,0 +1,19 @@
+Review of #981, which confines credential reads for Codex Check reviewers and advisories and reports whether they can start under that policy.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm prior art for the launch and doctor changes before sign-off. The brief records path-based merged and closed-unmerged searches for `leaf_confine.py` and `families.py`. The supplied one-commit target and gate logs cannot establish coverage for `leaves.py` and `doctor.py` (`brief.md:55`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed and the new test retained, both real Codex entry points exposed the decoy and the offline assertions also failed (`template/tests/test_codex_check_leaf_confine.py:846`, `gate-logs/C4-verify.log:1265`). |
+| C3 Change | PASS | The patch covers the two Check launch sites, their posture reporting, and the shipped configuration guidance, as scoped in the brief (`template/src/pdca_harness/leaves.py:6392`, `template/src/pdca_harness/leaves.py:7092`, `template/pdca.toml.jinja:690`). |
+| C4 Verification (red→green) | PASS | The independent stash/pop run went from 135 failed assertions to all 25 tests passing on Codex CLI 0.179.0. All three live tests ran for both roles, matching the gate’s green run (`template/tests/test_codex_check_leaf_confine.py:807`, `gate-logs/C4-verify.log:185`). |
+| C5 Causal adequacy | PASS | The named permission profile replaces the legacy mode that allowed the reads. The required pre-spawn proof runs before untrusted work, and the live regressions exercise both production launch sites against the real CLI (`template/src/pdca_harness/families.py:476`, `template/src/pdca_harness/leaves.py:973`, `template/tests/test_codex_check_leaf_confine.py:846`). |
+| T1 Structure | PASS | The same deterministic preflight and startup-error path serve both Check roles, and the confinement module’s import boundary tests passed (`template/src/pdca_harness/leaves.py:6301`, `template/src/pdca_harness/leaves.py:1425`, `template/tests/test_leaf_confine_boundary.py:157`). |
+| T2 Shape | PASS | Independent docs lint, the 80-page render and internal-link audit, and the workflow’s Markdown link and ADR checks passed. Both frozen docs runs reported clean renders (`.github/workflows/docs-check.yml:44`, `gate-logs/T2-docs.log:15`, `gate-logs/host-ci-docs.log:14`). |
+| T3 Runtime | PASS | The other eight changed test modules ran 362 tests with one local skip for missing `bashwalker`. The frozen full suite ran 62 root and 4,323 driver tests with zero failures and five driver skips (`gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3890`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The contribution gate deferred its substantive audit to publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Make the limits of doctor’s posture result explicit or evaluate the target-specific check. With real Codex, doctor returned exit 0 and `OK` for both roles. Check settled both as never started when handed a target inside a denied directory. Doctor’s temporary proof lacks the target that Check validates (`template/src/pdca_harness/doctor.py:265`, `template/src/pdca_harness/leaf_confine.py:1043`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the instance can migrate its bypass-configured reviewer to the confined profile and whether doctor reporting belongs in this issue. Check work that requires escalation will need a different route at upgrade (`brief.md:21`, `brief.md:56`, `docs/05-check.md:1247`). |
+
+Additional live checks on the patched tree confirmed that both Check roles denied a cwd write in `read-only` mode and blocked loopback connections by default. Both connected to a local test endpoint with `network_access = true`. The production import scan and patch whitespace check passed.
+
+<!-- pdca:leaf-complete -->
