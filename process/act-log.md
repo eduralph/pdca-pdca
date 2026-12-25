@@ -3049,3 +3049,117 @@ Open Act items (owner: the human; revisit at the next review):
   files any by hand.
 - #1180: no plan-advisory NEEDS-HUMAN row says the instance's `run-verify.sh` is missing
   from the target.
+
+# Act review — 2026-12-24 — cycles considered: issue_642, issue_710, issue_898, issue_909, issue_933, issue_957, issue_981, issue_1006, issue_1252, issue_1253
+
+Twenty-seventh Act review (held 2026-12-25 against the index frozen 2026-12-24). Ten
+bundles, all `merged-wider`. 642 is a split close with no patch (children 1252 and 1253).
+PRs on eduralph/pdca-harness: 909 → #1239, 957 → #1245, 898 → #1248, 1006 → #1254, 1252 →
+#1262, 1253 → #1264 (all merged); 710 → #1265 and 933 → #1274 (open), 981 → #1275 (draft).
+The index lists 210 bundles; the other 200 were handled at earlier reviews. **No process
+delta.** Nine issues filed upstream and six comments.
+
+## What the cycles' records exposed
+
+- **Reading free Markdown keeps costing rounds (710, 1252).** All three of 710's
+  auto-iterate rounds hit fences, comments or quoted headings in `SUMMARY.md`, and its PR
+  review added #1267, #1268, #1270 and #1273. 1252's Markdown lookahead drove most of the
+  findings in rounds 1–3 and was dropped at the re-plan. The harness has no shared reader:
+  seven places parse the bundle files with their own regexes. Known upstream as #607, with
+  #712 as the planned fix. 898 had the same trouble with bash until it moved to bashwalker.
+- **Publish can push a fix straight onto the base branch (933's build notes).** With
+  `push.default = upstream`, the push at `publish.py:360` updates the base and creates no
+  fix branch. Act reproduced it in a scratch repo with the same git commands. This machine
+  does not set that option. Filed as #1276.
+- **The longest cycles were brief problems.** 642, 898, 909, 957 and 1252 took 4–8 rounds
+  and were sent back to Plan eight times in total: a contradictory brief (957), a stale
+  premise (909), decisions left open (898, 909), a slice too big (642), a rule not worth its
+  code (1252). #1093, #1151 and #1152 cover part of this.
+- **Deferred findings outlive the brief they were raised against.** 957 carried 47 into its
+  final §6, 909 carried 31 and 898 carried 24. 957's sign-off calls them mostly stale.
+- **The codex reviewer was refused by the vendor's content filter on 933's final round.**
+  The bundle was accepted with the placeholder review, after an ad-hoc re-run of the same
+  prompt completed with no FAIL.
+- **Correction to the 2026-12-15 entry.** It says there were no codex reviewer failures and
+  no `*.error.log` that wave. 1127 had three (`iteration-v1`, `-v5`, `-v6`), all
+  content-filter refusals according to the codex session logs.
+- **The adversary was killed at its 16 GB memory bound twice (898 final, 957 v4).** 898's
+  run executed generated shell that recursed. Already handled by pdca-pdca#191 (`f8bfb0d`).
+- **Sign-off follow-ups are still not filed at publish (eighth review in a row).** Only 957
+  (#1244) and 642 (a comment on #712) had theirs on the tracker.
+- **Rounds to pass:** 1006: 1, 981: 2, 1253: 2, 710: 3, 933: 3, 642: 4 (split), 957: 6,
+  909: 7, 898: 8, 1252: 8. Median 3.5 (2026-12-15: 1.5).
+- **Size backstop:** it fired on 1252 at 18 KB, on rounds alone. It also fired on 710, 933
+  and 981, which were large and were accepted whole.
+- **Expected repeats, no action:** T5 / C1 prior-art rows (#575, #913), fitness-to-purpose
+  rows, plan-advisory benefit lines, and "tracker record is missing" rows on split children
+  (#761).
+
+## Process deltas
+
+None, agreed with the human. Considered and not taken: a brief-template and `plan-cases`
+rule on how a slice may read a text format. bashwalker already covers bash, and the Markdown
+readers are harness code, so the fix belongs upstream (#607, #712).
+
+Revisited and not taken: moving `[leaves.reviewer]` (`pdca.toml:460`) off `codex`. The cause
+is now known, a re-run was enough on 933, and a Claude reviewer would share the builder's
+vendor. The fix is the retry in #1105, with #1126 for the missing cause.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness, no milestone set (the human sets it):
+
+- 933: publish pushes onto the base branch with `push.default = upstream` →
+  https://github.com/eduralph/pdca-harness/issues/1276
+- 933: publish's stash and staging defects →
+  https://github.com/eduralph/pdca-harness/issues/1277
+- 933: the driver's other git in a refused checkout →
+  https://github.com/eduralph/pdca-harness/issues/1278
+- 710: a session can delete an open §6 row and accept passes; two smaller gaps →
+  https://github.com/eduralph/pdca-harness/issues/1279
+- 981: managed approval settings, `network_access` docs, repeated `--json` →
+  https://github.com/eduralph/pdca-harness/issues/1280
+  - Upgrade entry for users whose codex reviewer bypasses the sandbox, to ship with PR
+    #1275: https://github.com/eduralph/pdca-harness/issues/1280#issuecomment-8070990427
+- 909: docs overclaims, `_open_tree` through a link, `host_ci` cells and the rest →
+  https://github.com/eduralph/pdca-harness/issues/1281
+- 1006: the builder's own denies are not compared with a carried `allowRead` →
+  https://github.com/eduralph/pdca-harness/issues/1282
+- 957 / 909 / 898: findings deferred against an old brief return after a re-plan →
+  https://github.com/eduralph/pdca-harness/issues/1283
+- 898 / 1252 / 1253: P3 roll-up → https://github.com/eduralph/pdca-harness/issues/1284
+
+Evidence added:
+
+- #607 (Markdown readers, with a table of them):
+  https://github.com/eduralph/pdca-harness/issues/607#issuecomment-8070712939
+- #712: https://github.com/eduralph/pdca-harness/issues/712#issuecomment-8070713252
+- #719: https://github.com/eduralph/pdca-harness/issues/719#issuecomment-8070713565
+- #1095: https://github.com/eduralph/pdca-harness/issues/1095#issuecomment-8070713896
+- #1105: https://github.com/eduralph/pdca-harness/issues/1105#issuecomment-8070714180
+- #1126: https://github.com/eduralph/pdca-harness/issues/1126#issuecomment-8070714511
+
+Decided: 1006's fix (PR #1254) is **not** backported to `release/0.60` (human, 2026-12-25).
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **981: change the reviewer's `argv` (`pdca.toml:466`) when this instance upgrades to a
+  release that includes PR #1275.** That release refuses a reviewer that bypasses the
+  sandbox.
+- **Codex reviewer:** revisit the family if refusals continue once #1105's retry has landed.
+- Carried from earlier reviews: 918's clean full T3 run on the publish host; the empty
+  `pr_url` in 893 / 894 (the status display is now #1231).
+- Closed: instance #123 and #124 (both done).
+- Carried, open upstream, no new filing: #575, #636, #761, #1093, #1094, #1117, #1128–#1130,
+  #1132, #1180, #1191, #1210–#1216, #1244.
+
+## How effectiveness will be judged
+
+- #1276: publish with `push.default = upstream` creates the fix branch and leaves the base
+  where it was.
+- #712: no build round is spent on reading §6 or §9 out of Markdown.
+- #1283: after a re-plan, the final §6 holds no finding about a superseded brief.
+- #1105 / #1126: no bundle reaches sign-off with a placeholder review caused by a refusal,
+  and an error log names the cause when one happens.
+- #1095: `publish.json` carries follow-up issue numbers, and neither Act nor the human files
+  any by hand.
