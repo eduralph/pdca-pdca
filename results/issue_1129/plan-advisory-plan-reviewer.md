@@ -1,0 +1,25 @@
+# Plan review — issue 1129 / do-accepts-another-worktree-readded
+
+I tried to fault the root cause, the success criterion, the scope and the target, and could not fault any of them. Every citation I checked holds at `02a45db` (HEAD of the target):
+
+- `_scan_git` is at `do_safety.py:1589`, with the `dirs` record at `:1656-1665`.
+- `_moved` is at `:1692`.
+- `_git_redirects` is at `:1778`, and its `through()` gate before listing and reading is at `:1899-1905`.
+- The `_GIT_MOVED` line is at `:1111`.
+- `docs/04-do.md:457-459` says "neither undone nor refused", and `:501-503` says "even one holding the same bytes, is named". The contradiction is real.
+- `worktree.py:1353` (`overflow_remove`) and `:1419` (`_overflow_create`) are where the issue's `worktree.py:1338-1345` and `:1473` now sit.
+- The test cells cited are at `:1248-1275`, and the helper `_a_git_dir_swapped` is at `:1219`.
+- A linked-target fixture already exists at `test_builder_sandbox.py:1293`, so (d)'s last clause has something to build on.
+- `leaves.py:5402-5408` (`_lane_head_kept`) checks only the lane, its git dir and the common dir, as the brief says.
+
+The issue's own second option ("loosen the strict identity check to the paths the driver itself writes or runs git through") is what the brief takes. The brief adds content-judging so that a replaced directory is not simply skipped. That fits the same fix; it is not a second change. The findings below are about how the test is made and one gap in the scope wording.
+
+- NEEDS-HUMAN — **The red→green depends on how the filesystem hands out inodes, and the proposed fixture does not fix that.** The brief's Falsifiability says: "When the filesystem hands the freed inode back, the same sequence is accepted today. So the fixture must take the freed inodes between the remove and the add (Plan made a few directories in the common dir) and must assert that the entry's … identity differs." Making "a few directories" does not guarantee anything. ext4, btrfs, tmpfs and APFS hand out inodes differently. When the new identity happens to equal the old one, the required "identity differs" assertion fails on the patched tree too. That makes (a) and (b) flaky in CI, not just weak at C4. The brief also leaves those directories in the real common dir, where later fixture asserts and scans will see them. Revise it to a deterministic method: open the old entry, or `worktrees/`, with `os.open(path, os.O_RDONLY)` before `git worktree remove`, and close it only after the `add`. While that descriptor is open, the kernel cannot reuse the inode, so the new directory always has a different identity on every filesystem and the identity assertion can never be the thing that fails. If the brief keeps the current approach, it should at least say whether an equal identity skips the test or fails it.
+
+- NEEDS-HUMAN — **The scope wording "`worktrees/` with no lane in it" misses the case where the target is itself a linked worktree.** In that case `worktrees/` holds the target's own git dir even with `cfg.worktree = False`. Git cannot empty it, and the driver's git in the target goes through it, which is the same reason the brief gives for refusing a lane-occupied `worktrees/` ("git never empties it while the lane's entry is there"). Under the Cases as written ("`worktrees/` replaced, no lane → each entry in it is a replaced or new one, judged as above"), the result is still a refusal: the target's own entry is replaced, and (d) refuses that. But it is refused for the wrong reason and only indirectly. A Do who codes from the Scope line could accept that `worktrees/` and read through it. Change the line to "`worktrees/` with neither a lane's entry nor the target's own git dir in it". Then add a (d) cell: no lane, target is a linked worktree, `worktrees/` replaced → refused, naming `worktrees/`. The fixture at `:1293` can carry this cell.
+
+- NEEDS-HUMAN — **I could not check "Conflicts with: 1287" and the wave order from these inputs.** There is no `dependency-state.json`, and `sources/` is empty. It is declared as a conflict, not a `Depends on`, so it cannot strand this bundle. But the Ordering note says 1287 "may touch `do_safety.py`". If 1287 lands first and touches `_git_redirects` or `_moved`, the line citations in this brief (`:1692`, `:1778`, `:1886-1935`) go stale. The human should confirm the 1129 → 1287 order at sign-off.
+
+- NEEDS-HUMAN — **Which way the issue is resolved is still the human's decision.** Issue #1129 asks the maintainer to "pick one". The brief picks loosening, and its Residual (a builder may swap another worktree's git dir for a copy that reads as git's) is accepted on the argument that HEAD is edited in place and is not checked today. I checked that argument: `docs/04-do.md:460-487` audits only `commondir`, `gitdir` and `config.worktree`, so it holds. The brief already records this under "Supersedes"; this bullet only notes that it has to be confirmed on #1129 before publish, not after.
+
+<!-- pdca:leaf-complete -->
