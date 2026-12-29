@@ -1,0 +1,17 @@
+Review of #1297, which makes PDCA commands respect an unfinished beat’s hold and tell the operator how to release the bundle.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm merged and closed/rejected prior art for the remaining changed paths. The brief records path-level searches for the listed command files, with no results for `flow.py`, `unfinished.py`, or `state.py`. The disposable checkout has one commit and no remote, so it cannot settle those gaps. `brief.md:51` |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed and its test retained, all 44 tests ran and produced 137 assertion failures, including the named flow and held-bundle command cases. `template/tests/test_unfinished_commands.py:419`, `gate-logs/C4-verify.log:2484` |
+| C3 Change | PASS | Named-command refusal, batch skipping, and archived-bundle recovery all serve the same hold policy. The diff leaves the record format and window-opening protocol intact. `template/src/pdca_harness/flow.py:4050`, `template/src/pdca_harness/publish.py:1216` |
+| C4 Verification (red→green) | PASS | All 44 tests passed after the patch was restored. The local run reproduced both legs of the frozen verifier. `template/tests/test_unfinished_commands.py:272`, `gate-logs/C4-verify.log:2487` | |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Bind the pushed commit and draft PR to the contribution texts that passed T4. In a local rerun, a surviving gate row replaced both texts after T4 and before the push. Publish returned 0 and sent both replacements, which failed the same contribution checker. `template/src/pdca_harness/publish.py:90`, `template/src/pdca_harness/publish.py:387`, `template/src/pdca_harness/publish.py:448` |
+| T1 Structure | PASS | The command refusals and exit codes remain deterministic, and the changes to merge use the existing host path. The edited ADR was Proposed on the base, so the docs immutability rule allows the edit. `template/src/pdca_harness/flow.py:4055`, `template/src/pdca_harness/merge.py:957`, `docs/design/adr/0026-an-unfinished-beat-holds-its-bundle.md:4` |
+| T2 Shape | PASS | Independent lint, site render, link audit, repository link scanner, ADR index and checker tests passed. The two frozen docs logs also show clean render and link audits. `.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:10`, `gate-logs/host-ci-docs.log:10` |
+| T3 Runtime | PASS | All 222 related tests rerun locally passed. The frozen full suite ran 62 root tests and 4,702 driver tests with five skips. The disposable checkout has no prior-release tags for the update-compatibility leg. `tests/test_update_compat.py:246`, `gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3891` |
+| T4 Contribution | N/A | The contribution text is absent by design at Check. The substantive audit runs at publish. `gate-logs/T4-contribution.log:10` |
+| T5 Judgment | NEEDS-HUMAN [impl] | A dependent in none mode must wait on the held prerequisite and name its record. In a CSV rerun, a killed gate’s planted branch in a held brief instead drove the dependent’s refusal and told the operator to change its target or drop the dependency. `template/src/pdca_harness/waves.py:278`, `template/src/pdca_harness/waves.py:519` |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide at sign-off whether operators can recover safely from held archived prerequisites and distinguish an already completed host action from an action they should retry. `docs/05-check.md:835`, `docs/05-check.md:840` |
+
+<!-- pdca:leaf-complete -->
