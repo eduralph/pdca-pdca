@@ -25,7 +25,7 @@ from pdca_harness import leaves                      # noqa: E402
 from pdca_harness.config import Config               # noqa: E402
 
 # The tiers, as the ladder orders them. `model` is the CLI id in argv; `effort` the flag.
-BASE = ("sonnet", "high")
+BASE = ("claude-opus-5-6", "medium")
 HIGH_ROUTE = ("opus", "xhigh")
 ESCALATED = ("opus", "xhigh")
 
@@ -103,14 +103,14 @@ class LeafPolicy(unittest.TestCase):
             self.assertEqual(_tier(leaves.select_builder(d, self.cfg, attempt)), HIGH_ROUTE)
 
     def test_brief_pin_overrides_the_difficulty_route(self) -> None:
-        d = self._bundle(difficulty="high", do_model="sonnet")
+        d = self._bundle(difficulty="high", do_model="base")
         self.assertEqual(_tier(leaves.select_builder(d, self.cfg, 1)), BASE)
 
     def test_every_variant_is_pinnable_by_name(self) -> None:
         """A roster entry no brief can name, and no `when` selects, is dead config. The
         codex tier carries no CLI model flag on purpose — its default is left to codex."""
         expected = {
-            "sonnet":   ("sonnet", "high"),
+            "base":     BASE,
             "fable":    ("fable", "high"),
             "opus":     ("opus", "xhigh"),
             "opus-max": ("opus", "max"),
