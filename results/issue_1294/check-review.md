@@ -1,0 +1,17 @@
+Review #1294, which keeps unfinished gate-run evidence from advancing a bundle after the driver dies or cannot restore its files.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm the affected-path prior-art coverage before sign-off. The brief records a dated search of merged and closed work, but the supplied target has one synthetic base commit and no PR refs, so the path-by-path coverage cannot be independently checked from this bundle (brief.md:63). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, four real-SIGKILL tests ran and produced five state assertion failures, including `COMPLETE` after a planted accept where the fresh reader owed `HELD` (template/tests/test_unfinished_gate_run.py:686). |
+| C3 Change | PASS | The patch covers both gate rounds and the pre-accept entry points in this slice. The decision record assigns the other windows and post-accept commands to their follow-up slices (docs/design/adr/0026-an-unfinished-beat-holds-its-bundle.md:84). |
+| C4 Verification (red→green) | PASS | After the pre-fix assertion failures, the restored patch passed all 117 tests locally, including killed and normally completed runs with a directory as the test path (template/tests/test_unfinished_gate_run.py:2133, gate-logs/C4-verify.log:10). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Keep an active settler from making an unfinished run appear alive on Windows. Reproducing its exclusive-only lock semantics on Linux made the same changed bundle read `HELD → COMPLETE → HELD` as a settler acquired and released the lock. The production-import check passed (template/src/pdca_harness/unfinished.py:367, template/src/pdca_harness/unfinished.py:409, template/src/pdca_harness/unfinished.py:470, gate-logs/C5-prod-path.log:10). |
+| T1 Structure | PASS | The gate watch records the open window before executing rows, and the deterministic state reader checks the hold before interpreting any bundle evidence (template/src/pdca_harness/gates.py:1270, template/src/pdca_harness/state.py:522). |
+| T2 Shape | PASS | Local docs lint, the 82-page render and internal-link audit, the relative-link and ADR-index scans, and the docs checker tests passed (gate-logs/T2-docs.log:10, gate-logs/host-ci-docs.log:10, .github/workflows/docs-check.yml:40). |
+| T3 Runtime | PASS | The local adjacent suites passed 214 tests. The frozen logs show all 62 root render and update-compat tests passed and the full driver suite finished with 4,514 tests and five skips (gate-logs/T3-suite.log:95, gate-logs/T3-suite.log:3902). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The contribution gate deferred and its substantive audit runs at publish (gate-logs/T4-contribution.log:10). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Tell the operator about every record needed to release a linked bundle. In a local SIGKILL run through an alias, deleting the only record named in the hold left the bundle `HELD` on its target's record (template/src/pdca_harness/unfinished.py:497, template/src/pdca_harness/unfinished.py:863, docs/11-troubleshooting.md:63). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the recovery workflow fits operators after a killed gate run. They must establish that the old row has exited, review the changed files, and explicitly release a hold that may have come from their own edits (docs/11-troubleshooting.md:55). |
+
+<!-- pdca:leaf-complete -->
