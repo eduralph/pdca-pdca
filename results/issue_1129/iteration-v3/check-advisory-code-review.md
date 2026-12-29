@@ -1,0 +1,22 @@
+# Advisory code review — issue 1129 (do-accepts-another-worktree-readded)
+
+Lens: correctness bugs the patch introduces, plus reuse, simplification and efficiency. Every line cited is on the patched tree at `$PDCA_TARGET`. Gate evidence I read: C4 is red before the fix (51 of 100 tests fail) and green after it (100 of 100); T3 passes 4424 tests.
+
+**Verdict: I found no correctness defect in this diff on either lens.** There are no NEEDS-HUMAN items. I checked the paths below and they hold:
+
+- `template/src/pdca_harness/do_safety.py:1947`–`1996` (`look`): an entry that is another directory now (`as_then` False) is judged with `then = {}`, so nothing read at launch counts for or against it. All findings in such an entry go to `leave`, never `fix`, so nothing is written there, which matches (c). Before any finding counts, the path's identity is compared with the descriptor held open (`:1989`). Because the descriptor stays open, the inode cannot be handed out again, so a match means the same directory. There are three races, and each fails closed or is caught later:
+  - the lane's entry swapped after the filter at `:2027`: `mine` is still True and `then` is empty, so its `gitdir` reads as "put back" and is named;
+  - the target's own entry swapped there: the final `through(links.target)` at `:2046` catches it;
+  - an entry git removes mid-look: the next look finds nothing and leaves it to git.
+- `do_safety.py:1899`–`1915` (`fix`) and `:1735` (`_put_back`): a put-back opens the parent directory, compares its identity with the recorded one, then writes through `dir_fd`. That keeps a repair bound to the directory that was checked, which was the iteration-2 finding. The other caller, `leaves.py:5436`, uses the default `at=None`, so it still works by path as before. `shutil.rmtree(..., dir_fd=)` needs Python 3.11, and `template/pyproject.toml.jinja:10` already requires `>=3.11`. Linux accepts an `O_PATH` descriptor as the `dir_fd` for `openat`, `renameat`, `unlinkat` and `fstatat`.
+- `do_safety.py:2019`–`2028`: `worktrees/` is still refused before it is listed whenever the lane's or the target's git dir is in it (`ours`). That covers (d). A `worktrees/` replaced by a link is still removed, not followed (`:2030`).
+- `do_safety.py:1323` (`_static_common`, which now returns a tuple): the only call site is `:1625`. `leaves.py:102` imports it by name only, and `tests/test_do_safety_boundary.py:62` lists only the name. No caller is left with the old return shape. `_GitLinks.target` is None when the target is not a linked worktree (`:1675`), so separate-git-dir checkouts and submodules are not affected.
+- Tests: (a) and (b) keep the old directories open across the remove and the add, and they assert that the identity really changed (`_re_add`, `_made_anew`), so a fixture that lost the fault fails rather than passes. The four restated `…same_bytes…` cells and the `worktrees/`-beside-a-lane cell match the brief's list of existing cells this changes. The rubric's class "Tests CI does not run": the changed code is imported by `test_do_safety_boundary.py` and `test_builder_sandbox.py`, and both ran in T3.
+
+Minor notes. These are P3 and non-blocking, so they are not NEEDS-HUMAN:
+
+- `template/src/pdca_harness/do_safety.py:2011`: `... and not through(common)` repeats the `through(common)` already computed at `:2002` as `in_common`, which this same condition also tests. It walks and re-stats every step of the common dir a second time. The `fix(own, ...)` beside it does not re-check, so the asymmetry reads as accidental. If the intent is to look again after reading `config.worktree`, a one-line comment would say so. Otherwise the second call can go.
+- `do_safety.py:2033`: when an entry is replaced under all 8 looks, it goes into `moved`. The refusal line then calls it "no longer the directory that stood there when the builder launched". That is broadly true, but it does not say the check gave up because the directory kept changing while it looked. This only affects wording; the result still fails closed. A distinct sentence would help whoever reads the refusal.
+- `template/tests/test_builder_sandbox.py:1658`–`1725` (`_owner_at`, `_owner_at_each_call`): this runs a full Do for every filesystem call the check makes, and asserts more than 10 of them. It is cheap today: the whole file runs in about 9 seconds in C4. But the cost grows with every syscall added to `_git_redirects`, so someone may later want to cap it or sample calls. Nothing to do now.
+
+<!-- pdca:leaf-complete -->
