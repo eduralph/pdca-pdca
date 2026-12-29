@@ -1,0 +1,21 @@
+Review #1296, which preserves a bundle hold when the driver dies before checking a sign-off session’s edits to §9 or cannot restore the section.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines observable crash, unreadability, cleanup and release outcomes for both session routes and identifies #1294 as the base prerequisite (`brief.md:5`, `brief.md:20`). |
+| C2 Reproduction (red pre-fix) | PASS | On the stashed base, fresh CLI reads returned COMPLETE after a single or batch session wrote acceptance, after access to a mode-000 bundle was restored, and after the driver failed to restore §9 (`template/tests/test_unfinished_signoff.py:293`, `template/tests/test_unfinished_signoff.py:433`, `template/tests/test_unfinished_signoff.py:545`). |
+| C3 Change | NEEDS-HUMAN | Decide whether to approve an exception to criterion (g) so the existing gate-run test can assert the sign-off record required by case (h) where it previously asserted an empty record list (`brief.md:12`, `brief.md:38`, `template/tests/test_unfinished_gate_run.py:1218`). |
+| C4 Verification (red→green) | PASS | The four focused regressions went red to green independently. All 242 local patched tests passed, including both modules from the frozen gate (`gate-logs/C4-verify.log:10`, `gate-logs/C4-verify.log:112`, `gate-logs/C4-verify.log:1218`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | P2. Restore the prior record when SIGINT lands after a sign-off window is written and before it is registered for rollback. The batch can lose its gate-run record before the sign-off session starts, leaving later commands without a baseline for changes outside §9 (`template/src/pdca_harness/flow.py:195`, `template/src/pdca_harness/flow.py:205`, `template/src/pdca_harness/unfinished.py:320`). |
+| T1 Structure | PASS | Both sign-off entry points share deterministic record and reconciliation code. The regression exercises the shipped CLI and the production-import scan passed independently (`template/src/pdca_harness/flow.py:969`, `template/src/pdca_harness/flow.py:4573`, `template/tests/test_unfinished_gate_run.py:536`, `gate-logs/C5-prod-path.log:10`). |
+| T2 Shape | PASS | Independent docs lint, the 82-page render and internal-link audit, relative-link and ADR checks, and their test suites passed (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:15`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | The frozen run passed the 62-test root suite and the 4,646-test offline driver suite with five skips. The two-lane case that failed in the previous round passed on the supplied checkout (`gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3891`, `template/tests/test_flow_forged_sibling_publish.py:1384`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check and the substantive audit runs at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm merged and closed/rejected prior art for the additional changed paths before settling scope. The brief records searches for four paths, and the disposable checkout provides only a synthetic base commit (`brief.md:48`, `template/src/pdca_harness/unfinished.py:828`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the §9-only hold and the documented recovery choices meet operator needs when a sign-off session outlives its driver and leaves ticks, notes or a decision behind (`docs/05-check.md:766`, `docs/05-check.md:778`, `docs/05-check.md:786`). |
+
+In the patched CLI, I delivered SIGINT to `pdca flow 7 8 --no-publish` immediately before the first window entered the batch's rollback map. The child exited on SIGINT before starting sign-off. The only durable record changed from `gates` to `sign-off`. The current interrupt test delivers its interrupt before opening the second window, after the first window is registered. Cover the earlier interruption point as well (`template/src/pdca_harness/flow.py:205`, `template/tests/test_unfinished_signoff.py:166`, `template/tests/test_unfinished_signoff.py:696`).
+
+The prior-art note names `flow.py`, `signoff.py`, `hold.py`, and ADR-0025. The supplied evidence leaves the path search for `unfinished.py`, `cli.py`, `docs/05-check.md` and both touched test files unresolved (`brief.md:48`).
+
+<!-- pdca:leaf-complete -->

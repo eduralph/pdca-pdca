@@ -1,0 +1,17 @@
+Review of #1295, which should hold a bundle when a killed or refused Do leaves unchecked changes from its builder or sizer.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm merged and closed or rejected work on the shared record and additional documentation paths before sign-off. The brief records path-based triage for the main Do paths and cites the rejected #1287 attempt, and the one-commit target cannot corroborate or extend that search (`brief.md:52`, `brief.md:53`). |
+| C2 Reproduction (red pre-fix) | PASS | With the patch stashed, four regression cases failed at eight state assertions. Fresh CLI processes reported `COMPLETE`, `BUILT`, or `PLANNED` after a kill or refusal that should have held the bundle (`template/tests/test_unfinished_do.py:130`, `template/tests/test_unfinished_do.py:300`, `template/tests/test_unfinished_do.py:356`). |
+| C3 Change | NEEDS-HUMAN | Confirm that this slice should revise gate-run recovery and update the command reference and upgrade guide. The brief lists the Do guide and a conditional troubleshooting edit (`brief.md:48`, `docs/05-check.md:753`, `docs/08-command-reference.md:123`, `docs/10-upgrading-an-instance.md:125`). |
+| C4 Verification (red→green) | PASS | After restoring the patch, all 288 tests across the six C4 modules passed locally, including the SIGKILL and non-root permission cases that were red on the base (`gate-logs/C4-verify.log:10`, `gate-logs/C4-verify.log:2161`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Reproduced a missed hold after a clean Do left its record behind. Appending a newline to the copied `patch.diff` still gave `BUILT`, and `pdca gates` exited 0 once the record directory was writable. The leftover record excludes accepted output from every later comparison, so it cannot detect changes after judgment (`template/src/pdca_harness/do_safety.py:1084`, `template/src/pdca_harness/unfinished.py:272`, `docs/05-check.md:757`). |
+| T1 Structure | PASS | The driver records the comparison before either command starts and refuses launch when it cannot persist the record, keeping the decision in deterministic code (`template/src/pdca_harness/leaves.py:2764`, `template/src/pdca_harness/leaves.py:5812`). |
+| T2 Shape | PASS | Local docs lint, the 82-page render and link audit, the host docs checkers, and `git diff --check` passed. The frozen host gate also recorded a clean render and link audit (`gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | The frozen run completed 62 root-suite tests and 4,599 offline driver tests with five skips. The six affected modules also passed independently against the patched target (`gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3890`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The gate was deferred and performs the substantive audit at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Add a fresh-process regression that changes a copied patch while the judged record remains, then restores the accepted bytes. The existing post-judgment test adds Check and sign-off files, leaving the copied-output hold and release untested (`template/tests/test_unfinished_do.py:486`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide at sign-off whether the hold and release behavior gives operators enough information to recover safely when unattended flow stops with potentially untrusted evidence (`docs/04-do.md:1159`, `docs/04-do.md:1173`). |
+
+<!-- pdca:leaf-complete -->

@@ -1,0 +1,19 @@
+# Advisory code review: issue_1296 (unfinished sign-off holds the bundle)
+
+Two lenses: bugs the patch introduces, and reuse or simplification. Every `path:line` below is under `template/` on the patched target. All gates pass, including T3 (root suite and driver suite). No P1 or P2 bug turned up. The items below are P3 or decisions for the human.
+
+- NEEDS-HUMAN [human] — **(g) "No existing assertion changes" is not literally met.** `template/tests/test_unfinished_gate_run.py:1217-1220` replaces the #1294 assertion `(self._reads(), self._records()) == (AWAITING_SIGNOFF, [])` with "the leftover record is now the session's (`window == "sign-off"`)". The Case "a leftover record … replaced by the session's in one step" (brief.md:38) requires this change, so the brief contradicts itself. The patch follows the Case, which is the right reading. A human should still confirm that (g) yields to that Case, because a later reviewer will otherwise flag it again.
+
+- NEEDS-HUMAN [human] — **An `UNRESTORED` whose §9 does read as before stops nobody later, while leg (d) says it should.** `_put_back_signoff` can return `UNRESTORED` after §9 was put back. This happens when `reopen_hidden_rows` raises (`src/pdca_harness/flow.py:295`) and moving the file aside then fails. `_end_signoff` keeps the record (`flow.py:248`, `keep=True`), but the record covers §9 only. So `found()` sees nothing different, and `_holds_nothing` (`src/pdca_harness/unfinished.py:745`) just tells the operator to reopen the hidden §6 rows by hand "as none stops at the bundle". A later `pdca flow` then reads `AWAITING_SIGNOFF` and can apply a leftover `signoff-decision` while §6 rows stay hidden from C6. The line warns about this and says what to do, and it matches the brief's "What is compared → §9 and nothing else". It still differs from (d), "a later process reads HELD". Someone has to decide between accepting that limit and making the record hold whenever it is kept after `UNRESTORED`.
+
+- NEEDS-HUMAN [impl] — **In the batch path, one bundle's unexpected error now stops the whole wave.** `_open_signoff` catches only `unfinished.Unrecorded` (`flow.py:198`). `open_window` re-raises every exception that is not an `OSError` (`unfinished.py:862`). In the batch, `_open_signoff(cfg, chunk)` runs outside any per-bundle `_isolate` (`flow.py:4573`). So an unexpected error for one bundle (a `ValueError` or `JSONDecodeError` from judging its leftover, for example) undoes the records of the whole chunk and leaves `_drive_wave`. Before the patch, the per-bundle `unfinished.may_write` did not raise there. This fails closed (records are undone and no session starts), so it is P3. It conflicts with the batch Case, though: "One whose record cannot be written is left out of the session with a line; the others go on." Suggested fix: in `_open_signoff`, treat any `Exception` from `open_window` like `Unrecorded` for that bundle's names.
+
+- Reuse and simplification: nothing further. `_at_once` replaces the inline FIFO-safe opener in `_live`, and `_section_9` reuses it. `signoff_digest` hashes exactly the inputs `put_back_signoff` compares (`_around` plus the §9 span), so there is no second definition of what "§9 changed" means. `Window.undo` is idempotent (`_release` empties `_open`), so the repeated `undo()` on a bundle's alias entries in `_open_signoff`'s `except BaseException` is harmless.
+
+Checked and found clean:
+- `_put_back_all` deduplicates aliases, and `_end_signoff` gives one answer for all names, so the alias issue from iteration 2 is closed.
+- An empty chunk runs no session (`leaves.run_signoff_batch` returns early).
+- `left(d)` now keeps `unsettled` bundles out of both the wave's exit test and `_warn_abandoned`, so the wrong-budget-line issue from iteration 2 is closed.
+- `_section_9` sees `FileNotFoundError` as absent, and any other read error, a FIFO or a non-regular file as held.
+
+<!-- pdca:leaf-complete -->
