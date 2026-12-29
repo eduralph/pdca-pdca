@@ -1,0 +1,546 @@
+diff --git a/docs/04-do.md b/docs/04-do.md
+index 11dbaa9..9c60fd7 100644
+--- a/docs/04-do.md
++++ b/docs/04-do.md
+@@ -456,7 +456,9 @@ git's) and never followed through a symbolic link:
+   `.git` and the main checkout's `config.worktree`.
+ - **After the builder stops**, however it ended, and before copy-in. Only what git itself
+   never does counts, so another lane's or a person's git meanwhile is neither undone nor
+-  refused, and nothing is written into an entry git is adding or removing:
++  refused — a `git worktree remove` then `add` of the same name included, which leaves
++  another directory in that entry's place — and nothing is written into an entry git is
++  adding or removing:
+   - the lane's `.git`, and its own entry's `commondir` and `gitdir`, must read as
+     recorded, and its entry must still be there (git finds no repository in the lane
+     without it, and nothing can put it back);
+@@ -498,15 +500,29 @@ git's) and never followed through a symbolic link:
+   in the lane goes through — the `HEAD` check below runs no git in the lane and leaves the
+   launch record. So a builder that swaps its lane or the common dir for a link to another
+   repository has nothing written into that repository. The common dir, the lane and the
+-  lane's entry are held to this whatever is found there. `worktrees/` and every other entry
+-  there are held to it before anything in them is listed or read: one replaced by another
+-  directory, even one holding the same bytes, is named. One git removed meanwhile
+-  (`git worktree remove` or `prune`, which also remove an emptied `worktrees/`) is not: it
++  lane's entry are held to this whatever is found there, even a directory holding the same
++  bytes; so are the target checkout's own entry, when the target is a linked worktree (the
++  driver's git runs in the target, and with a lane the next Do adds from it), and
++  `worktrees/` while the lane's entry or the target's is in it (git never empties it while
++  either is there) — each before anything in it is listed or read. Another worktree's
++  entry, and a `worktrees/` holding neither, that is another real directory now is judged
++  by what it holds, as an entry made since launch is (#1129): `git worktree remove` then
++  `add` of the same name gives an entry a new directory, and removing the last worktree
++  removes `worktrees/`, which the next `add` makes again. Nothing read there at launch
++  counts for or against it — an identity that could not be read then, or an entry that was
++  no directory then, included. What reads as git's passes; anything else is named, copy-in
++  is refused, and nothing is written there, not even the `../..` a new entry's `commondir`
++  would get. One git removed meanwhile (`git worktree remove` or `prune`) is not named: it
+   holds nothing to read, and is left to git. One made since launch must be a directory,
+-  never a link. A link on the way that was there at launch and is still the same one
+-  (macOS's `/var`, a linked `$HOME/src`) is gone through as before. Put back what stood
+-  there; for the lane, remove what stands at its path and run `git worktree prune`, and the
+-  next Do makes it again.
++  never a link; a link where a recorded directory stood is removed or named, never
++  followed. A link on the way that was there at launch and is still the same one (macOS's
++  `/var`, a linked `$HOME/src`) is gone through as before. Put back what stood there; for
++  the lane, remove what stands at its path and run `git worktree prune`, and the next Do
++  makes it again.
++
++  A builder that swaps another worktree's entry for a copy that reads as git's is no longer
++  named. That gives it nothing new: it can already make such an entry under another name,
++  or edit the old one's `HEAD` in place, and neither is refused.
+ 
+ **Symbolic links there are not supported.** Git never makes one on those paths. A link
+ found there refuses Do (before launch) or copy-in (after), naming the link; a worktree you
+diff --git a/template/src/pdca_harness/do_safety.py b/template/src/pdca_harness/do_safety.py
+index caf28e0..507a811 100644
+--- a/template/src/pdca_harness/do_safety.py
++++ b/template/src/pdca_harness/do_safety.py
+@@ -1320,28 +1320,34 @@ def _git_symlinks(common: Path, entries: list[os.DirEntry]) -> list[Path]:
+     return list(dict.fromkeys(links))
+ 
+ 
+-def _static_common(primary: Path, links: list[Path]) -> Path | None:
+-    """The common git dir of checkout ``primary``, worked out from the files alone — no git
+-    is run, since git follows exactly what this is checking. ``.git`` a directory: that one;
+-    a ``gitdir:`` file: the git dir it names, or that dir's own ``commondir`` target. None
+-    when it cannot tell; a link a builder could have made on the way goes into ``links``."""
++def _static_git_dirs(primary: Path, links: list[Path]) -> tuple[Path | None, Path | None]:
++    """The git dir and the common git dir of checkout ``primary``, worked out from the files
++    alone — no git is run, since git follows exactly what this is checking. ``.git`` a
++    directory: that one, both times; a ``gitdir:`` file: the git dir it names, and that dir's
++    own ``commondir`` target (the git dir itself when it has none). None where it cannot tell;
++    a link a builder could have made on the way goes into ``links``."""
+     dotgit = Path(primary) / ".git"
+     if _is_link(dotgit, links):
+-        return None
++        return None, None
+     try:
+         mode = os.lstat(dotgit).st_mode
+     except OSError:
+-        return None
++        return None, None
+     if stat.S_ISDIR(mode):
+-        return dotgit
++        return dotgit, dotgit
+     body = _link_state(dotgit)
+     if not (isinstance(body, bytes) and body.startswith(b"gitdir: ")):
+-        return None
++        return None, None
+     git_dir = _walk(dotgit.parent, body[8:], links)
+     if git_dir is None:
+-        return None
++        return None, None
+     pointed = _link_state(git_dir / "commondir")
+-    return git_dir if pointed is None else _walk(git_dir, pointed, links)
++    return git_dir, (git_dir if pointed is None else _walk(git_dir, pointed, links))
++
++
++def _static_common(primary: Path, links: list[Path]) -> Path | None:
++    """The common git dir of checkout ``primary`` (:func:`_static_git_dirs`)."""
++    return _static_git_dirs(primary, links)[1]
+ 
+ 
+ def _same(a: Path | None, b: Path | None) -> bool:
+@@ -1584,6 +1590,17 @@ class _GitLinks(NamedTuple):
+     #                                         # its ``worktrees/`` and each entry there, the
+     #                                         # lane worktree and its git dir: its
+     #                                         # :func:`_dir_id` at launch (:func:`_moved`)
++    held: frozenset[Path] | None = None       # those of ``dirs`` the driver's own git goes
++    #                                         # through: each step of the way to the common
++    #                                         # dir, the lane worktree, the lane's git dir and
++    #                                         # the target checkout's own git dir (its entry
++    #                                         # in ``worktrees/`` when it is a linked
++    #                                         # worktree). Only these must stand as at launch;
++    #                                         # another worktree's git dir, or a
++    #                                         # ``worktrees/`` holding neither of those
++    #                                         # entries, replaced by a real directory is
++    #                                         # judged by what it holds (:func:`_replaced`).
++    #                                         # None: every one of ``dirs`` is held
+ 
+ 
+ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+@@ -1605,15 +1622,17 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+     (:func:`_git_links`): ``worktree.ensure`` made that lane, so it must have its ``.git``,
+     and what stands at each step of the way to every directory the check once the builder
+     stops reads, writes or runs git in is recorded too (:attr:`_GitLinks.dirs`), never
+-    refused on (#1089). ``when`` ends the "was not started" of a refusal line."""
++    refused on (#1089), with which of those the driver's own git goes through
++    (:attr:`_GitLinks.held`, #1129). ``when`` ends the "was not started" of a refusal
++    line."""
+     if not os.path.lexists(target / ".git"):
+         return None  # no git checkout (or no checkout): no git metadata, and no lane git
+     links: list[Path] = []
+     found: list[Path] = []
+     entries: list[os.DirEntry] = []
+-    gitfile = lane = common = None
++    gitfile = lane = common = own = None
+     try:
+-        common = _static_common(target, links)
++        own, common = _static_git_dirs(target, links)
+         if common is not None:
+             try:
+                 entries = _worktree_entries(common)
+@@ -1654,6 +1673,7 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+     if common is None or found:  # no common dir worked out, with no link to blame: the .git
+         raise _refuse(d, _not_git_line(found or [target / ".git"], when))
+     dirs: dict[Path, tuple | None] | None = None
++    held: frozenset[Path] | None = None
+     if made:
+         # `worktrees/` is recorded only if it is there: one made since is new (`_moved`).
+         wts = common / "worktrees"
+@@ -1663,7 +1683,14 @@ def _scan_git(d: Path, target: Path, lane_wt: Path | None, *, made: bool,
+             for step in _steps(Path(at)) if at is not None else ():
+                 if step not in dirs:
+                     dirs[step] = _dir_id(step)
+-    return _GitLinks(common, seen, gitfile, ids, lane, dirs)
++        # What the driver's own git goes through (#1129): the lane's and the target's own git
++        # dirs as `worktrees/` lists them too, should their files spell them otherwise — and
++        # with either there, `worktrees/` itself, which git never empties while it is.
++        theirs = [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)
++                  and (_same(Path(e.path), lane) or _same(Path(e.path), own))]
++        held = frozenset(step for at in (common, lane_wt, lane, own, *theirs)
++                         if at is not None for step in _steps(Path(at)))
++    return _GitLinks(common, seen, gitfile, ids, lane, dirs, held)
+ 
+ 
+ def _git_hold_before_do(d: Path, cfg: Config, target: Path, *, lane: bool) -> None:
+@@ -1689,23 +1716,54 @@ def _git_links(d: Path, wt: Path | None, target: Path) -> _GitLinks | None:
+     return _scan_git(d, target, wt, made=True, when="")
+ 
+ 
+-def _moved(links: _GitLinks, p: Path) -> Path | None:
+-    """The first step of the way to directory ``p`` (:func:`_steps`) that no longer stands as
+-    it did when the builder launched (#1089), or None when each still does. A step recorded
+-    then (:attr:`_GitLinks.dirs`) must be the same file now (:func:`_dir_id`), so a link on
+-    the way that was there then is gone through as then; one made since (a new
+-    ``worktrees/``, or a new git dir there) must be a directory itself, never a link.
+-    Another directory, a link where a directory was or the reverse, nothing, or a step that
+-    cannot be read is that step — and with nothing recorded, ``p`` itself. Never raises."""
++def _standing(links: _GitLinks, p: Path) -> tuple[Path | None, bool]:
++    """How the way to directory ``p`` stands now against the record at launch: the first step
++    that no longer stands as it did (:func:`_moved`), or None; and whether a step before it,
++    or any step when there is none, is a real directory that replaced the one recorded where
++    the driver's own git does not go (:func:`_replaced`). Never raises."""
+     dirs = links.dirs
+     if dirs is None:
+-        return p
++        return p, False
++    held = links.held
++    replaced = False
+     for step in _steps(p):
+         now = _dir_id(step)
+-        if (step in dirs and (dirs[step] is None or now != dirs[step])) \
+-                or (step not in dirs and (now is None or now[2] != stat.S_IFDIR)):
+-            return step
+-    return None
++        real = now is not None and now[2] == stat.S_IFDIR
++        if step not in dirs:
++            if not real:
++                return step, replaced
++        elif dirs[step] is None or now != dirs[step]:
++            if not real or held is None or step in held:
++                return step, replaced
++            replaced = True
++    return None, replaced
++
++
++def _moved(links: _GitLinks, p: Path) -> Path | None:
++    """The first step of the way to directory ``p`` (:func:`_steps`) that no longer stands as
++    it did when the builder launched (#1089), or None when each still does. A step recorded
++    then (:attr:`_GitLinks.dirs`) that the driver's own git goes through
++    (:attr:`_GitLinks.held`: the common dir and the way to it, the lane worktree, the lane's
++    git dir, the target checkout's own git dir) must be the same file now (:func:`_dir_id`),
++    so a link on the way that was there then is gone through as then; one made since (a new
++    ``worktrees/``, or a new git dir there) must be a directory itself, never a link. Another
++    directory, a link where a directory was or the reverse, nothing, or a step that cannot be
++    read is that step — and with nothing recorded, ``p`` itself. Any other recorded step —
++    another worktree's git dir, or a ``worktrees/`` holding neither the lane's nor the
++    target's — may be another real directory now (#1129): ``git worktree remove`` then
++    ``add`` of the same name makes one, and so does the next ``add`` once the last
++    ``remove`` took ``worktrees/`` away. That is not this step, but replaced
++    (:func:`_replaced`); a link or nothing there still is. Never raises."""
++    return _standing(links, p)[0]
++
++
++def _replaced(links: _GitLinks, p: Path) -> bool:
++    """Whether directory ``p`` is, or lies in, a real directory that replaced the one recorded
++    at launch — or one whose identity could not be read then, or that was no directory then
++    — where the driver's own git does not go (:func:`_moved`, #1129). Nothing read there at
++    launch counts for or against what it holds now: it is judged as a git dir made since
++    launch is, and nothing is written into it (:func:`_git_redirects`). Never raises."""
++    return _standing(links, p)[1]
+ 
+ 
+ def _name_moved(links: _GitLinks, p: Path, moved: list[Path]) -> bool:
+@@ -1813,14 +1871,19 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+ 
+     Nothing is put back or removed in or beyond a directory that no longer stands as it did
+     when the builder launched (:func:`_moved`, #1089): each such directory is named instead,
+-    and copy-in is refused. The common dir, the lane worktree and the lane's git dir are held
+-    to that whatever is found there, for the driver's git goes through them next, and nothing
+-    in a common dir that moved is read; ``worktrees/`` and every other git dir in it, before
+-    anything there is listed or read — one replaced by another directory, even one holding
+-    the same bytes, is named. One git has removed meanwhile (``git worktree remove`` /
+-    ``prune``) holds nothing to read, and is left to git. A link at the last step — the
+-    lane's ``.git``, ``worktrees/``, a git dir in it — is still removed or replaced, never
+-    followed."""
++    and copy-in is refused. What the driver's git goes through next is held to that whatever
++    is found there, even a directory holding the same bytes: the common dir, the lane
++    worktree, the lane's git dir, the target checkout's own git dir, and ``worktrees/`` while
++    one of those git dirs is in it — before anything there is listed or read. Another
++    worktree's git dir, or a ``worktrees/`` holding neither, that is another real directory
++    now (``git worktree remove`` then ``add`` of the same name, or the next ``add`` once the
++    last ``remove`` took ``worktrees/`` away) is judged by what it holds, as a git dir made
++    since launch is (:func:`_replaced`, #1129), with nothing read there at launch counting for
++    or against it; what is not git's there is named and nothing is written into it, not even
++    the ``../..`` a new git dir's ``commondir`` gets. One git has removed meanwhile (``git
++    worktree remove`` / ``prune``) holds nothing to read, and is left to git. A link at the
++    last step — the lane's ``.git``, ``worktrees/``, a git dir in it — is still removed or
++    replaced, never followed."""
+     if links is None:
+         return [], []
+     common, before, gitfile, lane = links.common, links.seen, links.gitfile, links.lane
+@@ -1856,23 +1919,35 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+               "Do's lane: its owner may have done it) — check it before git runs there again.",
+               file=sys.stderr)
+ 
+-    def settings_kept(f: Path, *, removing: bool, copied: bool) -> bool:
++    def unwritten(f: Path, what: str) -> None:  # refused, in a git dir that was replaced
++        if through(f.parent):
++            return
++        changed.append(f)
++        print(f"leaves: {d.name} — {json.dumps(str(f))} {what}, in a directory that replaced "
++              "the one there when the builder launched; nothing was written there — check it "
++              "before git runs there again.", file=sys.stderr)
++
++    def settings_kept(f: Path, *, removing: bool, copied: bool, fresh: bool = False) -> bool:
+         """Whether config.worktree ``f`` changed only as git or its owner's sparse checkout
+         would have it, against its launch reading — and, when ``copied`` (a git dir ``git
+-        worktree add`` may have filled), against git's copy of each launch reading."""
+-        was, now = before.get(f), _link_state(f, _CONFIG_READ_MAX)
++        worktree add`` may have filled), against git's copy of each launch reading. ``fresh``:
++        in a git dir that replaced the one recorded (:func:`_replaced`), read as one made
++        since launch is: nothing recorded there counts."""
++        was = None if fresh else before.get(f)
++        now = _link_state(f, _CONFIG_READ_MAX)
+         if was == "?":  # no content was read at launch: the same file, or gone with it
+             return (now == "?" and _lstat_id(f) == ids.get(f)) or (now is None and removing)
+         return now == was or _inert(now, was, copies if copied else ())
+ 
+     def commondir_kept(p: Path, now: bytes | str | None, *, mine: bool,
+-                       removing: bool) -> bool:
++                       removing: bool, fresh: bool) -> bool:
+         """Whether git dir ``p``'s ``commondir`` reads as git leaves it: ``../..``, as it read
+         at launch, missing while git adds or removes another worktree, or — in another
+         worktree's recorded git dir — another spelling of this same repository, as the hold
+-        takes it (:func:`_commondir_ok`). A new git dir's must be exactly ``../..``."""
++        takes it (:func:`_commondir_ok`). A new git dir's, or one that replaced the one
++        recorded (``fresh``), must be exactly ``../..``."""
+         f = p / "commondir"
+-        recorded, was = f in before, before.get(f)
++        recorded, was = (False, None) if fresh else (f in before, before.get(f))
+         if now == _COMMONDIR or (recorded and isinstance(now, bytes) and now == was):
+             return True
+         if now is None:
+@@ -1907,28 +1982,41 @@ def _git_redirects(d: Path, links: _GitLinks | None) -> tuple[list[Path], list[P
+         # A link at `worktrees/` is not followed, but removed: git in a lane then fails, closed.
+         if in_common and os.path.islink(wts):
+             fix(wts, None)
++        # A `worktrees/` that replaced the one recorded, with neither the lane's nor the
++        # target's own git dir in it (#1129): every git dir there is judged as one made since
++        # launch is, and nothing is written there.
++        fresh_wts = listed and _replaced(links, wts)
+         for entry in entries:
+             p = Path(entry.path)
+             if not entry.is_dir(follow_symlinks=False):
+-                if before.get(p) != "?" or os.path.islink(p):
++                if fresh_wts and not os.path.islink(p):
++                    unwritten(p, "is no git dir")
++                elif before.get(p) != "?" or os.path.islink(p):
+                     fix(p, None)
+                 continue
+             mine = _same(p, lane)
++            # Another worktree's git dir that replaced the one recorded (`git worktree remove`
++            # then `add` of that name), or one in such a `worktrees/`: judged by what it holds,
++            # as a new one is, with nothing read there at launch counting for or against it —
++            # and what is not git's is named, never written (#1129). Never the lane's: a lane
++            # git dir replaced is named before anything in it is read (`_moved`).
++            fresh = not mine and (fresh_wts or _replaced(links, p))
++            put = (lambda f, _want: unwritten(f, "is not as git leaves it")) if fresh else fix
+             f_cd, f_gd, f_cw = (p / n for n in _GIT_LINK_FILES)
+             cd, gd = _link_state(f_cd), _link_state(f_gd)
+-            cd_was, gd_was = before.get(f_cd), before.get(f_gd)
++            cd_was, gd_was = (None, None) if fresh else (before.get(f_cd), before.get(f_gd))
+             # Git deletes a worktree's tree before its git dir, and prunes a git dir only once
+             # its tree is gone: a file missing from such a git dir is git's, not the builder's.
+             removing = not mine and _backlink(p, gd_was if gd is None else gd) == "gone"
+-            if not commondir_kept(p, cd, mine=mine, removing=removing):
+-                fix(f_cd, cd_was if isinstance(cd_was, bytes) else _COMMONDIR)
++            if not commondir_kept(p, cd, mine=mine, removing=removing, fresh=fresh):
++                put(f_cd, cd_was if isinstance(cd_was, bytes) else _COMMONDIR)
+             verdict = _gitdir_change(p, gd, gd_was, mine=mine, removing=removing)
+             if verdict == "put back":
+-                fix(f_gd, gd_was if isinstance(gd_was, bytes) else None)
++                put(f_gd, gd_was if isinstance(gd_was, bytes) else None)
+             elif verdict == "name":
+                 leave(f_gd, "was made while the builder ran and names a tree that does not "
+                             "name it back (see `git worktree list`)")
+-            if settings_kept(f_cw, removing=removing, copied=not mine):
++            if settings_kept(f_cw, removing=removing, copied=not mine, fresh=fresh):
+                 continue
+             if mine:
+                 cw_was = before.get(f_cw)
+diff --git a/template/tests/test_builder_sandbox.py b/template/tests/test_builder_sandbox.py
+index 3806613..6e4d78f 100644
+--- a/template/tests/test_builder_sandbox.py
++++ b/template/tests/test_builder_sandbox.py
+@@ -1219,10 +1219,12 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
+     def _a_git_dir_swapped(self, lane: bool, swapped: str, *, plant: bool = True) -> None:
+         """Another worktree's git dir, there at launch, is in a new directory once the builder
+         stops: ``swapped`` is that git dir itself, or the `worktrees/` holding it. ``plant``:
+-        its `commondir` then names the stand-in, and `../..` put back would go into a
+-        directory that is not the one recorded at launch; else the new directory holds the
+-        very bytes read at launch, so only what stands there tells it apart. Either way it is
+-        named, and nothing in it is listed, read or written."""
++        its `commondir` then names the stand-in — no git dir `git worktree add` leaves —, so
++        it is judged by what it holds (#1129): named, the file or its directory, and nothing
++        is written there, not even the `../..` a git dir made since launch would get. Else the
++        new directory holds the very bytes read at launch, and only a directory the driver's
++        own git goes through — `worktrees/` beside a lane — is still refused for being
++        another: named, and nothing in it listed, read or written."""
+         self.cfg.worktree = lane
+         entry = _git_dir(self._other_lane())
+         moved = entry if swapped == "git dir" else entry.parent
+@@ -1238,11 +1240,15 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
+         with spying:
+             err = self._copy_in_refused(swap)
+         self.assertTrue(self.swapped)  # the fixture holds the fault
+-        self.assertEqual([p for p in read if p == moved or moved in p.parents], [],
+-                         f"it was listed or read once it was replaced\n{err}")
+         self.assertEqual((entry / "commondir").read_bytes(), planted,
+                          f"it was written into the new directory\n{err}")
+         self.assertEqual(_put_back_under(err, moved), [], err)
++        if plant:
++            named = (entry / "commondir", entry, moved)
++            self.assertTrue(any(json.dumps(str(p)) in self._refusal(err) for p in named), err)
++            return
++        self.assertEqual([p for p in read if p == moved or moved in p.parents], [],
++                         f"it was listed or read once it was replaced\n{err}")
+         self.assertIn(json.dumps(str(moved)), self._refusal(err))
+ 
+     def test_a_git_dir_swapped_in_worktrees_with_no_lane_is_not_written_through(self) -> None:
+@@ -1255,23 +1261,44 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
+             self) -> None:
+         self._a_git_dir_swapped(lane=True, swapped="git dir")
+ 
+-    # The same, with the new directory holding the very bytes read at launch: nothing there
+-    # needs putting back, so only a check made before anything there is read catches it.
+-    def test_a_git_dir_swapped_for_the_same_bytes_with_no_lane_refuses_copy_in(self) -> None:
+-        self._a_git_dir_swapped(lane=False, swapped="git dir", plant=False)
++    # The same, with the new directory holding the very bytes read at launch. Another
++    # worktree's git dir, or a `worktrees/` holding no git dir the driver's git goes through,
++    # is then judged by what it holds and accepted (#1129: `test_another_worktree_re_added_*`
++    # below); `worktrees/` with the lane's git dir in it is still refused, before anything
++    # there is read — git never empties it while the lane's git dir is there.
++    def test_a_git_dir_swapped_for_the_same_bytes_with_no_lane_is_accepted(self) -> None:
++        self._swapped_for_a_copy(lane=False, swapped="git dir")
+ 
+-    def test_a_worktrees_dir_swapped_for_the_same_bytes_with_no_lane_refuses_copy_in(
++    def test_a_worktrees_dir_swapped_for_the_same_bytes_with_no_lane_is_accepted(
+             self) -> None:
+-        self._a_git_dir_swapped(lane=False, swapped="worktrees", plant=False)
++        self._swapped_for_a_copy(lane=False, swapped="worktrees")
+ 
+-    def test_another_git_dir_swapped_for_the_same_bytes_beside_a_lane_refuses_copy_in(
++    def test_another_git_dir_swapped_for_the_same_bytes_beside_a_lane_is_accepted(
+             self) -> None:
+-        self._a_git_dir_swapped(lane=True, swapped="git dir", plant=False)
++        self._swapped_for_a_copy(lane=True, swapped="git dir")
+ 
+     def test_a_worktrees_dir_swapped_for_the_same_bytes_beside_a_lane_refuses_copy_in(
+             self) -> None:
+         self._a_git_dir_swapped(lane=True, swapped="worktrees", plant=False)
+ 
++    def _swapped_for_a_copy(self, lane: bool, swapped: str) -> None:
++        """Another worktree's git dir, or the `worktrees/` holding it with no lane there, is
++        a copy of itself once the builder stops: what it holds reads as git leaves it, so
++        Do reaches BUILT, nothing names it and nothing is written into it (#1129)."""
++        self.cfg.worktree = lane
++        entry = _git_dir(self._other_lane())
++        moved = entry if swapped == "git dir" else entry.parent
++        kept: dict[str, object] = {}
++
++        def swap(rec: dict) -> None:
++            self._swap(moved)
++            kept.update(_tree(moved))
++
++        _rec, err = self._launched(_Fake(act=swap))
++        self.assertTrue(self.swapped)  # the fixture holds the fault
++        self.assertNotIn(str(moved), err)
++        self.assertEqual(_tree(moved), kept, f"it was written into\n{err}")
++
+     def test_another_worktree_removed_meanwhile_is_left_to_git(self) -> None:
+         # Control: `git worktree remove` run while the builder runs — another lane's, a gate's
+         # overflow tree's, a person's — deletes that worktree's git dir and, with no other
+@@ -1343,6 +1370,101 @@ class TheAuditGoesThroughNoMovedDirectory(_Case):
+         self._is_kept(repo, was, said.getvalue())
+         self.assertIn(lane, changed, said.getvalue())
+ 
++    # #1129 — another worktree's owner runs `git worktree remove` then `add` of the same name
++    # while the builder runs (a person, a second `pdca`, a gate's overflow tree). Its git dir,
++    # and with no other worktree left `worktrees/` too, is then another directory with git's
++    # own content. That Do reaches BUILT. The old directories are held open across the
++    # remove and the add, so the kernel cannot hand their inodes back to the new ones: the
++    # fault is the identity changing, and each cell asserts that it did.
++    def _re_added(self, lane: bool) -> None:
++        self.cfg.worktree = lane
++        other = self._other_lane()
++        entry = _git_dir(other)
++        wts = entry.parent
++        seen: dict[str, object] = {}
++
++        def act(rec: dict) -> None:
++            was = {p: os.lstat(p) for p in (entry, wts)}
++            fds = [os.open(entry, os.O_RDONLY), os.open(wts, os.O_RDONLY)]
++            try:
++                self._git("worktree", "remove", "--force", str(other))
++                seen["worktrees gone"] = not os.path.lexists(wts)
++                self._git("worktree", "add", "-q", "--detach", str(other), "origin/main")
++            finally:
++                for fd in fds:
++                    os.close(fd)
++            now = {p: os.lstat(p) for p in (entry, wts)}
++            seen["moved"] = [p for p in (entry, wts)
++                             if (was[p].st_dev, was[p].st_ino) != (now[p].st_dev,
++                                                                   now[p].st_ino)]
++            seen["tree"] = _tree(entry)
++
++        _rec, err = self._launched(_Fake(act=act))
++        self.assertEqual(_git_dir(other), entry, "re-added under another name")
++        # The fixture holds the fault: the git dir is another directory, and with no lane
++        # `worktrees/` went and is another one too; beside a lane it stays.
++        self.assertEqual(seen["moved"], [entry] if lane else [entry, wts], err)
++        self.assertEqual(seen["worktrees gone"], not lane, err)
++        self.assertNotIn(str(entry), err)
++        self.assertEqual(_tree(entry), seen["tree"], f"it was written into\n{err}")
++
++    def test_another_worktree_re_added_beside_a_lane_reaches_built(self) -> None:
++        # (a)
++        self._re_added(lane=True)
++
++    def test_the_only_other_worktree_re_added_with_no_lane_reaches_built(self) -> None:
++        # (b): its `remove` took `worktrees/` away, and the `add` made it again.
++        self._re_added(lane=False)
++
++    def test_a_common_dir_swapped_for_a_copy_of_itself_refuses_copy_in(self) -> None:
++        # (d): the common dir, the lane worktree, the lane's git dir and `worktrees/` while the
++        # lane's git dir is in it are the driver's own git's way, refused whatever stands
++        # there; this is the common dir as a copy holding the same bytes (the lane worktree,
++        # its git dir and `worktrees/` beside the lane: the cells above).
++        self._new_lane_then_bundle()
++        spy, ran = self._git_after_the_swap()
++        with spy:
++            err = self._copy_in_refused(lambda rec: self._swap(self.common))
++        self.assertTrue(self.swapped)  # the fixture holds the fault
++        self.assertEqual(_put_back_under(err, self.common), [], err)
++        self.assertEqual(self._ran_in(ran, self.wt), [], f"git ran in the lane\n{err}")
++        self.assertIn(json.dumps(str(self.common)), self._refusal(err))
++
++    def _linked_target_swapped(self, lane: bool, swapped: str) -> None:
++        """(d): the target checkout is a linked worktree of another checkout, as in
++        `test_a_target_swapped_beside_its_common_dir…`: its own git dir — or, with no lane,
++        the `worktrees/` holding it — is a copy of itself holding the same bytes once the
++        builder stops. The driver's git runs in the target either way: refused, naming that
++        directory, with nothing put back there and no git run in the target."""
++        self.cfg.worktree = lane
++        feature = self.tmp / "feature"
++        self._git("worktree", "add", "-q", "--detach", str(feature), "origin/main")
++        self.cfg.repo_checkouts = {"org/repo": str(feature)}
++        own = _git_dir(feature)
++        moved = own if swapped == "git dir" else own.parent
++        spying, read = self._reads_after_the_swap()
++        spy, ran = self._git_after_the_swap()
++        with spy, spying:
++            err = self._copy_in_refused(lambda rec: self._swap(moved))
++        self.assertTrue(self.swapped)  # the fixture holds the fault
++        self.assertEqual(_put_back_under(err, moved), [], err)
++        self.assertEqual(self._ran_in(ran, feature), [], f"git ran in the target\n{err}")
++        self.assertEqual([p for p in read if p == moved or moved in p.parents], [],
++                         f"it was listed or read once it was replaced\n{err}")
++        self.assertIn(json.dumps(str(moved)), self._refusal(err))
++
++    def test_a_linked_targets_own_git_dir_swapped_beside_a_lane_refuses_copy_in(
++            self) -> None:
++        self._linked_target_swapped(lane=True, swapped="git dir")
++
++    def test_a_linked_targets_own_git_dir_swapped_with_no_lane_refuses_copy_in(
++            self) -> None:
++        self._linked_target_swapped(lane=False, swapped="git dir")
++
++    def test_the_worktrees_dir_of_a_linked_target_swapped_with_no_lane_refuses_copy_in(
++            self) -> None:
++        self._linked_target_swapped(lane=False, swapped="worktrees")
++
+ 
+ # --------------------------------------------------------------------------------------
+ # The lane's own `.git` file: recorded before launch, put back after, for every family.

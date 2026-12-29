@@ -1,0 +1,25 @@
+Review of #1129, which should let Do accept an unrelated Git worktree re-added under the same name while preserving directory identity wherever the driver writes or runs Git.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | PASS | The brief defines observable acceptance and refusal cases, including the linked target and the no-lane case, and requires the regression fixture to verify that the directory identity changed (`brief.md:9`, `brief.md:16`, `template/tests/test_builder_sandbox.py:1404`). |
+| C2 Reproduction (red pre-fix) | PASS | Both real-Git re-add cases independently reproduced the directory-identity refusal with the production fix stashed (`template/tests/test_builder_sandbox.py:1437`, `template/tests/test_builder_sandbox.py:1440`, `reviewer-red.log:846`, `reviewer-red.log:921`). |
+| C3 Change | PASS | The patch stays within the approved audit, regression tests and documentation scope. The lane and linked target both retain identity protection in the tested replacement cases (`template/src/pdca_harness/do_safety.py:1679`, `template/tests/test_builder_sandbox.py:1731`). |
+| C4 Verification (red→green) | PASS | The independent rerun of the 90-test bundle suite had 42 failures with the production fix stashed and zero after restoring it, matching the frozen gate (`template/tests/test_builder_sandbox.py:1437`, `reviewer-red.log:957`, `reviewer-green.log:93`, `gate-logs/C4-verify.log:850`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Keep each audit observation and repair bound to the directory whose identity was checked. A real re-add during inspection still causes a false refusal in both lane modes, and the repair still resolves the path separately from its final identity check (`template/src/pdca_harness/do_safety.py:1965`, `template/src/pdca_harness/do_safety.py:1883`, `template/src/pdca_harness/do_safety.py:1754`). |
+| T1 Structure | PASS | The new tests exercise the production audit from PLANNED through `driver.advance` and assert the resulting state and on-disk contents. The frozen production-path scanner had no new file to inspect (`template/tests/test_builder_sandbox.py:225`, `template/tests/test_builder_sandbox.py:1264`, `gate-logs/C5-prod-path.log:10`). |
+| T2 Shape | PASS | The independent docs lint, 81-page render and internal-link audit passed, as did the workflow's permission-mode tests, relative-link checker and ADR index checker (`.github/workflows/docs-check.yml:40`, `.github/workflows/docs-check.yml:53`, `gate-logs/host-ci-docs.log:10`). |
+| T3 Runtime | PASS | The focused driver rerun completed 406 cases with three skips and no failures. The frozen gate also ran 62 root cases, including the release update, and 4,414 driver cases with five skips and no failures (`template/tests/test_builder_sandbox.py:1437`, `gate-logs/T3-suite.log:77`, `gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3902`). |
+| T4 Contribution | N/A | The contribution artifacts are drafted after Check. The gate deferred and its substantive audit runs at publish (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN | Confirm the merged and closed/rejected prior-art search for the changed existing test file. Plan records the searches for the production and docs paths but gives no result for `template/tests/test_builder_sandbox.py` (`brief.md:51`, `template/tests/test_builder_sandbox.py:1437`, `docs/05-check.md:1378`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the acceptance boundary meets maintainers' needs for concurrent Git maintenance and protects the directories the driver depends on, including when a re-add overlaps the audit (`docs/04-do.md:491`, `docs/04-do.md:513`). |
+
+### C5 finding
+
+**P2.** I drove `driver.advance` with an unrelated worktree whose launch `commondir` used an absolute path to the same repository, a spelling the audit accepts for an existing entry. I synchronized a real Git remove and re-add just after the audit read that file. In both lane modes Git left a new entry with `../..`, but Do remained PLANNED and named `commondir`. The classifier applied the replacement entry's rules to the old entry's bytes. The repair check also leaves an interval between verifying identity and accessing the file by path. The current race test interleaves at file reads, so it leaves that interval untested (`template/src/pdca_harness/do_safety.py:1919`, `template/src/pdca_harness/do_safety.py:1965`, `template/src/pdca_harness/do_safety.py:1880`, `template/src/pdca_harness/do_safety.py:1747`, `template/tests/test_builder_sandbox.py:1628`).
+
+### Evidence limits
+
+The reviewer target has one synthetic base commit and no release tags. The patch reverse-checks cleanly against its working tree. The local update-compatibility runner exited 77 before executing a case because no prior release tag was reachable. The full runtime verdict uses the frozen instance log, which shows the release-update cases executing and passing (`tests/test_update_compat.py:244`, `gate-logs/T3-suite.log:77`, `gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3902`).
+
+<!-- pdca:leaf-complete -->
