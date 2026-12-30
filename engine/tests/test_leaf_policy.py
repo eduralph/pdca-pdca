@@ -2,8 +2,8 @@
 
 These are config invariants, not driver behaviour — the driver already has upstream tests.
 What they pin is that THIS pdca.toml routes the way it claims to, because the failure modes
-are silent: a ladder that does not outrank the tier it escalates from re-runs the model that
-just failed, an advisory leaf whose `when` never matches costs nothing and reviews nothing,
+are silent: a ladder that sits below the tier it escalates from retries on a weaker one, an
+advisory leaf whose `when` never matches costs nothing and reviews nothing,
 and a `substring` list (wyrd-pdca stages one locally, pending upstream) raises inside
 `_when_matches` on the version vendored here.
 
@@ -25,9 +25,9 @@ from pdca_harness import leaves                      # noqa: E402
 from pdca_harness.config import Config               # noqa: E402
 
 # The tiers, as the ladder orders them. `model` is the CLI id in argv; `effort` the flag.
-BASE = ("sonnet", "high")
+BASE = ("claude-opus-5-6", "medium")
 HIGH_ROUTE = ("opus", "xhigh")
-ESCALATED = ("opus", "max")
+ESCALATED = ("opus", "xhigh")
 
 BRIEF = """\
 # Brief — issue_{id}
@@ -94,25 +94,23 @@ class LeafPolicy(unittest.TestCase):
         d = self._bundle(difficulty="low")
         self.assertEqual(_tier(leaves.select_builder(d, self.cfg, 2)), ESCALATED)
 
-    def test_escalation_outranks_the_high_difficulty_route(self) -> None:
-        """The invariant that makes iterating worth anything: a `high` bundle that failed
-        on opus/xhigh must not iterate back onto opus/xhigh."""
+    def test_a_high_difficulty_retry_stays_on_its_tier(self) -> None:
+        """A `high` bundle starts on opus/xhigh and retries there, on purpose: what changes on
+        a retry is the carry-forward, not the effort. It must never step down."""
         d = self._bundle(difficulty="high")
-        first = _tier(leaves.select_builder(d, self.cfg, 1))
-        second = _tier(leaves.select_builder(d, self.cfg, 2))
-        self.assertEqual(first, HIGH_ROUTE)
-        self.assertEqual(second, ESCALATED)
-        self.assertNotEqual(first, second)
+        self.assertEqual(_tier(leaves.select_builder(d, self.cfg, 1)), HIGH_ROUTE)
+        for attempt in (2, 3, 5):
+            self.assertEqual(_tier(leaves.select_builder(d, self.cfg, attempt)), HIGH_ROUTE)
 
     def test_brief_pin_overrides_the_difficulty_route(self) -> None:
-        d = self._bundle(difficulty="high", do_model="sonnet")
+        d = self._bundle(difficulty="high", do_model="base")
         self.assertEqual(_tier(leaves.select_builder(d, self.cfg, 1)), BASE)
 
     def test_every_variant_is_pinnable_by_name(self) -> None:
         """A roster entry no brief can name, and no `when` selects, is dead config. The
         codex tier carries no CLI model flag on purpose — its default is left to codex."""
         expected = {
-            "sonnet":   ("sonnet", "high"),
+            "base":     BASE,
             "fable":    ("fable", "high"),
             "opus":     ("opus", "xhigh"),
             "opus-max": ("opus", "max"),
