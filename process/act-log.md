@@ -3163,3 +3163,89 @@ Open Act items (owner: the human; revisit at the next review):
   and an error log names the cause when one happens.
 - #1095: `publish.json` carries follow-up issue numbers, and neither Act nor the human files
   any by hand.
+
+# Act review — 2026-12-26 — cycles considered: issue_982, issue_1129, issue_1287, issue_1294, issue_1295, issue_1296, issue_1297
+
+Twenty-eighth Act review (held 2026-12-29 against the index frozen 2026-12-26). Seven
+bundles, all `merged-wider`. 1287 is a split close with no patch (children 1294–1297). PRs on
+eduralph/pdca-harness: 1129 → #1291, 1294 → #1305, 1295 → #1307, 1296 → #1308, 1297 → #1311
+(all open), 982 → #1314 (draft). The index lists 217 bundles; the other 210 were handled at
+earlier reviews. **No process delta.** Six issues filed upstream and five comments.
+
+## What the cycles' records exposed
+
+- **The rounds were spent on real defects.** 17 rounds were rejected, 11 by the human and 6
+  by auto-iterate. In 1287 and 1294–1297, most of the human's were for ways a hold could be
+  lost, or for a hold line that misled the operator. The design stood throughout.
+- **Rounds to pass:** 982: 1, 1287: 2 (split), 1295: 2, 1129: 3, 1294: 3, 1296: 3, 1297: 3.
+  Median 3 (2026-12-24: 3.5).
+- **The size backstop fired on all six patches, and all six were accepted whole.** Four of
+  them were already the children of a split. Evidence added to #719.
+- **Sign-off follow-ups are still not filed at publish (ninth review in a row).** All six
+  bundles with a patch had some. One was serious: after a driver kill, an open §6 row can be
+  lost and a queued accept completes the bundle (1296, now #1315).
+- **The worktree-creation failure of #1218 came back in another test.** It failed T3 in
+  1296's round 2, this time on the first lane.
+- **1296's criterion "No existing assertion changes" contradicted its own Case.** The plan
+  advisory had said so, and the sign-off had to waive it. 1294 and 1297 carried the same
+  criterion without trouble.
+- **No codex reviewer refusal and no `*.error.log` this wave.**
+- **Expected repeats, no action:** T5 / C1 prior-art rows (#575 was closed 2026-12-25; this
+  instance still runs v0.60.0), fitness-to-purpose rows, plan-advisory benefit lines (8–14
+  findings, every brief revised), and "tracker record is missing" rows on split children
+  (#761).
+
+## Process deltas
+
+None. Act proposed this; the human approved the filings below and raised no delta.
+Considered and not taken: a planner rule against a blanket "no existing assertion changes"
+criterion. It cost one waiver in one bundle, so it is not recurring yet.
+
+## Follow-ups routed (not process deltas — work handed to an owner)
+
+Filed on eduralph/pdca-harness, no milestone set (the human sets it):
+
+- 1296: after a driver kill, an open §6 row the session hid is lost and a queued accept
+  completes the bundle → https://github.com/eduralph/pdca-harness/issues/1315
+- 1296: an alias in another sign-off chunk is not stopped, and Ctrl-C before the session
+  starts is not rolled back → https://github.com/eduralph/pdca-harness/issues/1316
+- 1294: a swapped test directory is refused, but no hold remains →
+  https://github.com/eduralph/pdca-harness/issues/1317
+- 1297: `conflict_map` believes the brief of a bundle held on disk →
+  https://github.com/eduralph/pdca-harness/issues/1318
+- 982: stuck record, unlistable bundle, failed wrapper, outdated Gemini text →
+  https://github.com/eduralph/pdca-harness/issues/1319
+- 1129 / 1294 / 1295 / 1296 / 1297: P3 roll-up →
+  https://github.com/eduralph/pdca-harness/issues/1320
+
+Comments added:
+
+- #1289 (1297: a second `publish` can force-push a changed patch):
+  https://github.com/eduralph/pdca-harness/issues/1289#issuecomment-8194216417
+- #1078 (1129: steps for a native Windows run):
+  https://github.com/eduralph/pdca-harness/issues/1078#issuecomment-8194216959
+- #1218: https://github.com/eduralph/pdca-harness/issues/1218#issuecomment-8194217478
+- #1095: https://github.com/eduralph/pdca-harness/issues/1095#issuecomment-8194218178
+- #719: https://github.com/eduralph/pdca-harness/issues/719#issuecomment-8194218643
+
+Open Act items (owner: the human; revisit at the next review):
+
+- **1296: watch the "no existing assertion changes" criterion.** If it contradicts a Case in
+  another bundle, take the planner rule.
+- Carried from earlier reviews, unchanged:
+  - 981: change the reviewer's `argv` in `pdca.toml` when this instance upgrades to a release
+    that includes PR #1275 (now merged).
+  - Codex reviewer: revisit the family if refusals continue once #1105's retry has landed.
+  - 918's clean full T3 run on the publish host; the empty `pr_url` in 893 / 894 (#1231).
+- Carried, open upstream, no new filing: #607, #636, #712, #761, #1093, #1094, #1105, #1117,
+  #1126, #1180, #1191, #1244, #1276–#1284.
+
+## How effectiveness will be judged
+
+- #575: after the upgrade to 0.61, no §6 row asks the human to confirm prior art only because
+  the target has one synthetic commit.
+- #1315: no bundle reads `COMPLETE` after a driver kill while a §6 row the session hid is
+  still open.
+- #719: the split advice does not fire on a child of a split that the human keeps whole.
+- #1095: `publish.json` carries follow-up issue numbers, and neither Act nor the human files
+  any by hand.
