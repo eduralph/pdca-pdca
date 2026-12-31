@@ -1,0 +1,1051 @@
+diff --git a/docs/07-crosscutting.md b/docs/07-crosscutting.md
+index c819eac..9d13dc9 100644
+--- a/docs/07-crosscutting.md
++++ b/docs/07-crosscutting.md
+@@ -1536,7 +1536,19 @@ repo-scoped gates over each folded integration tip before the next wave builds
+ on it — catching a combination that's red even though every fix in it was green
+ alone. A re-gate that reaches no verdict (no gating row failed, but one was
+ `unverifiable`) stops the run too, under its own `UNVERIFIABLE` line: a tip
+-nothing could check is not one to build on. Wyrd runs `wave_mode = "stack"`
++nothing could check is not one to build on. The line that stops the run names
++each gating row that failed or reached no verdict with its evidence line, the
++target, the integration line and the commit tested, and the directory that
++holds the full output of every row that ran. That directory is
++`process/regate-logs/<line>-<commit>-<start time>/`, one `<id>.log` per row in
++the format of Check's `gate-logs/`. Each re-gate that is not green gets a new
++one, the re-gate of a carried line included, and no later run changes or
++removes it: the same commit red twice leaves both samples, which is how you
++tell a flaky gate from a real failure. Delete old ones by hand; the driver
++never reads them. A green re-gate keeps nothing. The logs end in `.log`, which
++the instance's `.gitignore` ignores.
++
++Wyrd runs `wave_mode = "stack"`
+ with `merge_method = "merge"` for when a
+ human merges the stack — again since 2026-10-01, after two months in `"merge"`
+ mode in which one red check on a non-final wave's PR stopped the whole run at
+diff --git a/docs/11-troubleshooting.md b/docs/11-troubleshooting.md
+index 6e17e59..588516f 100644
+--- a/docs/11-troubleshooting.md
++++ b/docs/11-troubleshooting.md
+@@ -297,6 +297,20 @@ line on origin holds a commit the run cannot account for. The message says which
+ and what to do; the common fix is to restore the branch or delete the stale
+ `pdca-integration/<base>-r<key>` on origin, then re-issue the same command.
+ 
++**`flow: wave k integration re-gate FAILED — …; STOPPING`**, or
++**`… UNVERIFIABLE — …; STOPPING`**, and **`flow: <bundle> … is not carried onto
++<line>: the re-gate of <line> carrying it is red`** (or `reached no verdict`).
++With `[driver].regate_between_waves`, a repo-scoped gate did not pass on the
++integration line, so nothing more is built on it. The line names each gate with
++its evidence line, the commit tested, and `output kept in <directory>`: open
++`<id>.log` there (under `process/regate-logs/`). The run removes the worktree,
++but the commit is on the named line on origin, so you can check it out and run
++the gate again. An earlier directory for the same commit holds an earlier
++re-gate of it. If the line says `no output kept` or `no log of gate <id>`, it
++gives the reason; an unwritable `process/` is the usual one. `a combination is
++red` means that two or more fixes are on the line; otherwise look at the one fix
++and at the base first ([07](07-crosscutting.md#waves-in-execution)).
++
+ **`merge: <bundle> … was NOT merged — … STOP`** (merge mode). The driver read a
+ red, pending or empty check rollup, the branch update failed, or the PR's base
+ was not the bundle's target base. The PR is returned to draft; fix CI or the
+diff --git a/docs/design/architecture/06-runtime-view.md b/docs/design/architecture/06-runtime-view.md
+index 649a237..161d876 100644
+--- a/docs/design/architecture/06-runtime-view.md
++++ b/docs/design/architecture/06-runtime-view.md
+@@ -122,7 +122,12 @@ their base (`publish.held_base_refusal`).
+ 
+ **A stopped run.** The run still stops when going on would build on work nobody reviewed: a
+ fold whose base or bundle branch would undo work on the line (#623, #673), a carried branch
+-rewritten mid-run (#685, #695), or a broken shared integration worktree.
++rewritten mid-run (#685, #695), or a broken shared integration worktree. With
++`[driver].regate_between_waves`, so it does when the repo-scoped gates, run on the folded line,
++fail or reach no verdict (#1060). A re-gate of the line that carries finished prerequisites holds
++their dependents instead. In both cases the message names the gates and the commit, and the rows'
++full output is under `process/regate-logs/`, in a directory of its own per re-gate (#1251). It is
++kept for a person; the driver never reads it.
+ 
+ **An interrupted run.** Running the same command again resumes every bundle from its files.
+ Around the builder, a sizer pass, the gate rows and the sign-off session those files are not
+diff --git a/template/src/pdca_harness/flow.py b/template/src/pdca_harness/flow.py
+index ec04f92..c6b81b2 100644
+--- a/template/src/pdca_harness/flow.py
++++ b/template/src/pdca_harness/flow.py
+@@ -2583,6 +2583,7 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
+                 finished_heads: Mapping[str, str] | None = None,
+                 rerun: integrate.Rerun | None = None,
+                 refresh: set[tuple[str, str]] | None = None,
++                regates: dict[tuple[str, str], dict] | None = None,
+                 ) -> tuple[dict[tuple[str, str], tuple[str, Path | None]],
+                            dict[tuple[str, str], str | None],
+                            tuple[tuple[str, str], str | None] | None]:
+@@ -2617,6 +2618,8 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
+     ``refresh`` (#893): the carry passes a set, so a line its fold continues takes the base in
+     as its last merge, and gets back each target whose pushed line now has the base where
+     the line it continued did not; the in-run folds pass none, so they never take it in.
++    ``regates`` (#1251): both callers pass a mapping, and get back the result of each re-gate
++    that was not green, in the order run, for the line that reports it (:func:`_regate_facts`).
+ 
+     Returns ``(folded, tips, red)``: the fold's result, each folded target's pushed tip
+     (None in a dry-run, which pushes nothing), and ``(target, overall)`` for the target whose
+@@ -2648,9 +2651,12 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
+             for tgt, (_branch, wt) in folded.items():
+                 if wt is None:
+                     continue
+-                overall = gates.run_integration(cfg, wt, hold_lock=False).get("overall")
++                result = gates.run_integration(cfg, wt, hold_lock=False)
++                overall = result.get("overall")
+                 if overall == "pass":
+                     continue
++                if regates is not None:   # the commit it says it tested, else the tip read
++                    regates[tgt] = {"commit": tips[tgt], **result}
+                 if overall != "unverifiable":   # a failure (fail closed): nothing outranks it
+                     red = (tgt, overall)
+                     break
+@@ -2658,6 +2664,76 @@ def _fold_lines(cfg: Config, bundles: list[Path], *, dry: bool,
+     return folded, tips, red
+ 
+ 
++def _regate_facts(tgt: tuple[str, str], line: str, overall: str | None,
++                  result: Mapping[str, object]) -> str:
++    """What a line reporting a re-gate that is not green says of it (#1251): the target, the
++    line and the commit tested; each gating row that failed or reached no verdict, with its
++    evidence line; and where the rows' output is. ``result`` is :func:`gates.run_integration`'s,
++    read tolerantly: a fact it lacks is said to be missing, never left out."""
++    def said(value: object) -> str:
++        return " ".join(str(value or "").split())
++
++    commit = said(result.get("commit")) or "an unknown commit"
++    parts = [f"{tgt[0]} @ {tgt[1]}, line {line} at {commit}"]
++    if overall not in ("fail", "unverifiable"):
++        parts.append(f"its verdict could not be read ({overall!r})")
++    rows = result.get("rows") or []
++    bad = [r for r in rows if r.get("gating")
++           and r.get("result") in ("fail", "unverifiable", gates.PENDING)]
++    parts += [f"gate {said(r.get('rule_id')) or said(r.get('check')) or '(no id)'} "
++              f"{'failed' if r['result'] == 'fail' else 'reached no verdict'}: "
++              f"{said(r.get('path_line')) or 'no output'}" for r in bad]
++    if not bad:
++        parts.append("no gate is on record as the cause")
++    if result.get("log_dir"):
++        parts.append(f"output kept in {result['log_dir']}")
++        parts += [f"no log of gate {said(r.get('rule_id')) or said(r.get('check'))}: "
++                  f"{said(r['log_error'])}" for r in rows if r.get("log_error")]
++    else:
++        parts.append(f"no output kept: {said(result.get('log_note')) or 'the reason is not known'}")
++    return "; ".join(parts)
++
++
++def _fixes_on_line(cfg: Config, tgt: tuple[str, str], accepted: Collection[Path],
++                   carried: Mapping[str, str], finished: Collection[str]) -> int:
++    """How many fixes the run's folds report on ``tgt``'s line (#1251): the accepted bundles
++    a fold put there (``carried``) and the finished ids the carry did (``finished``). One held
++    out of the fold is in neither, and other work on the line (the base, a skipped id's
++    commits) is no fix. 0 when it cannot be told: the caller then claims no combination."""
++    try:
++        on = [d for d in accepted if d.name in carried]
++        on += [cfg.find_bundle(name.removeprefix("issue_")) for name in finished]
++        return len({d.name for d, repo, base, _slug, _ref in integrate._fold_candidates(on)
++                    if (repo, base) == tgt})
++    except Exception:  # noqa: BLE001 — it words the stop; it must never replace it
++        return 0
++
++
++def _announce_regate_stop(k: int, red: tuple[tuple[str, str], str | None],
++                          folded: Mapping[tuple[str, str], tuple[str, Path | None]],
++                          regates: Mapping[tuple[str, str], Mapping[str, object]],
++                          fixes: int) -> None:
++    """The wave loop's stop line for a re-gate that is not green (#1251), then one line per
++    other target whose re-gate was not. The scan ends at the first failure, so each of those
++    reached no verdict. ``fixes`` (:func:`_fixes_on_line`): only a line holding two or more is
++    called a combination."""
++    tgt, overall = red
++    if overall == "unverifiable":
++        word, what = "UNVERIFIABLE", ("the re-gate of a combination reached no verdict"
++                                      if fixes > 1 else "it reached no verdict")
++    else:
++        word, what = "FAILED", ("a combination is red though each fix was green alone"
++                                if fixes > 1 else "the integration line is red")
++    print(f"flow: wave {k} integration re-gate {word} — {what}: "
++          f"{_regate_facts(tgt, folded[tgt][0], overall, regates.get(tgt, {}))}; "
++          f"STOPPING (later waves not run).", file=sys.stderr)
++    for other, result in regates.items():
++        if other != tgt:
++            facts = _regate_facts(other, folded[other][0], result.get("overall"), result)
++            print(f"flow: wave {k} integration re-gate UNVERIFIABLE on another target too: "
++                  f"{facts}.", file=sys.stderr)
++
++
+ def _finished_named(cfg: Config, batch: Collection[str] | None,
+                     drive_names: set[str]) -> list[Path]:
+     """The run's finished named ids (#646): each id it was asked for (``batch``) that is
+@@ -3311,12 +3387,13 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
+         moved: dict[str, str] = {}      # skipped: its tip moved past its judged head (#653)
+         stops = rerun.copy()            # what a stop of this fold records (#912)
+         based: set[tuple[str, str]] = set()   # the base put on the line by this fold (#893)
++        regates: dict[tuple[str, str], dict] = {}   # what a re-gate not green says (#1251)
+         try:
+             folded, tips, red = _fold_lines(cfg, clean, dry=False, batch=batch,
+                                             folded_this_run={tgt: tip} if tip else {},
+                                             skipped=skipped, pr_heads=heads, holds=holds,
+                                             clashes=clashes, carried=put, rerun=stops,
+-                                            moved=moved, refresh=based)
++                                            moved=moved, refresh=based, regates=regates)
+         except integrate.IntegrationError as exc:
+             folded, tips, red = {}, {}, None
+             skipped.update({d.name: str(exc) for d in clean})
+@@ -3349,7 +3426,8 @@ def _carry_finished(cfg: Config, bundles: list[Path], finished: list[Path], *,
+             # A re-gate that reached no verdict (#1060) is not green either, so the carry
+             # holds the same way, under words that do not call the line red.
+             verdict = ("reached no verdict" if red[1] == "unverifiable" else "is red")
+-            why.update({name: (f"the re-gate of {line} carrying it {verdict}{said}",
++            facts = _regate_facts(tgt, line, red[1], regates.get(tgt, {}))
++            why.update({name: (f"the re-gate of {line} carrying it {verdict}{said}: {facts}",
+                                "line" if took_base else "open") for name in carried})
+         elif tgt in folded:
+             integ[tgt], folded_tips[tgt] = folded[tgt][0], tips[tgt]
+@@ -5479,6 +5557,7 @@ def _drive_and_act(
+                 had = set(held_conflict)
+                 taken = _heads_taken(bases_took, line_cut, pushed)   # #727
+                 wave_names = [d.name for d in complete]
++                regates: dict[tuple[str, str], dict] = {}   # each one not green (#1251)
+                 try:
+                     folded, tips, red = _fold_lines(
+                         cfg, [d for d in accepted
+@@ -5486,7 +5565,7 @@ def _drive_and_act(
+                         dry=dry, folded_this_run=dict(folded_tips), batch=run_batch,
+                         carried=carried_heads, held_out=None if dry else held_conflict,
+                         wave=wave_names, bases=taken[0], line_prs=taken[1],
+-                        finished_heads=finished_heads, rerun=rerun)
++                        finished_heads=finished_heads, rerun=rerun, regates=regates)
+                 except integrate.IntegrationError as exc:
+                     _announce_conflict_holds(cfg, held_conflict,
+                                              [n for n in held_conflict if n not in had], k,
+@@ -5507,16 +5586,11 @@ def _drive_and_act(
+                 # Optional re-gate (#wave-model): EACH folded combination is validated over
+                 # its integration tip before the next wave builds on it; any red ⇒ STOP. So
+                 # does a re-gate that reached no verdict (#1060): not green, so no later wave
+-                # builds on it, under its own message.
++                # builds on it, under its own message. Either names its cause and where the
++                # output is (#1251).
+                 if red:
+-                    if red[1] == "unverifiable":
+-                        print(f"flow: wave {k} integration re-gate UNVERIFIABLE — the "
+-                              f"re-gate of a combination reached no verdict; STOPPING "
+-                              f"(later waves not run).", file=sys.stderr)
+-                    else:
+-                        print(f"flow: wave {k} integration re-gate FAILED — a "
+-                              f"combination is red though each fix was green alone; "
+-                              f"STOPPING (later waves not run).", file=sys.stderr)
++                    _announce_regate_stop(k, red, folded, regates, _fixes_on_line(
++                        cfg, red[0], accepted, carried_heads, finished_heads))
+                     line_stopped = True
+                     break
+ 
+diff --git a/template/src/pdca_harness/gates.py b/template/src/pdca_harness/gates.py
+index 82ad24a..152d351 100644
+--- a/template/src/pdca_harness/gates.py
++++ b/template/src/pdca_harness/gates.py
+@@ -43,7 +43,9 @@ bundle-scoped :func:`run_gates` additionally carries ``log`` (the bundle-relativ
+ its full-output evidence log, ``gate-logs/<rule_id>.log``) and ``duration_secs`` (issue
+ #370) — additive keys, existing consumers unchanged. When that evidence log could NOT be
+ written, the row instead carries ``log_error`` (the reason) so a persistence failure is
+-never silent — the verdict itself is unaffected either way. ``result`` ∈
++never silent — the verdict itself is unaffected either way. The rows of a between-waves
++re-gate that is not green carry them too, ``log`` as an absolute path under
++:data:`REGATE_LOGS_DIR` (:func:`run_integration`, #1251). ``result`` ∈
+ ``pass`` / ``fail`` / ``unverifiable`` / ``deferred`` / ``none``. A ``none`` row is a
+ judgment cell decided by the reviewer + human (docs 04 §judgment cell); it is listed for
+ matrix alignment and never gates. A **gating** ``unverifiable`` row is not a failure, but
+@@ -80,12 +82,14 @@ from __future__ import annotations
+ 
+ import contextlib
+ import hashlib
++import itertools
+ import json
+ import os
+ import re
+ import shlex
+ import shutil
+ import stat
++import subprocess
+ import sys
+ import time
+ from collections.abc import Callable, Iterable
+@@ -122,6 +126,9 @@ DEFERRED_MARKER = "PDCA-DEFERRED:"
+ # Defined in `state` (next to the archive list that moves it per round) — re-exported
+ # here because gates is the writer.
+ GATE_LOGS_DIR = state.GATE_LOGS_DIR
++# Where, under `process_dir`, each integration re-gate that is not green keeps its rows' output
++# in a directory of its own (#1251). For a person to read: the driver never reads it back.
++REGATE_LOGS_DIR = "regate-logs"
+ 
+ # The settled round (issue #1040): a deferred row is recorded PENDING with PENDING_EVIDENCE,
+ # and the round's pin goes under SETTLE_KEY (`lane_base`, `verify_base`, `patch_sha256`). The
+@@ -555,6 +562,13 @@ def run_integration(cfg: Config, worktree_path: Path, *, hold_lock: bool = True)
+     caller STOPs before building the next wave on it, and so does one with no verdict
+     (``overall`` ``unverifiable``, #1060). Never writes a frozen record.
+ 
++    A re-gate that is not green keeps its evidence (#1251, :func:`_keep_regate_logs`): the
++    caller stops or holds on it and the tree is swept, so its rows' output is written under
++    ``cfg.process_dir`` once the verdict is known, after the last row's command. The result
++    then carries, besides the record's own keys, ``commit`` (the tree's HEAD before the first
++    row, None when unknown), ``log_dir`` (the absolute directory, None when nothing was kept)
++    and ``log_note`` (why nothing was). A green re-gate writes nothing.
++
+     Runs under the tree's lifecycle lock (#297 review round 6): a concurrent
+     ``pdca sweep`` — or another flow's publish-boundary sweep — must not remove the
+     worktree mid-gate and invalidate this re-gate's result. ``hold_lock=False`` is
+@@ -572,9 +586,80 @@ def run_integration(cfg: Config, worktree_path: Path, *, hold_lock: bool = True)
+                 raise integrate.IntegrationError(
+                     f"could not take the integration lock next to {worktree_path.name} "
+                     f"— the re-gate cannot attest an unserialized tree")
++        # Read before the first row: a row's shell could move HEAD (#1251).
++        line, commit = _line_and_commit(worktree_path)
++        started = datetime.now(timezone.utc)
++        logs: list = []
+         rows = _run_checks(cfg, cwd=worktree_path, bundle=None, scopes=("repo",),
+-                           worktree_override=worktree_path)
+-    return _finalize(rows, name="integration", write_to=None)
++                           worktree_override=worktree_path, collect=logs)
++    result = _finalize(rows, name="integration", write_to=None)
++    if result["overall"] != "pass":
++        log_dir, note = _keep_regate_logs(cfg, logs, line=line, commit=commit, started=started)
++        result.update({"commit": commit, "log_dir": log_dir, "log_note": note})
++    return result
++
++
++def _line_and_commit(tree: Path) -> tuple[str | None, str | None]:
++    """The branch checked out in ``tree`` and its commit, each None when it cannot be told:
++    ``tree`` is not itself the top of a git checkout (one that merely lies inside another is
++    not that one's), or git cannot read it. Never raises."""
++    try:
++        r = subprocess.run(["git", "-C", str(tree), "rev-parse", "--show-toplevel", "HEAD",
++                            "--symbolic-full-name", "HEAD"], capture_output=True)
++        *top, commit, ref = os.fsdecode(r.stdout).splitlines()
++        if r.returncode != 0 or not os.path.samefile("\n".join(top), tree):
++            return None, None
++    except (OSError, ValueError):   # no git, no such tree, or fewer lines than asked for
++        return None, None
++    head = "refs/heads/"
++    return (ref.removeprefix(head) if ref.startswith(head) else None), commit
++
++
++def _keep_regate_logs(cfg: Config, logs: list, *, line: str | None, commit: str | None,
++                      started: datetime) -> tuple[str | None, str]:
++    """Write the output of a re-gate's rows (``logs``, as :func:`_run_one` collects them) into
++    a new directory under ``process_dir``, never one that exists (#1251): the same line
++    re-gated at the same commit keeps both samples. Returns ``(absolute directory, "")``, or
++    ``(None, why)`` when no file was kept. A row whose own log could not be written carries
++    ``log_error``. No failure here may touch the verdict, so no ``Exception`` leaves it."""
++    if not logs:
++        return None, "no row ran a command, so there was no output to keep"
++    name = "-".join((re.sub(r"[^A-Za-z0-9._-]", "_", line or "unknown-line")[-100:],
++                     commit[:12] if commit else "unknown-commit",
++                     started.strftime("%Y%m%dT%H%M%SZ")))
++    try:
++        root = Path(os.path.abspath(cfg.process_dir / REGATE_LOGS_DIR))
++        root.mkdir(parents=True, exist_ok=True)
++        for n in itertools.count(1):
++            log_dir = root / (name if n == 1 else f"{name}-{n}")
++            try:
++                log_dir.mkdir()
++                break
++            except FileExistsError:   # an earlier re-gate's, same second: never reused
++                continue
++    except Exception as exc:  # noqa: BLE001 — evidence never breaks the re-gate
++        return None, f"its output could not be kept: {_reason(exc)}"
++    # Each log is written aside and moved in whole: a write that fails part-way (a full disk)
++    # leaves no cut-off file among the kept ones, nor harms an earlier row's of the same name.
++    part = log_dir / ".part"
++    for entry in logs:
++        row = entry[0]
++        try:
++            _write_logs(part, [entry], shown=str(log_dir))
++            if row.get("log"):
++                os.replace(part / Path(row["log"]).name, row["log"])
++        except Exception as exc:  # noqa: BLE001 — this row's log only; the others are written
++            row.pop("log", None)
++            row["log_error"] = f"could not write its log: {_reason(exc)}"
++    shutil.rmtree(part, ignore_errors=True)
++    if any(row.get("log") for row, _label, _kw in logs):
++        return str(log_dir), ""
++    note = f"its output could not be kept: {logs[0][0].get('log_error')}"
++    try:
++        log_dir.rmdir()   # just made here, and empty unless a cut-off file would not go
++    except OSError as exc:
++        note += f"; what is left in {log_dir} is not complete ({_reason(exc)})"
++    return None, note
+ 
+ 
+ def run_gates_dry(d: Path, cfg: Config) -> dict:
+@@ -657,7 +742,10 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+                 worktree_override: Path | None = None,
+                 log_dir: Path | None = None, confirm: bool = False,
+                 settled: frozenset[str] = frozenset(),
+-                record: dict | None = None, watch: _Watch | None = None) -> list[dict]:
++                record: dict | None = None, watch: _Watch | None = None,
++                collect: list | None = None) -> list[dict]:
++    # ``collect`` (issue #1251): without a ``log_dir``, gets each row's evidence log for the
++    # caller to write (or not) once it knows the verdict (:func:`run_integration`).
+     # ``confirm`` (issue #371): re-run a failed gating row once before recording it. Only
+     # the Check matrix passes it (:func:`run_gates` / :func:`run_gates_dry`); the
+     # working-tree and integration re-gates keep one run per row, so a red there blocks
+@@ -709,7 +797,7 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+     # outputs mid-command; released by :func:`_rows_on`. A busy lane (an in-flight Do, another
+     # gate run) raises WorktreeError → the same fail-closed red as a mismatched tree.
+     rows_on = contextlib.ExitStack()
+-    logs: list | None = [] if log_dir is not None else None   # written once the rows are done
++    logs: list | None = [] if log_dir is not None else collect   # written after the rows
+     try:
+         wt, run = rows_on.enter_context(_rows_on(
+             cfg, bundle, worktree_override,
+@@ -789,7 +877,7 @@ def _run_checks(cfg: Config, *, cwd: Path, bundle: Path | None, scopes: tuple[st
+                                    "else writes to the bundle.")
+         record.update({"lane_base": pin.get("base"), "verify_base": verify_pin,
+                        "patch_sha256": digest})
+-    if logs is not None:
++    if log_dir is not None:
+         # One evidence set per Check run (issue #370): clear the previous run's logs, so
+         # gate-logs/ holds exactly THIS run's files — a check since removed from the config
+         # leaves no stale log masquerading as current evidence. Written only now, after both
+@@ -1551,19 +1639,20 @@ class _Watch:
+                 f"reads {now}.{distrust}{rerun}{self._judged()}")
+ 
+ 
+-def _write_logs(log_dir: Path, logs: list) -> None:
++def _write_logs(log_dir: Path, logs: list, *, shown: str = GATE_LOGS_DIR) -> None:
+     """Write each row's evidence log (#370) — only once its rows are done and nothing else is
+     shown to have changed the bundle (#909) — and give the row its ``duration_secs`` and then
+     ``log`` or ``log_error`` key, as each row has always had them. A log that could not be
+-    written is named on stderr, never silently (#370 iteration 2)."""
++    written is named on stderr, never silently (#370 iteration 2). ``shown`` is how a reader
++    reaches ``log_dir``: Check's bundle-relative name, or a re-gate's absolute path (#1251)."""
+     for row, label, kw in logs:
+-        rel, log_error = _write_gate_log(log_dir, **kw)
++        rel, log_error = _write_gate_log(log_dir, shown=shown, **kw)
+         row["duration_secs"] = kw["duration"]  # additive keys — existing consumers unchanged
+         if log_error is None:
+-            row["log"] = rel                   # bundle-relative
++            row["log"] = rel                   # under ``shown``
+         else:
+             row["log_error"] = log_error
+-            print(f"  ! gate {label}: evidence log {GATE_LOGS_DIR}/ not written — "
++            print(f"  ! gate {label}: evidence log {shown}/ not written — "
+                   f"{log_error}", file=sys.stderr, flush=True)
+ 
+ 
+@@ -1849,10 +1938,10 @@ def _combine_attempts(attempts: list[dict]) -> tuple[str, list[str], bool]:
+ 
+ def _write_gate_log(log_dir: Path, chk: dict, *, cmd: str, cwd: Path,
+                     worktree_path: Path | None, duration: float, result: str,
+-                    timeout: int | None, attempts: list[dict],
+-                    flaky: bool = False) -> tuple[str | None, str | None]:
+-    """Write ``gate-logs/<rule_id>.log`` — a small header, then the combined
+-    stdout+stderr VERBATIM (issue #370). Returns ``(bundle_relative_path, None)`` on
++                    timeout: int | None, attempts: list[dict], flaky: bool = False,
++                    shown: str = GATE_LOGS_DIR) -> tuple[str | None, str | None]:
++    """Write ``<log_dir>/<rule_id>.log`` — a small header, then the combined
++    stdout+stderr VERBATIM (issue #370). Returns ``(<shown>/<rule_id>.log, None)`` on
+     success, or ``(None, reason)`` on a write failure: evidence persistence is
+     best-effort and must never break the gate run (the verdict itself is already in the
+     row) — but the failure is returned, not swallowed, so the caller surfaces it as the
+@@ -1906,8 +1995,8 @@ def _write_gate_log(log_dir: Path, chk: dict, *, cmd: str, cwd: Path,
+         log_dir.mkdir(parents=True, exist_ok=True)
+         (log_dir / name).write_text(body, encoding="utf-8")
+     except OSError as exc:
+-        return None, f"could not write {GATE_LOGS_DIR}/{name}: {exc}"
+-    return f"{GATE_LOGS_DIR}/{name}", None
++        return None, f"could not write {shown}/{name}: {exc}"
++    return f"{shown}/{name}", None
+ 
+ 
+ def _exit_line(rc: int | None, timeout: int | None) -> str:
+diff --git a/template/tests/test_gates_overall_unverifiable.py b/template/tests/test_gates_overall_unverifiable.py
+index 05dee4d..464c8cc 100644
+--- a/template/tests/test_gates_overall_unverifiable.py
++++ b/template/tests/test_gates_overall_unverifiable.py
+@@ -58,12 +58,16 @@ sb = importlib.util.module_from_spec(_SPEC)
+ _SPEC.loader.exec_module(sb)
+ 
+ TODAY = "2026-12-10"
+-#: The wave loop's stop line for a re-gate that reached no verdict (#1060).
+-_WAVE_UNVERIFIABLE = ("flow: wave 0 integration re-gate UNVERIFIABLE — the re-gate of a "
+-                      "combination reached no verdict; STOPPING (later waves not run).")
+-#: The wave loop's stop line for a red re-gate, unchanged.
+-_WAVE_FAILED = ("flow: wave 0 integration re-gate FAILED — a combination is red though each "
+-                "fix was green alone; STOPPING (later waves not run).")
++#: How the wave loop's stop line for a re-gate that reached no verdict opens (#1060). The line
++#: these cases fold holds one fix, so it is not called a combination (#1251). What follows (the
++#: target, the commit, the gates, the logs) is tests/test_regate_evidence.py's.
++_WAVE_UNVERIFIABLE = ("flow: wave 0 integration re-gate UNVERIFIABLE — it reached no verdict: "
++                      "org/repo @ main, line ")
++#: How its stop line for a red re-gate opens, reworded the same way by #1251.
++_WAVE_FAILED = ("flow: wave 0 integration re-gate FAILED — the integration line is red: "
++                "org/repo @ main, line ")
++#: How both end.
++_WAVE_STOPS = "; STOPPING (later waves not run)."
+ 
+ 
+ #: A real bundle-scoped C4 gate (tests/test_revalidate.py's shape); ``gating`` and ``cmd``
+@@ -398,14 +402,16 @@ class FlowRegateStops(unittest.TestCase):
+     def test_g_the_wave_loop_stops_on_an_unverifiable_regate_under_its_own_message(self):
+         self._two_waves("unverifiable")
+         self.assertIn(_WAVE_UNVERIFIABLE, self.err)
++        self.assertIn(_WAVE_STOPS, self.err)
+         self.assertNotIn("re-gate FAILED", self.err)
+         self.assertNotIn("a combination is red", self.err)
+         self.assertNotIn("issue_W", self.built)   # no later wave builds on it
+         self.assertEqual(self.results["W"], state.PLANNED)
+ 
+-    def test_g_the_wave_loop_keeps_its_failed_message_for_a_red_regate(self):
++    def test_g_the_wave_loop_stops_on_a_red_regate_under_its_failed_message(self):
+         self._two_waves("fail")
+         self.assertIn(_WAVE_FAILED, self.err)
++        self.assertIn(_WAVE_STOPS, self.err)
+         self.assertNotIn("UNVERIFIABLE", self.err)
+         self.assertNotIn("issue_W", self.built)
+         self.assertEqual(self.results["W"], state.PLANNED)
+diff --git a/template/tests/test_regate_evidence.py b/template/tests/test_regate_evidence.py
+new file mode 100644
+index 0000000..2e862a2
+--- /dev/null
++++ b/template/tests/test_regate_evidence.py
+@@ -0,0 +1,538 @@
++"""An integration re-gate that is not green keeps its evidence, and the line that reports it
++says where it is (#1251).
++
++The between-waves re-gate (``[driver].regate_between_waves``) used to throw its rows' output
++away: the run stopped on a fixed sentence naming no gate, no path and no commit, and the
++end-of-run sweep removed the tree. These cases pin, over the REAL ``gates.run_integration``
++with real shell gate rows:
++
++- (a) each repo-scoped row that ran a command has its full output on disk, headed as Check's;
++- (b) under ``<process_dir>/regate-logs/``, a new directory per re-gate, there after the run;
++- (c) the wave loop's STOPPING line names the gates, their evidence, the directory, the
++  target, the line and the commit tested;
++- (d) so does the pre-wave carry's line;
++- (e) only a line holding two or more fixes is called a combination;
++- (f) the verdicts, one run per row, and a green re-gate's silence are unchanged.
++
++The flow cases drive ``flow._drive_and_act`` on the real-git ``StackFoldGit`` fixture, as
++tests/test_gates_overall_unverifiable.py does; only the build, the publish, the text pre-pass
++and ``gh`` are stubbed, plus, in the one case about results the real re-gate never returns, the
++re-gate itself. Nothing here names a symbol the fix adds, so with the production change
++reverted every case loads, runs and fails on its assertions (the (f) cases pass either way:
++they guard against a regression). Run:
++
++    cd template && PYTHONPATH=src python3 -m unittest tests.test_regate_evidence
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import errno
++import importlib.util
++import io
++import json
++import os
++import shutil
++import subprocess
++import tempfile
++import unittest
++from contextlib import ExitStack, redirect_stderr, redirect_stdout
++from datetime import datetime, timezone
++from pathlib import Path
++from unittest import mock
++
++from pdca_harness import flow, gates, integrate, publish, state
++
++_SPEC = importlib.util.spec_from_file_location(
++    "stack_bases_fixture", Path(__file__).with_name("test_integrate_stack_bases.py"))
++sb = importlib.util.module_from_spec(_SPEC)
++_SPEC.loader.exec_module(sb)
++
++TODAY = "2026-12-30"
++#: What the message says only of a line holding two or more fixes.
++COMBINATION = ("combination", "each fix was green alone")
++
++
++def _gate(iid: object, cmd: str, **extra) -> dict:
++    return {"id": iid, "tier": "T3", "label": f"suite {iid}", "scope": "repo", "gating": True,
++            "cmd": cmd, **extra}
++
++
++def _files(root: Path) -> dict[str, bytes]:
++    """Every file under ``root``, by relative path."""
++    return {str(p.relative_to(root)): p.read_bytes()
++            for p in sorted(root.rglob("*")) if p.is_file()}
++
++
++def _dirs(root: Path) -> list[Path]:
++    return sorted(root.iterdir()) if root.is_dir() else []
++
++
++# -- (a), (f) and the cells of the evidence step: the re-gate itself -------------------------
++
++class RegateLogs(unittest.TestCase):
++    """``gates.run_integration`` on a plain directory: no checkout, so no commit to read."""
++
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
++        self.cfg = sb._cfg(self.tmp, self.tmp / "repo")
++        self.tree = self.tmp / "tree"
++        self.tree.mkdir()
++        self.kept = self.cfg.process_dir / "regate-logs"
++
++    def _regate(self, *checks: dict) -> dict:
++        self.cfg.gates_checks = list(checks)
++        with redirect_stderr(io.StringIO()):
++            return gates.run_integration(self.cfg, self.tree)
++
++    def _only_dir(self) -> Path:
++        self.assertEqual(len(_dirs(self.kept)), 1)
++        return _dirs(self.kept)[0]
++
++    def test_a_every_row_that_ran_keeps_its_full_output_under_checks_header(self) -> None:
++        result = self._regate(
++            _gate("green", "echo fine"),
++            _gate("red", "seq -f 'line %g' 5000; echo to-stderr >&2; exit 1"),
++            _gate("none", "echo no tool here; exit 77"),
++            _gate("advice", "echo advisory words; exit 3", gating=False))
++        self.assertEqual(result["overall"], "fail")
++        kept = self._only_dir()
++        self.assertEqual(sorted(p.name for p in kept.iterdir()),
++                         ["advice.log", "green.log", "none.log", "red.log"])
++        head, _, body = (kept / "red.log").read_text(encoding="utf-8").partition(
++            "# ---- combined stdout+stderr (verbatim) ----\n")
++        for part in ("# gate: red — suite red\n", "# cmd: seq ", f"# cwd: {self.tree}\n",
++                     f"# PDCA_WORKTREE: {self.tree}\n", "# start: ", "# duration_secs: ",
++                     "# exit: 1\n", "# outcome: fail\n"):
++            self.assertIn(part, head)
++        self.assertEqual(body.splitlines(),
++                         [f"line {n}" for n in range(1, 5001)] + ["to-stderr"])
++        for name, said in (("green", "fine"), ("none", "no tool here"),
++                           ("advice", "advisory words")):
++            self.assertTrue((kept / f"{name}.log").read_text(encoding="utf-8")
++                            .endswith(f"(verbatim) ----\n{said}\n"), name)
++        # No checkout: the commit reads as unknown in the name, and nothing raised.
++        self.assertIn("unknown", kept.name)
++        for row in result["rows"]:      # a path that opens, as Check's rows have one
++            if row["rule_id"]:
++                self.assertEqual(Path(row["log"]), kept / f"{row['rule_id']}.log")
++
++    def test_a_timed_out_row_keeps_its_partial_output(self) -> None:
++        result = self._regate(_gate("slow", "echo got this far; sleep 30", timeout_secs=1))
++        self.assertEqual(result["overall"], "unverifiable")
++        text = (self._only_dir() / "slow.log").read_text(encoding="utf-8")
++        self.assertIn("# exit: timeout", text)
++        self.assertIn("got this far\n", text)
++
++    def test_the_logs_are_written_only_after_the_last_row(self) -> None:
++        result = self._regate(_gate("red", "echo why; exit 1"),
++                              _gate("later", f"test ! -e '{self.kept}'"))
++        self.assertEqual([r["result"] for r in result["rows"] if r["rule_id"]],
++                         ["fail", "pass"])
++        self._only_dir()
++
++    def test_f_a_green_regate_writes_nothing_and_removes_nothing(self) -> None:
++        ok = (_gate("green", "echo fine"), _gate("advice", "echo no; exit 1", gating=False))
++        self.assertEqual(self._regate(*ok)["overall"], "pass")
++        self.assertFalse(self.kept.exists())
++        self.kept.mkdir(parents=True)
++        (self.kept / "earlier.log").write_text("an earlier re-gate's\n", encoding="utf-8")
++        before = _files(self.kept)
++        self.assertEqual(self._regate(*ok)["overall"], "pass")
++        self.assertEqual(_files(self.kept), before)
++
++    def test_f_a_red_row_still_runs_once(self) -> None:
++        runs = self.tmp / "runs"
++        self.assertEqual(self._regate(_gate("red", f"echo x >> '{runs}'; exit 1"))["overall"],
++                         "fail")
++        self.assertEqual(runs.read_text(encoding="utf-8"), "x\n")
++
++    def test_two_regates_in_the_same_second_get_two_directories(self) -> None:
++        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
++        with mock.patch.object(gates, "datetime") as clock:
++            clock.now.return_value = now
++            self._regate(_gate("red", "echo first; exit 1"))
++            first = _files(self.kept)
++            self._regate(_gate("red", "echo second; exit 1"))
++        self.assertEqual(len(_dirs(self.kept)), 2)
++        after = _files(self.kept)
++        self.assertEqual({k: after[k] for k in first}, first)
++        self.assertEqual(sum(b"----\nsecond\n" in v for v in after.values()), 1)
++
++    def test_a_row_that_never_ran_has_no_log_and_alone_makes_no_directory(self) -> None:
++        undelegated = _gate("lost", "", subcmd="ci")     # no [gates] runner
++        self.assertEqual(self._regate(undelegated)["overall"], "fail")
++        self.assertEqual(_dirs(self.kept), [])
++        self._regate(undelegated, _gate("red", "echo why; exit 1"))
++        self.assertEqual([p.name for p in self._only_dir().iterdir()], ["red.log"])
++
++    def test_f_a_blocked_log_directory_changes_no_verdict(self) -> None:
++        self.cfg.process_dir.write_text("a file\n", encoding="utf-8")
++        self.assertEqual(self._regate(_gate("red", "echo why; exit 1"))["overall"], "fail")
++        self.assertEqual(self._regate(_gate("none", "exit 77"))["overall"], "unverifiable")
++        self.assertEqual(self.cfg.process_dir.read_text(encoding="utf-8"), "a file\n")
++
++    def _regate_on_a_full_disk(self, full: str, *checks: dict) -> tuple[dict, str]:
++        """A re-gate during which the disk fills up part-way through each log holding
++        ``full``: 20 characters land, then the write raises. Returns the result and stderr."""
++        real = Path.write_text
++
++        def write_text(path: Path, data: str, *a, **kw) -> int:
++            if path.suffix == ".log" and full in data:
++                real(path, data[:20], *a, **kw)
++                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
++            return real(path, data, *a, **kw)
++
++        self.cfg.gates_checks = list(checks)
++        err = io.StringIO()
++        with mock.patch.object(Path, "write_text", write_text), redirect_stderr(err):
++            return gates.run_integration(self.cfg, self.tree), err.getvalue()
++
++    def test_a_log_cut_off_by_a_full_disk_is_not_left_behind(self) -> None:
++        result, err = self._regate_on_a_full_disk("----\n", _gate("red", "echo why; exit 1"))
++        self.assertEqual(result["overall"], "fail")
++        self.assertIn("No space left", err)
++        self.assertEqual(_dirs(self.kept), [])      # nothing kept, as the message says
++
++    def test_a_cut_off_log_that_cannot_be_removed_is_not_denied(self) -> None:
++        with mock.patch.object(shutil, "rmtree"):     # the disk turned read-only, say
++            result, _err = self._regate_on_a_full_disk("----\n", _gate("red", "exit 1"))
++        self.assertEqual(result["overall"], "fail")
++        self.assertIn(f"what is left in {self._only_dir()} is not complete",
++                      result.get("log_note", ""))
++
++    def test_a_log_cut_off_by_a_full_disk_is_not_left_among_whole_ones(self) -> None:
++        result, err = self._regate_on_a_full_disk(
++            "too much", _gate("red", "echo why; exit 1"), _gate("big", "echo too much"))
++        self.assertEqual(result["overall"], "fail")
++        self.assertIn("No space left", err)
++        kept = self._only_dir()
++        self.assertEqual([p.name for p in kept.iterdir()], ["red.log"])
++        self.assertIn("----\nwhy\n", (kept / "red.log").read_text(encoding="utf-8"))
++
++    def test_a_cut_off_log_does_not_harm_an_earlier_row_of_the_same_name(self) -> None:
++        self._regate_on_a_full_disk(
++            "too much", _gate("same", "echo why; exit 1"), _gate("same", "echo too much"))
++        kept = self._only_dir()
++        self.assertEqual([p.name for p in kept.iterdir()], ["same.log"])
++        self.assertIn("----\nwhy\n", (kept / "same.log").read_text(encoding="utf-8"))
++
++    def test_a_tree_inside_another_checkout_does_not_borrow_its_commit(self) -> None:
++        subprocess.run(["git", "init", "-q", "-b", "main", str(self.tmp)], check=True)
++        sb._identity(self.tmp)
++        sb._git(self.tmp, "commit", "-q", "--allow-empty", "-m", "outer")
++        self._regate(_gate("red", "exit 1"))
++        self.assertIn("unknown", self._only_dir().name)
++
++
++# -- (b)–(f): through the flow ----------------------------------------------------------------
++
++class FlowRegateEvidence(unittest.TestCase):
++
++    def setUp(self) -> None:
++        self.fx = sb.StackFoldGit()          # the fixture's real-git setUp/tearDown and helpers
++        self.fx.setUp()
++        self.addCleanup(self.fx.tearDown)
++        self.cfg = self.fx.cfg
++        self.cfg.publisher = dataclasses.replace(self.cfg.publisher, mode="command")
++        self.cfg.regate_between_waves = True
++        self.kept = self.cfg.process_dir / "regate-logs"
++        self.changes: dict[str, dict[str, str]] = {}   # id → the files its fix writes
++        self.built: list[str] = []
++        self._real_run = subprocess.run
++
++    # -- fixture ---------------------------------------------------------------------------
++
++    def _planned(self, iid: str, depends_on: str = "", *, base: str = "main") -> Path:
++        d = self.cfg.bundle(iid)
++        d.mkdir(parents=True)
++        (d / "brief.md").write_text(
++            f"- **Slug:** {iid.lower()}\n- **Repo + branch target:** org/repo @ {base}\n"
++            + (f"- **Depends on:** {depends_on}\n" if depends_on else ""), encoding="utf-8")
++        return d
++
++    def _finished(self, iid: str) -> Path:
++        """``iid`` finished in an earlier run: accepted, then published with an OPEN PR."""
++        d = self.cfg.bundle(iid)
++        sb._brief(d)
++        sb._accept(d)
++        self.fx._publish(iid, {f"issue_{iid}.txt": f"{iid}\n"})
++        self.assertEqual(state.state(d), state.COMPLETE)
++        return d
++
++    def _gh_stub(self, args, *a, **kw):
++        """The host's view of a PR: OPEN, at its branch's tip on origin."""
++        if not (isinstance(args, list) and args[:1] == ["gh"]):
++            return self._real_run(args, *a, **kw)
++        iid = str(args[3]).rsplit("/", 1)[-1] if len(args) > 3 else ""
++        head = self.fx._tip(f"fix/{iid}") if iid and self.fx._has(f"fix/{iid}") else ""
++        return subprocess.CompletedProcess(
++            args, 0, json.dumps({"state": "OPEN", "headRefOid": head}), "")
++
++    def _drive_wave(self, cfg, wave: list[Path], **_kw) -> int:
++        """Build and accept each bundle."""
++        for d in wave:
++            self.built.append(d.name)
++            (d / "patch.diff").write_text(sb._new_file_patch(f"{d.name}.txt", d.name),
++                                          encoding="utf-8")
++            sb._accept(d)
++        return 1
++
++    def _publish_bundle(self, cfg, d: Path, **_kw) -> bool:
++        """What publish does: cut the PR branch from the recorded line tip (else the line,
++        else the brief's base), push it, record it."""
++        brief = (d / "brief.md").read_text(encoding="utf-8")
++        base = "dev" if "@ dev" in brief else "main"
++        tip, line = publish.read_stack_base_tip(d), publish.read_stack_base(d)
++        iid = d.name.removeprefix("issue_")
++        self.fx._publish(iid, self.changes.get(iid, {f"{d.name}.txt": f"{iid}\n"}),
++                         cut_from=tip or f"origin/{line or base}")
++        (d / "brief.md").write_text(brief, encoding="utf-8")    # the fixture wrote its own
++        return True
++
++    def _run(self, drive: list[Path], batch: list[str], *checks: dict) -> str:
++        """One run of ``drive`` asked for ``batch``, its re-gates running ``checks`` for real;
++        returns stderr."""
++        self.cfg.gates_checks = list(checks)
++        self.line = integrate.integration_branch(self.cfg, "main", batch)
++        err = io.StringIO()
++        with ExitStack() as stack:
++            stack.enter_context(mock.patch.object(subprocess, "run", self._gh_stub))
++            stack.enter_context(mock.patch.object(flow, "_drive_wave", self._drive_wave))
++            stack.enter_context(mock.patch.object(flow, "_publish_bundle",
++                                                  self._publish_bundle))
++            stack.enter_context(mock.patch.object(publish, "draft_texts",
++                                                  lambda *a, **k: True))
++            stack.enter_context(redirect_stdout(io.StringIO()))
++            stack.enter_context(redirect_stderr(err))
++            self.results = flow._drive_and_act(self.cfg, drive, do_publish=True, do_act=False,
++                                               by="T", today=TODAY, batch=batch)
++        self.assertNotIn("Traceback", err.getvalue())
++        return err.getvalue()
++
++    def _line_with(self, err: str, *parts: str) -> str:
++        """The one stderr line holding every one of ``parts``."""
++        found = [x for x in err.splitlines() if all(p in x for p in parts)]
++        self.assertEqual(len(found), 1, f"{parts} in:\n{err}")
++        return found[0]
++
++    def _stops(self, *checks: dict) -> str:
++        """U, then W (``Depends on: U``): the re-gate of U's fold runs ``checks``, and the run
++        stops there. Returns the STOPPING line."""
++        err = self._run([self._planned("U"), self._planned("W", "U")], ["U", "W"], *checks)
++        self.assertEqual(self.built, ["issue_U"], err)
++        self.assertEqual((self.results["U"], self.results["W"]),
++                         (state.COMPLETE, state.PLANNED))
++        return self._line_with(err, "integration re-gate", "STOPPING")
++
++    def _only_dir(self) -> Path:
++        self.assertEqual(len(_dirs(self.kept)), 1)
++        return _dirs(self.kept)[0]
++
++    def _claims_no_combination(self, said: str) -> None:
++        for phrase in COMBINATION:
++            self.assertNotIn(phrase, said)
++
++    # -- (b), (c), (e): the wave loop ---------------------------------------------------------
++
++    def test_b_a_red_regates_logs_outlive_the_run(self) -> None:
++        self._stops(_gate("T3-ok", "echo fine"), _gate("T3-core", "echo the cause; exit 1"))
++        kept = self._only_dir()         # there after the sweep
++        self.assertEqual(sorted(p.name for p in kept.iterdir()), ["T3-core.log", "T3-ok.log"])
++        self.assertIn("----\nthe cause\n", (kept / "T3-core.log").read_text(encoding="utf-8"))
++        for part in (self.line.replace("/", "_"), self.fx._tip(self.line)[:12]):
++            self.assertIn(part, kept.name)
++
++    def test_c_a_red_regate_is_reported_with_its_cause(self) -> None:
++        said = self._stops(_gate("T3-ok", "echo fine"),
++                           _gate("T3-core", "echo the first cause; exit 1"),
++                           _gate("T3-gone", "echo no tool; exit 77"),
++                           _gate("T3-other", "echo the second cause; exit 2"))
++        self.assertIn("re-gate FAILED", said)
++        self.assertIn(f"org/repo @ main, line {self.line} at {self.fx._tip(self.line)}", said)
++        self.assertIn("gate T3-core failed: the first cause", said)
++        self.assertIn("gate T3-other failed: the second cause", said)
++        self.assertIn("gate T3-gone reached no verdict: no tool", said)
++        self.assertNotIn("T3-ok", said)
++        kept = self._only_dir()
++        self.assertTrue(kept.is_absolute())
++        self.assertIn(str(kept), said)
++
++    def test_c_a_regate_with_no_verdict_is_reported_the_same_way(self) -> None:
++        said = self._stops(_gate("T3-core", "echo no tool; exit 77"))
++        self.assertIn("re-gate UNVERIFIABLE", said)
++        self.assertNotIn("FAILED", said)
++        self.assertIn("gate T3-core reached no verdict: no tool", said)
++        self.assertIn(f"org/repo @ main, line {self.line} at {self.fx._tip(self.line)}", said)
++        self.assertIn(str(self._only_dir()), said)
++
++    def test_c_the_commit_named_is_the_one_tested_not_one_a_row_left(self) -> None:
++        said = self._stops(_gate("T3-core", "git -c user.name=x -c user.email=x@example.com "
++                                            "commit -q --allow-empty -m moved; exit 1"))
++        tip = self.fx._tip(self.line)
++        self.assertIn(f"line {self.line} at {tip}", said)
++        self.assertIn(tip[:12], self._only_dir().name)
++
++    def test_c_a_blank_id_and_a_silent_failure_leave_no_gap(self) -> None:
++        said = self._stops(_gate("", "exit 1", label="whole suite"))
++        self.assertIn("gate T3 whole suite failed: no output", said)
++
++    def test_c_when_no_row_ran_the_line_says_there_was_no_output(self) -> None:
++        said = self._stops(_gate("T3-lost", "", subcmd="ci"))
++        self.assertIn("gate T3-lost failed: check declares 'subcmd' but", said)
++        self.assertIn("no output to keep", said)
++        self.assertEqual(_dirs(self.kept), [])
++
++    def test_c_logs_that_cannot_be_written_are_said_to_be_missing_and_why(self) -> None:
++        self.cfg.process_dir.mkdir(exist_ok=True)
++        self.kept.write_text("in the way\n", encoding="utf-8")
++        said = self._stops(_gate("T3-core", "echo why; exit 1"))
++        self.assertIn("gate T3-core failed: why", said)
++        self.assertIn("could not be kept", said)
++        self.assertIn("File exists", said)
++
++    def test_c_a_row_whose_log_alone_is_missing_is_named_with_the_reason(self) -> None:
++        # One name the file system refuses (an OSError), one id that is no string (a
++        # TypeError where the log's name is made): neither may break the run's own stop.
++        long = "x" * 300
++        said = self._stops(_gate("T3-core", "echo why; exit 1"), _gate(long, "exit 0"),
++                           _gate(7, "echo seven; exit 1"))
++        kept = self._only_dir()
++        self.assertEqual([p.name for p in kept.iterdir()], ["T3-core.log"])
++        self.assertIn(str(kept), said)
++        self.assertRegex(said, f"no log of gate {long}: .*too long")
++        self.assertRegex(said, "no log of gate 7: .+")
++        self.assertIn("gate 7 failed: seven", said)
++        self.assertNotIn("no log of gate T3-core", said)
++
++    def test_c_a_result_that_lacks_facts_is_reported_with_what_it_has(self) -> None:
++        """A verdict that cannot be read stops the run as a failure, and each missing fact is
++        said to be missing. The real re-gate returns no such result, so here it is stood in for:
++        the code under test is the line the flow makes of it."""
++        for n, (result, verdict, commit) in enumerate((
++                ({"overall": "garbled"}, "its verdict could not be read ('garbled')", None),
++                ({}, "its verdict could not be read (None)", None),
++                ({"overall": "fail", "commit": None}, "", "an unknown commit"))):
++            u, w = f"U{n}", f"W{n}"
++            with self.subTest(result=result), \
++                    mock.patch.object(gates, "run_integration", return_value=result):
++                err = self._run([self._planned(u), self._planned(w, u)], [u, w])
++                said = self._line_with(err, "re-gate FAILED", "STOPPING")
++                self.assertNotIn(f"issue_{w}", self.built)
++                # No ``commit`` key: the tip the fold read. A None one: the re-gate had none.
++                self.assertIn(f"org/repo @ main, line {self.line} at "
++                              f"{commit or self.fx._tip(self.line)}; ", said)
++                self.assertIn(verdict, said)
++                self.assertEqual("could not be read" in said, bool(verdict))
++                self.assertIn("no gate is on record as the cause", said)
++                self.assertIn("no output kept: the reason is not known", said)
++
++    def test_e_one_fix_is_not_a_combination(self) -> None:
++        for n, (code, word) in enumerate(((1, "FAILED"), (77, "UNVERIFIABLE"))):
++            with self.subTest(word=word):
++                err = self._run([self._planned(f"U{n}"), self._planned(f"W{n}", f"U{n}")],
++                                [f"U{n}", f"W{n}"], _gate("T3-core", f"exit {code}"))
++                self._claims_no_combination(
++                    self._line_with(err, f"re-gate {word}", "STOPPING"))
++
++    def test_e_two_fixes_on_the_line_are_a_combination(self) -> None:
++        for n, (code, word) in enumerate(((1, "FAILED"), (77, "UNVERIFIABLE"))):
++            a, b, w = (f"{x}{n}" for x in "ABW")
++            with self.subTest(word=word):
++                err = self._run([self._planned(a), self._planned(b),
++                                 self._planned(w, f"{a}, {b}")], [a, b, w],
++                                _gate("T3-core", f"exit {code}"))
++                said = self._line_with(err, f"re-gate {word}", "STOPPING")
++                self.assertIn("combination", said)
++                self.assertEqual("each fix was green alone" in said, word == "FAILED")
++
++    def test_e_a_fix_held_out_of_the_fold_does_not_count(self) -> None:
++        self.changes = {"A": {"same.txt": "a\n"}, "B": {"same.txt": "b\n"}}
++        err = self._run([self._planned("A"), self._planned("B"), self._planned("W", "A")],
++                        ["A", "B", "W"], _gate("T3-core", "exit 1"))
++        self.assertIn("issue_B held", err)
++        self._claims_no_combination(self._line_with(err, "re-gate FAILED", "STOPPING"))
++
++    def test_e_a_finished_id_the_carry_put_on_the_line_counts(self) -> None:
++        self._finished("P")
++        err = self._run([self._planned("U", "P"), self._planned("W", "U")], ["P", "U", "W"],
++                        _gate("T3-core", "test ! -e issue_U.txt"))
++        self.assertIn("flow: carried issue_P", err)
++        self.assertIn("a combination is red though each fix was green alone",
++                      self._line_with(err, "re-gate FAILED", "STOPPING"))
++
++    def test_c_e_every_target_that_was_not_green_is_named_with_its_logs(self) -> None:
++        """``dev`` (two fixes) reaches no verdict, then ``main`` (one fix) fails: the stop is
++        main's, its wording counts main's fixes only, and dev gets a line of its own."""
++        sb._git(self.fx.primary, "push", "-q", "origin", "main:dev")
++        err = self._run([self._planned("A"), self._planned("B", base="dev"),
++                         self._planned("C", base="dev"), self._planned("W", "A")],
++                        ["A", "B", "C", "W"],
++                        _gate("T3-core", "test -e issue_B.txt && { echo no tool; exit 77; }; "
++                                         "echo boom; exit 1"))
++        said = self._line_with(err, "re-gate FAILED", "STOPPING")
++        self.assertIn("org/repo @ main, line", said)
++        self._claims_no_combination(said)
++        self.assertEqual(len(_dirs(self.kept)), 2)
++        ended = {(d / "T3-core.log").read_text(encoding="utf-8").splitlines()[-1]: d
++                 for d in _dirs(self.kept)}
++        self.assertIn(str(ended["boom"]), said)
++        other = self._line_with(err, "org/repo @ dev", "re-gate UNVERIFIABLE")
++        self.assertNotIn("STOPPING", other)
++        self.assertIn(str(ended["no tool"]), other)
++        self.assertNotIn(str(ended["boom"]), other)
++
++    # -- (d), (b): the carry, which re-gates the same line at the same commit --------------------
++
++    def test_d_the_carry_line_says_the_same(self) -> None:
++        for n, (code, verdict, row) in enumerate((
++                (1, "is red", "failed"), (77, "reached no verdict", "reached no verdict"))):
++            p, dep = f"P{n}", f"D{n}"
++            with self.subTest(verdict=verdict):
++                self._finished(p)
++                before = _dirs(self.kept)
++                err = self._run([self._planned(dep, p)], [p, dep],
++                                _gate("T3-core", f"echo why; exit {code}"))
++                said = self._line_with(err, f"issue_{p}", "is not carried onto",
++                                       f"holding issue_{dep}")
++                self.assertIn(f"the re-gate of {self.line} carrying it {verdict}", said)
++                self.assertIn(f"org/repo @ main, line {self.line} at {self.fx._tip(self.line)}",
++                              said)
++                self.assertIn(f"gate T3-core {row}: why", said)
++                new = [d for d in _dirs(self.kept) if d not in before]
++                self.assertEqual(len(new), 1)
++                self.assertIn(str(new[0]), said)
++                self._claims_no_combination(said)
++                self.assertNotIn(f"issue_{dep}", self.built)
++
++    def test_b_a_second_regate_of_the_same_commit_keeps_the_first_ones_files(self) -> None:
++        for n, (cmd, more) in enumerate((("echo again; exit 1", 1), ("echo fine", 0))):
++            u, w = f"U{n}", f"W{n}"
++            with self.subTest(second=cmd):
++                start = len(_dirs(self.kept))
++                self._run([self._planned(u), self._planned(w, u)], [u, w],
++                          _gate("T3-core", "echo first; exit 1"))
++                tip, first = self.fx._tip(self.line), _files(self.kept)
++                self.assertEqual(len(_dirs(self.kept)), start + 1)
++                err = self._run([self.cfg.bundle(w)], [u, w], _gate("T3-core", cmd))
++                self.assertEqual(self.fx._tip(self.line), tip)      # the same commit, again
++                self.assertEqual("is not carried onto" in err, bool(more), err)
++                after = _files(self.kept)
++                self.assertEqual({k: after[k] for k in first}, first)
++                self.assertEqual(len(_dirs(self.kept)), start + 1 + more)
++
++    # -- (f): green ---------------------------------------------------------------------------
++
++    def test_f_a_green_regate_says_and_keeps_nothing(self) -> None:
++        err = self._run([self._planned("U"), self._planned("W", "U")], ["U", "W"],
++                        _gate("T3-core", "echo fine"),
++                        _gate("T3-advice", "echo no; exit 1", gating=False))
++        self.assertEqual(self.built, ["issue_U", "issue_W"])
++        self.assertNotIn("STOPPING", err)
++        self.assertNotIn("integration re-gate", err)
++        self.assertFalse(self.kept.exists())
++
++
++if __name__ == "__main__":
++    unittest.main()

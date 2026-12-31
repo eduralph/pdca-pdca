@@ -1,0 +1,17 @@
+Review of #1251, which preserves non-green integration re-gate logs after the worktree sweep and reports the cause in wave-stop and carry messages.
+
+| Item | Verdict | Basis |
+|------|---------|-------|
+| C1 Spec | NEEDS-HUMAN | Confirm merged and rejected prior art for the changed docs and tests before sign-off. The brief records a path-based audit for `gates.py` and `flow.py` and related surfaces, while the supplied one-commit snapshot cannot establish coverage of the full affected file list (`brief.md`, Prior-art check). |
+| C2 Reproduction (red pre-fix) | PASS | With the production fix stashed, the real two-wave fixture stopped without the gate, commit, or log path, and the post-sweep evidence assertion failed (`template/tests/test_regate_evidence.py:339`, `gate-logs/C4-verify.log:57`). |
+| C3 Change | PASS | Evidence is written after the existing verdict is computed. Both flow callers receive it without changing which verdict stops or holds the run (`template/src/pdca_harness/gates.py:593`, `template/src/pdca_harness/flow.py:2649`, `template/src/pdca_harness/flow.py:3420`). |
+| C4 Verification (red→green) | PASS | The two focused suites ran 61 tests on each leg. Stashing the production fix produced 31 assertion failures, and restoring it produced 61 passes, matching the frozen C4 run (`template/tests/test_regate_evidence.py:93`, `gate-logs/C4-verify.log:371`). |
+| C5 Causal adequacy | NEEDS-HUMAN [impl] | Preserve the reason for an advisory row that never ran in the final diagnostic. With a real gating failure and an advisory `subcmd` lacking a runner, the early stderr named the advisory row, but the STOPPING line pointed only to the gating row’s log and omitted the advisory gap (`template/src/pdca_harness/gates.py:1753`, `template/src/pdca_harness/flow.py:2680`, `gate-logs/C5-prod-path.log:10`). |
+| T1 Structure | PASS | The patch reversed cleanly against the supplied snapshot, and the tests drive the production wave entry point with real Git history and real gate commands (`template/tests/test_regate_evidence.py:309`). |
+| T2 Shape | PASS | Local docs lint, the 82-page render and internal-link audit, and the workflow’s docs checkers passed. The frozen T2 and host parity logs show the same lint and render success (`.github/workflows/docs-check.yml:40`, `gate-logs/T2-docs.log:16`, `gate-logs/host-ci-docs.log:15`). |
+| T3 Runtime | PASS | The 327 neighboring gate, integration, and flow tests passed locally. The frozen full run reports 62 root tests and 4,812 driver tests, with five skips in the driver suite (`gate-logs/T3-suite.log:95`, `gate-logs/T3-suite.log:3890`). |
+| T4 Contribution | N/A | The PR description is drafted after Check. The contribution gate deferred its substantive audit to the required publish rerun (`gate-logs/T4-contribution.log:10`). |
+| T5 Judgment | NEEDS-HUMAN [impl] | Qualify the docs’ promise of a directory for every non-green re-gate so operators know when the diagnostic is their only evidence. The no-command case passed with no directory, as intended (`docs/07-crosscutting.md:1544`, `docs/design/architecture/06-runtime-view.md:128`, `template/tests/test_regate_evidence.py:381`). |
+| Validation — fitness-to-purpose | NEEDS-HUMAN | Decide whether the named gate, tested commit, and retained samples give operators enough information to diagnose failed or unverifiable runs after the sweep, including repeated runs at the same commit (`docs/11-troubleshooting.md:300`, `template/tests/test_regate_evidence.py:509`). |
+
+<!-- pdca:leaf-complete -->
