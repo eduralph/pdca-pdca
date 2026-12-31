@@ -1,0 +1,21 @@
+# Plan review — issue 1251
+
+- NEEDS-HUMAN — **The "replaced whole" case destroys the evidence this issue wants kept, on the normal resume path.** Brief, Cases: "The same line re-gated at the same commit again → its directory is replaced whole". This is what happens whenever the operator re-issues the stopped batch: the carry continues origin's line from its tip (`flow.py:3160-3161`), finds the finished bundle already merged, and re-gates the same commit. I ran the existing `FlowRegateStops` fixture (re-gate mocked): the stopped run and two re-issues all re-gated the identical HEAD. So a second red with a different cause erases the first run's logs, and the path the first STOPPING line printed now holds another run's output. The thread's complaint is that the failure cannot be "classed as flaky or real"; that needs both samples. Suggest one directory per re-gate (e.g. line + commit + start time or attempt number), and a two-run test that the first run's files are unchanged.
+
+- NEEDS-HUMAN — **Red, then green at the same commit is unspecified, and the brief's own rules pull apart.** (f) says a green re-gate "leaves no log directory"; Cases says the directory for that line and commit "is replaced whole". After a red run, does a green re-issue delete the red logs, or keep them? The probe above shows this sequence is reachable (third run answered `pass`, same commit, run carried on). A builder can satisfy (f) literally by deleting the only evidence of a flaky gate. State that a green re-gate writes nothing and removes nothing earlier, and test it.
+
+- NEEDS-HUMAN — **The reuse advice omits a trap that breaks (f).** The brief says to reuse `run_gates`' `log_dir=` route and warns only about the hard-coded `gate-logs/` path. But `_run_checks` does `shutil.rmtree(log_dir)` and writes the logs (`gates.py:799-800`) before `_finalize` computes `overall` (called later, at the end of `run_integration`). Simply passing `log_dir` therefore clears earlier evidence and writes on a green re-gate too. Name this constraint: the logs must be collected, and written only once the verdict is known not to be `pass`.
+
+- NEEDS-HUMAN — **The message may not identify which line failed when a run has several targets.** (c) asks for "the integration line" but not the repo. `integrate.integration_branch(cfg, base, batch)` (`integrate.py:165-181`) builds the name from base and batch only, so `org/repo @ main` and `org/other @ main` in one run have the same line name. The brief covers "Several targets" but does not require the message to say which one it is about. Add the target (`repo @ base`, as the carry's success line already prints) to (c), and a cell with two repos on one base. The directory name has the same ambiguity for a human reader, although the commit normally keeps the paths distinct.
+
+- NEEDS-HUMAN — **`Supersedes` covers one pinned sentence, but (e) changes two.** (e) bans the word "combination" when the line holds one fix, without limiting that to FAILED. The UNVERIFIABLE sentence also says "the re-gate of a combination reached no verdict" (`flow.py:5513-5515`), and its pin `_WAVE_UNVERIFIABLE` (`tests/test_gates_overall_unverifiable.py:62-63`) is asserted on a line holding only U. `Supersedes` authorises only "The FAILED sentence" (`:64-66`), and the owner's comment quotes only that one. Say explicitly that both sentences and both pins change, or limit (e) to FAILED.
+
+Attempted to fault, could not:
+
+- **Root cause.** It matches the thread and the source: `run_integration` passes no `log_dir`, `_fold_lines` keeps only `overall` (`flow.py:2651`), and the wave loop prints a fixed sentence.
+- **Verifiability.** (a)–(e) are observable on files and stderr, and the real-git fixture the brief names exists and runs offline.
+- **Ignored comments.** The owner's single-fix comment is accounted for in (e).
+- **Scope.** The carry message and the doc updates report the same evidence; I do not read them as a second fix.
+- **Target.** The target checkout is at `0c5b5d8`, as the brief says, and the brief declares no prerequisite. Not checked: the claims about #1293, open PRs and `release/0.60`, which nothing in my inputs records.
+
+<!-- pdca:leaf-complete -->
